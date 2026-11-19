@@ -76,7 +76,10 @@ class HandDetector:
             frame_bgr, xs, ys, radius=self.hand_cfg.sample_radius
         )
         means_lab = bgr_to_lab(means_bgr)
-        grid_cls, _ = classify_lab_nearest(means_lab, self._card_palette_lab)
+        # Weight L higher than a/b so dark card artwork behind empty cells never triggers yellow
+        grid_cls, _ = classify_lab_nearest(
+            means_lab, self._card_palette_lab, weights=(1.5, 1.0, 1.0)
+        )
         grid = grid_cls.astype(np.uint8)
 
         cell_count = int(np.count_nonzero(grid != int(CardCell.EMPTY)))
@@ -156,9 +159,17 @@ class HandDetector:
         if crop.size == 0:
             return 0
         hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        mean_h = float(hsv[:, :, 0].mean())
         mean_s = float(hsv[:, :, 1].mean())
         mean_v = float(hsv[:, :, 2].mean())
-        if mean_s >= self.hand_cfg.special_active_min_s and mean_v >= self.hand_cfg.special_active_min_v:
+        # Unlocked-but-inactive Special button is purple (H ~ 115..145);
+        # Activated Special button glows bright yellow/orange (H <= 45).
+        is_warm_glow = mean_h <= 45.0 or mean_h >= 165.0
+        if (
+            is_warm_glow
+            and mean_s >= self.hand_cfg.special_active_min_s
+            and mean_v >= self.hand_cfg.special_active_min_v
+        ):
             return 1
         return 0
 

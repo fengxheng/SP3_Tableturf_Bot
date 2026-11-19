@@ -85,6 +85,7 @@ class BoardDetector:
         frame_bgr: np.ndarray,
         phase: GamePhase,
         turn_left: int,
+        allow_clean_latch: bool = True,
     ) -> BoardDetectionResult:
         """Process one frame: classify board, maintain persistent_special, and latch clean_board."""
         # Rule 1 (V2-02 §4.2): Force-clear persistent_special on match start / end / turn 12
@@ -96,10 +97,17 @@ class BoardDetector:
         raw_board = self.classify_raw(board_lab)
 
         if phase == GamePhase.TURN_HAND:
-            # Update persistent_special only from clean board frames (no preview overlay)
-            final_board = self._apply_persistent_special(raw_board)
-            self.clean_board_lab = board_lab.copy()
-            self.last_clean_board = final_board.copy()
+            if allow_clean_latch:
+                # Update persistent_special & clean_board only from truly clean frames
+                final_board = self._apply_persistent_special(raw_board)
+                self.clean_board_lab = board_lab.copy()
+                self.last_clean_board = final_board.copy()
+            else:
+                final_board = (
+                    self.last_clean_board.copy()
+                    if self.clean_board_lab is not None
+                    else self._apply_persistent_special(raw_board)
+                )
         elif phase == GamePhase.TURN_BOARD:
             # During TURN_BOARD, return last clean board if available (preview is tracked separately)
             final_board = (

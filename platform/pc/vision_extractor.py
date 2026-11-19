@@ -91,14 +91,24 @@ class VisionExtractor:
             frame_bgr = cv2.resize(frame_bgr, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
 
         # 1. Global phase & turn_left
-        phase = phase_override if phase_override is not None else self.phase_detector.update(frame_bgr)
+        if phase_override is not None:
+            raw_phase = phase_override
+            phase = phase_override
+        else:
+            raw_phase = self.phase_detector.detect_raw(frame_bgr)
+            phase = self.phase_detector.update(frame_bgr)
         turn_left, turn_dist = self.turn_ocr.recognize(frame_bgr)
 
         # 2. Hand cards (2x2 latch), cursor_slot, my_sp, special_active
         hand_res = self.hand_detector.update(frame_bgr, phase=phase, turn_left=turn_left)
 
         # 3. 27x27 board & persistent_special lifecycle
-        board_res = self.board_detector.update(frame_bgr, phase=phase, turn_left=turn_left)
+        # Freeze clean_board immediately if raw_phase already left TURN_HAND (prevents
+        # preview frames from polluting clean_board during the N-frame phase debounce window)
+        allow_clean_latch = (phase == GamePhase.TURN_HAND) and (raw_phase == GamePhase.TURN_HAND)
+        board_res = self.board_detector.update(
+            frame_bgr, phase=phase, turn_left=turn_left, allow_clean_latch=allow_clean_latch
+        )
 
         # 4. Preview anchor tracking (only active in TURN_BOARD)
         if phase == GamePhase.TURN_BOARD:
