@@ -94,6 +94,13 @@ class HandConfig:
     # Special button active glow thresholds (mean S and mean V in special_button.roi)
     special_active_min_s: float = 130.0
     special_active_min_v: float = 185.0
+    # Optional 6-slot neon-lime squid cursor anchor centers [(cx, cy), ...] for slots 0..5.
+    # When non-empty, detect_cursor_slot uses squid pixel counting (zero button-color interference).
+    cursor_squid_anchors: List[Tuple[int, int]] = field(default_factory=list)
+    cursor_squid_radius: int = 30
+    cursor_squid_min_pixels: int = 80
+    cursor_squid_hsv_low: Tuple[int, int, int] = (24, 160, 190)
+    cursor_squid_hsv_high: Tuple[int, int, int] = (46, 255, 255)
 
 
 @dataclass
@@ -221,6 +228,11 @@ class MapConfig:
             sp_pip_hsv_high=tuple(h_raw.get("sp_pip_hsv_high", (28, 255, 255))),
             special_active_min_s=float(h_raw.get("special_active_min_s", 130.0)),
             special_active_min_v=float(h_raw.get("special_active_min_v", 185.0)),
+            cursor_squid_anchors=[tuple(pt) for pt in h_raw.get("cursor_squid_anchors", [])],
+            cursor_squid_radius=int(h_raw.get("cursor_squid_radius", 30)),
+            cursor_squid_min_pixels=int(h_raw.get("cursor_squid_min_pixels", 80)),
+            cursor_squid_hsv_low=tuple(h_raw.get("cursor_squid_hsv_low", (24, 160, 190))),
+            cursor_squid_hsv_high=tuple(h_raw.get("cursor_squid_hsv_high", (46, 255, 255))),
         )
 
         sp_raw = raw.get("sp_gauge", {})

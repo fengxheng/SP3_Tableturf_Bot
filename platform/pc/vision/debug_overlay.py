@@ -128,6 +128,14 @@ def render_debug_overlay(
     sp_box_color = (0, 165, 255) if packet.special_active else (120, 120, 120)
     cv2.rectangle(vis, (sx0, sy0), (sx0 + sw, sy0 + sh), sp_box_color, 2)
 
+    # Optional squid cursor anchor boxes (when configured)
+    if config.hand.cursor_squid_anchors:
+        sr = config.hand.cursor_squid_radius
+        for idx, (cx, cy) in enumerate(config.hand.cursor_squid_anchors):
+            is_cur = packet.cursor_slot == idx
+            color = (0, 255, 0) if is_cur else (110, 110, 110)
+            cv2.rectangle(vis, (cx - sr, cy - sr), (cx + sr, cy + sr), color, 2 if is_cur else 1)
+
     # 4. Draw Turn Counter ROI and SP gauge pips
     tx, ty, tw, th = config.turn_counter.roi
     cv2.rectangle(vis, (tx, ty), (tx + tw, ty + th), (255, 255, 0), 2)

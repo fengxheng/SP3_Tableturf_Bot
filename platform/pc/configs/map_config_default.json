@@ -1065,7 +1065,45 @@
       255
     ],
     "special_active_min_s": 130.0,
-    "special_active_min_v": 185.0
+    "special_active_min_v": 185.0,
+    "cursor_squid_anchors": [
+      [
+        28,
+        480
+      ],
+      [
+        280,
+        480
+      ],
+      [
+        28,
+        785
+      ],
+      [
+        280,
+        785
+      ],
+      [
+        28,
+        915
+      ],
+      [
+        276,
+        915
+      ]
+    ],
+    "cursor_squid_radius": 30,
+    "cursor_squid_min_pixels": 80,
+    "cursor_squid_hsv_low": [
+      24,
+      160,
+      190
+    ],
+    "cursor_squid_hsv_high": [
+      46,
+      255,
+      255
+    ]
   },
   "sp_gauge": {
     "pip_centers": [

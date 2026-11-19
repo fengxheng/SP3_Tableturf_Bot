@@ -106,7 +106,38 @@ class HandDetector:
         return [self.sample_card_slot(frame_bgr, i) for i in range(HAND_CARD_COUNT)]
 
     def detect_cursor_slot(self, frame_bgr: np.ndarray) -> int:
-        """Detect highlighted border across 6 slots: 0..3 (hand), 4 (Pass), 5 (Special)."""
+        """Detect cursor slot across 6 slots: 0..3 (hand), 4 (Pass), 5 (Special).
+
+        If `cursor_squid_anchors` (6 bottom-left neon-lime squid positions) is configured,
+        uses neon-lime pixel counting in each disjoint box (immune to button color/glow).
+        Otherwise falls back to border brightness detection.
+        """
+        if self.hand_cfg.cursor_squid_anchors:
+            fh, fw = frame_bgr.shape[:2]
+            r = max(4, int(self.hand_cfg.cursor_squid_radius))
+            low = np.asarray(self.hand_cfg.cursor_squid_hsv_low, dtype=np.uint8)
+            high = np.asarray(self.hand_cfg.cursor_squid_hsv_high, dtype=np.uint8)
+
+            best_slot = CURSOR_UNKNOWN
+            best_count = 0
+            for idx, (cx, cy) in enumerate(self.hand_cfg.cursor_squid_anchors):
+                x0 = max(0, int(cx) - r)
+                x1 = min(fw, int(cx) + r)
+                y0 = max(0, int(cy) - r)
+                y1 = min(fh, int(cy) + r)
+                if x0 >= x1 or y0 >= y1:
+                    continue
+                crop_hsv = cv2.cvtColor(frame_bgr[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+                mask = cv2.inRange(crop_hsv, low, high)
+                cnt = int(cv2.countNonZero(mask))
+                if cnt > best_count:
+                    best_count = cnt
+                    best_slot = idx
+
+            if best_count < self.hand_cfg.cursor_squid_min_pixels:
+                return CURSOR_UNKNOWN
+            return best_slot
+
         border_groups: List[List[Tuple[int, int]]] = [
             slot.border_points for slot in self.hand_cfg.slots[:HAND_CARD_COUNT]
         ]
