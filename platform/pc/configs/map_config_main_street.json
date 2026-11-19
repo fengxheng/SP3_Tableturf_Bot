@@ -1084,15 +1084,15 @@
         785
       ],
       [
-        28,
-        915
+        16,
+        938
       ],
       [
-        276,
-        915
+        268,
+        935
       ]
     ],
-    "cursor_squid_radius": 30,
+    "cursor_squid_radius": 20,
     "cursor_squid_min_pixels": 80,
     "cursor_squid_hsv_low": [
       24,
