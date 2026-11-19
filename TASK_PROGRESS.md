@@ -110,8 +110,8 @@ sp3/
 - [x] **1.10 自动化单元测试 (`tests/test_pc_vision.py`)**
   - 12 项单测与端到端集成测试全部通过（`uv run pytest -v`）
 - [x] **1.11 实机 1080p 画面标定验收（Checklist Step 2）**
-  - 完成 Main Street 全套 1080p 标定与 12 回合完整对局（35 帧实机样本）回放验证：全部 `1~12` 回合（含 3~1 红字）、`TURN_HAND`（含 Special 激活态与 Pass 选牌态）、`TURN_BOARD`（斜纹预览 IoU `0.80~1.00`）、`IDLE_OR_LOADING` 与 `RESULT_SKIP` 全部准确识别，6 槽小鱿鱼光标零闪烁。
-  - 待后续细化项：Special Attack 发动上盘时全局棋盘压暗的预览帧差补偿（`000810` 场景）与开局 `PHASE_MULLIGAN` 锚点录入。
+  - 完成 Main Street 全套 1080p 标定与完整对局（39 帧实机样本）回放验证：全部 `1~12` 回合（含 3~1 红字）、全部 5 种阶段（`IDLE_OR_LOADING`、`MULLIGAN`、`TURN_HAND` 含 Special/Pass、`TURN_BOARD` 斜纹预览 IoU `0.80~1.00`、`RESULT_SKIP`）、6 槽小鱿鱼光标（零闪烁）与 Mulligan 4 张手牌实时识别均已通过。
+  - 待后续细化项：Special Attack 发动上盘时全局棋盘压暗的预览帧差补偿（`000810` 场景）；若需连续自动挂机 10 局，可在 `RESULT_SKIP` 中扩展支持「要继续对战吗？」(`001612`) 与「请选择牌组」(`001623`) 自动确认。
 
 ### Milestone 2：平台无关 C99 核心层 (`core/`)
 - [ ] `core/tableturf_types.h`（与 `protocol.py` 比特级对齐）

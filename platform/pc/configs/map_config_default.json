@@ -1182,7 +1182,47 @@
   },
   "phase_anchors": {
     "debounce_frames": 3,
-    "mulligan": [],
+    "mulligan": [
+      {
+        "xy": [
+          960,
+          780
+        ],
+        "target_lab": [
+          234.0,
+          78.0,
+          213.0
+        ],
+        "tolerance": 28.0,
+        "sample_radius": 3
+      },
+      {
+        "xy": [
+          850,
+          340
+        ],
+        "target_lab": [
+          92.0,
+          127.0,
+          128.0
+        ],
+        "tolerance": 22.0,
+        "sample_radius": 3
+      },
+      {
+        "xy": [
+          1285,
+          815
+        ],
+        "target_lab": [
+          61.0,
+          188.0,
+          56.0
+        ],
+        "tolerance": 28.0,
+        "sample_radius": 3
+      }
+    ],
     "result_skip": [
       {
         "xy": [
