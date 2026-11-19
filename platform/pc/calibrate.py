@@ -174,18 +174,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     config = MapConfig.load(cfg_path) if cfg_path.exists() else create_default_config(args.map_name)
     cal = InteractiveCalibrator(config, save_path=cfg_path)
 
-    win_name = "Tableturf Calibrator"
-    cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
-    cv2.setMouseCallback(win_name, cal.on_mouse)
-
     src_path = Path(args.source)
     is_image = src_path.is_file() and src_path.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp"}
+    win_name = "Tableturf Calibrator"
 
     if is_image:
         frame = cv2.imread(str(src_path))
         if frame is None:
             print(f"Failed to read image: {src_path}", file=sys.stderr)
             return 1
+        cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(win_name, 1280, 720)
+        cv2.setMouseCallback(win_name, cal.on_mouse)
         while True:
             vis = cal.render(frame)
             cv2.imshow(win_name, vis)
@@ -196,13 +196,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     cap_src = int(args.source) if args.source.isdigit() else args.source
-    cap = cv2.VideoCapture(cap_src)
+    # Open capture BEFORE creating HighGUI window to avoid Windows COM/MSMF deadlock
+    if isinstance(cap_src, int) and sys.platform == "win32":
+        cap = cv2.VideoCapture(cap_src, cv2.CAP_MSMF)
+    else:
+        cap = cv2.VideoCapture(cap_src)
     if not cap.isOpened():
         print(f"Failed to open source: {args.source}", file=sys.stderr)
         return 1
 
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, config.resolution[0])
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, config.resolution[1])
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+    cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(win_name, 1280, 720)
+    cv2.setMouseCallback(win_name, cal.on_mouse)
 
     try:
         while True:
@@ -213,6 +222,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             cv2.imshow(win_name, vis)
             key = cv2.waitKey(1) & 0xFF
             if key != 255 and not cal.handle_key(key):
+                break
+            if cv2.getWindowProperty(win_name, cv2.WND_PROP_VISIBLE) < 1:
                 break
     finally:
         cap.release()

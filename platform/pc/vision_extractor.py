@@ -199,13 +199,22 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0
 
         cap_src = int(args.source) if args.source.isdigit() else args.source
-        cap = cv2.VideoCapture(cap_src)
+        if isinstance(cap_src, int) and sys.platform == "win32":
+            cap = cv2.VideoCapture(cap_src, cv2.CAP_MSMF)
+        else:
+            cap = cv2.VideoCapture(cap_src)
         if not cap.isOpened():
             print(f"Failed to open video source: {args.source}", file=sys.stderr)
             return 1
 
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, config.resolution[0])
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, config.resolution[1])
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+        win_name = "Tableturf Vision Debug"
+        if args.debug:
+            cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
+            cv2.resizeWindow(win_name, 1280, 720)
 
         min_period = 1.0 / args.fps_limit if args.fps_limit > 0 else 0.0
         ema_fps = 0.0
@@ -229,9 +238,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
                 if args.debug:
                     vis = render_debug_overlay(frame, config, res.packet, res.preview_result, fps=ema_fps)
-                    cv2.imshow("Tableturf Vision Debug", vis)
+                    cv2.imshow(win_name, vis)
                     key = cv2.waitKey(1) & 0xFF
-                    if key in (27, ord("q")):
+                    if key in (27, ord("q")) or cv2.getWindowProperty(win_name, cv2.WND_PROP_VISIBLE) < 1:
                         break
 
                 elapsed = time.perf_counter() - t0
