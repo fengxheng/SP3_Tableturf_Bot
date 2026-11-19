@@ -34,8 +34,11 @@ def binarize_roi_to_bitmask(
     y1 = max(y0 + 1, min(fh, int(y + h)))
 
     crop = frame_bgr[y0:y1, x0:x1]
-    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
-    resized = cv2.resize(gray, (TEMPLATE_SIZE, TEMPLATE_SIZE), interpolation=cv2.INTER_AREA)
+    # Use max(B, G, R) (Value channel) instead of grayscale luminance so both
+    # white digits (turns 12..4) and red warning digits (turns 3..1) stay bright (~240)
+    # against the mid-gray (~130) turn circle background.
+    intensity = crop.max(axis=2) if crop.ndim == 3 else crop
+    resized = cv2.resize(intensity, (TEMPLATE_SIZE, TEMPLATE_SIZE), interpolation=cv2.INTER_AREA)
 
     if invert:
         binary = (resized < threshold).astype(np.uint8)

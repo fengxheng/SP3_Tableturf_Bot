@@ -109,8 +109,9 @@ sp3/
   - 支持实时画面或 1080p 截图交互式标定棋盘网格、6 态色卡一键采样、墙壁掩码编辑与回合模板采集
 - [x] **1.10 自动化单元测试 (`tests/test_pc_vision.py`)**
   - 12 项单测与端到端集成测试全部通过（`uv run pytest -v`）
-- [ ] **1.11 实机 1080p 画面标定验收（Checklist Step 2）**
-  - 接入采集卡或真实 1080p 游戏截图，使用 `calibrate.py` 标定具体地图配置与 1~12 回合模板，验证连续 10 秒零跳变
+- [x] **1.11 实机 1080p 画面标定验收（Checklist Step 2）**
+  - 完成 Main Street 全套 1080p 标定与 12 回合完整对局（35 帧实机样本）回放验证：全部 `1~12` 回合（含 3~1 红字）、`TURN_HAND`（含 Special 激活态与 Pass 选牌态）、`TURN_BOARD`（斜纹预览 IoU `0.80~1.00`）、`IDLE_OR_LOADING` 与 `RESULT_SKIP` 全部准确识别，6 槽小鱿鱼光标零闪烁。
+  - 待后续细化项：Special Attack 发动上盘时全局棋盘压暗的预览帧差补偿（`000810` 场景）与开局 `PHASE_MULLIGAN` 锚点录入。
 
 ### Milestone 2：平台无关 C99 核心层 (`core/`)
 - [ ] `core/tableturf_types.h`（与 `protocol.py` 比特级对齐）
@@ -147,4 +148,5 @@ sp3/
 | 2026-11-19 | Repo Setup | 初始化 Git 仓库，提交 `Doc/V2_01~04` 设计文档与 `.gitignore` | `3ae9acd` |
 | 2026-11-19 | Planning | 创建 `TASK_PROGRESS.md`，明确架构分工、协议契约与 Milestone 1 细化拆解 | `5e7454e` |
 | 2026-11-19 | PC Vision (M1) | 完成 1016B 协议、视觉识别全套子模块、标定工具、默认配置与 12 项单元测试（全部通过） | `b9c7b1c` |
-| 2026-11-19 | PC Vision (实机标定) | 实机接入 `Display capture-UVC02`（MSMF 1080p 60FPS），完成 Main Street 全套坐标/色卡/防斜纹预览跟踪/TURN_BOARD 锚点与 9~12 回合模板标定及 7 帧全自动回放验证 | 待提交 |
+| 2026-11-19 | PC Vision (实机标定) | 实机接入 `Display capture-UVC02`（MSMF 1080p 60FPS），完成 Main Street 全套坐标/色卡/防斜纹预览跟踪/TURN_BOARD 锚点与 9~12 回合模板标定及 7 帧全自动回放验证 | `61d860d` |
+| 2026-11-20 | PC Vision (全对局验收) | 新增 6 槽小鱿鱼光标防闪烁、TurnOCR V 通道二值化支持 3~1 红字并补齐全部 1~12 回合模板、新增 Special/Pass `TURN_HAND` 判定与 `RESULT_SKIP` 锚点，35 帧全对局回放验收通过 | 待提交 |

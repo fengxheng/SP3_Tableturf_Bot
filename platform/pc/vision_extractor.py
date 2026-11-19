@@ -24,6 +24,7 @@ if str(_PC_DIR) not in sys.path:
     sys.path.insert(0, str(_PC_DIR))
 
 from protocol import (
+    CURSOR_UNKNOWN,
     PREVIEW_NONE,
     DeckSummary,
     GamePhase,
@@ -96,7 +97,16 @@ class VisionExtractor:
             phase = phase_override
         else:
             raw_phase = self.phase_detector.detect_raw(frame_bgr)
-            phase = self.phase_detector.update(frame_bgr)
+            # When 6-slot squid cursor anchors are configured, actionable TURN_HAND
+            # (normal, Special-active, or Pass-select) always displays the squid cursor,
+            # whereas turn-resolution animations do not.
+            if (
+                raw_phase == GamePhase.TURN_HAND
+                and self.config.hand.cursor_squid_anchors
+                and self.hand_detector.detect_cursor_slot(frame_bgr) == CURSOR_UNKNOWN
+            ):
+                raw_phase = GamePhase.IDLE_OR_LOADING
+            phase = self.phase_detector.update_with_raw(raw_phase)
         turn_left, turn_dist = self.turn_ocr.recognize(frame_bgr)
 
         # 2. Hand cards (2x2 latch), cursor_slot, my_sp, special_active

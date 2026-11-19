@@ -1183,21 +1183,35 @@
   "phase_anchors": {
     "debounce_frames": 3,
     "mulligan": [],
-    "result_skip": [],
-    "turn_hand": [
+    "result_skip": [
       {
         "xy": [
-          70,
-          875
+          960,
+          820
+        ],
+        "target_lab": [
+          209.0,
+          95.0,
+          198.0
+        ],
+        "tolerance": 35.0,
+        "sample_radius": 3
+      },
+      {
+        "xy": [
+          550,
+          225
         ],
         "target_lab": [
           97.0,
-          183.0,
-          47.0
+          136.0,
+          110.0
         ],
-        "tolerance": 22.0,
+        "tolerance": 28.0,
         "sample_radius": 3
-      },
+      }
+    ],
+    "turn_hand": [
       {
         "xy": [
           600,
@@ -1208,7 +1222,7 @@
           128.0,
           127.0
         ],
-        "tolerance": 22.0,
+        "tolerance": 24.0,
         "sample_radius": 3
       }
     ],

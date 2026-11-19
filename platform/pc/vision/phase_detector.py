@@ -52,9 +52,8 @@ class PhaseDetector:
             return GamePhase.TURN_HAND
         return GamePhase.IDLE_OR_LOADING
 
-    def update(self, frame_bgr: np.ndarray) -> GamePhase:
-        """Update with a new frame and return the debounced GamePhase."""
-        raw = self.detect_raw(frame_bgr)
+    def update_with_raw(self, raw: GamePhase) -> GamePhase:
+        """Advance debounce state machine with a pre-computed raw GamePhase."""
         if raw == self._candidate_phase:
             self._candidate_count += 1
         else:
@@ -66,6 +65,10 @@ class PhaseDetector:
             self._stable_phase = self._candidate_phase
 
         return self._stable_phase
+
+    def update(self, frame_bgr: np.ndarray) -> GamePhase:
+        """Update with a new frame and return the debounced GamePhase."""
+        return self.update_with_raw(self.detect_raw(frame_bgr))
 
     @property
     def current_phase(self) -> GamePhase:
