@@ -11,6 +11,7 @@ import argparse
 import sys
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -240,7 +241,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                     vis = render_debug_overlay(frame, config, res.packet, res.preview_result, fps=ema_fps)
                     cv2.imshow(win_name, vis)
                     key = cv2.waitKey(1) & 0xFF
-                    if key in (27, ord("q")) or cv2.getWindowProperty(win_name, cv2.WND_PROP_VISIBLE) < 1:
+                    if key == ord("p"):
+                        snap_dir = _PC_DIR.parent.parent / "debug_output"
+                        snap_dir.mkdir(parents=True, exist_ok=True)
+                        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                        cv2.imwrite(str(snap_dir / f"snap_{ts}_overlay.png"), vis)
+                        cv2.imwrite(str(snap_dir / f"snap_{ts}_raw.png"), frame)
+                        cv2.imwrite(str(snap_dir / "latest_overlay.png"), vis)
+                        cv2.imwrite(str(snap_dir / "latest_raw.png"), frame)
+                        print(f"Saved snapshot -> debug_output/snap_{ts}_overlay.png (+ raw)")
+                    elif key in (27, ord("q")) or cv2.getWindowProperty(win_name, cv2.WND_PROP_VISIBLE) < 1:
                         break
 
                 elapsed = time.perf_counter() - t0

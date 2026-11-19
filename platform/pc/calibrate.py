@@ -11,6 +11,7 @@ Hotkeys in the interactive window:
     [w]     Toggle static wall_mask cell on left-click
     [t]     Capture current turn_counter ROI as a template (prompts turn 1..12 in console)
     [c]     Auto-classify current playable board cells into wall_mask (cells classified as WALL -> static wall)
+    [p]     Save 1080p snapshot (both overlay & raw) to debug_output/
     [s]     Save config JSON (and turn templates if captured)
     [q/ESC] Quit
 """
@@ -19,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -47,7 +49,9 @@ class InteractiveCalibrator:
         self.mode: str = "view"  # view | palette:<key> | grid_p0 | grid_p1 | wall_toggle
         self._grid_p0: Optional[Tuple[int, int]] = None
         self._latest_frame: Optional[np.ndarray] = None
-        self._message: str = "Ready. Press [1-6] palette, [g] grid, [w] wall, [t] turn tmpl, [s] save, [q] quit"
+        self._latest_vis: Optional[np.ndarray] = None
+        self._snapshot_dir: Path = _PC_DIR.parent.parent / "debug_output"
+        self._message: str = "Ready. [1-6] palette, [g] grid, [w] wall, [t] turn, [p] snap, [s] save, [q] quit"
 
     def _rebuild_extractor(self) -> None:
         templates = dict(self.extractor.turn_ocr.templates)
@@ -130,6 +134,16 @@ class InteractiveCalibrator:
                     self._message = f"Captured turn template for turn={t_num} (total={len(self.extractor.turn_ocr.templates)})"
             except Exception as exc:
                 self._message = f"Template capture failed: {exc}"
+        elif key == ord("p") and self._latest_frame is not None and self._latest_vis is not None:
+            self._snapshot_dir.mkdir(parents=True, exist_ok=True)
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            overlay_path = self._snapshot_dir / f"snap_{ts}_overlay.png"
+            raw_path = self._snapshot_dir / f"snap_{ts}_raw.png"
+            cv2.imwrite(str(overlay_path), self._latest_vis)
+            cv2.imwrite(str(raw_path), self._latest_frame)
+            cv2.imwrite(str(self._snapshot_dir / "latest_overlay.png"), self._latest_vis)
+            cv2.imwrite(str(self._snapshot_dir / "latest_raw.png"), self._latest_frame)
+            self._message = f"Saved snapshot: {overlay_path.name} (+ raw)"
         elif key == ord("s"):
             if self.extractor.turn_ocr.templates:
                 tmpl_path = self.save_path.with_name(f"{self.save_path.stem}_turn_templates.json")
@@ -156,6 +170,7 @@ class InteractiveCalibrator:
             2,
             cv2.LINE_AA,
         )
+        self._latest_vis = vis
         return vis
 
 
