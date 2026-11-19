@@ -1,0 +1,19 @@
+[project]
+name = "tableturf-bot-pc"
+version = "0.1.0"
+description = "Splatoon 3 Tableturf Battle Bot - PC Vision, Calibration, and Tuning Toolkit"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26.0",
+    "opencv-python>=4.9.0",
+    "pyserial>=3.5",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["platform/pc"]

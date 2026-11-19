@@ -1,0 +1,208 @@
+"""2x2 Hand card detector (single-state latch), 6-slot cursor, SP gauge, and Special state (V2-02 §2-3)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from protocol import (
+    CARD_GRID_SIZE,
+    CURSOR_UNKNOWN,
+    HAND_CARD_COUNT,
+    CardCell,
+    GamePhase,
+    HandCardInfo,
+)
+from vision.color_utils import (
+    bgr_to_hsv,
+    bgr_to_lab,
+    classify_lab_nearest,
+    sample_patch_mean_bgr,
+    sample_points_mean_bgr,
+)
+from vision.config import HandConfig, HandSlotConfig, MapConfig, SpGaugeConfig
+
+
+@dataclass
+class HandDetectionResult:
+    hand: List[HandCardInfo]
+    cursor_slot: int
+    my_sp: int
+    special_active: int
+    latched: bool
+
+
+class HandDetector:
+    """Extracts 2x2 hand cards (latched per turn), cursor_slot (0..5/-1), my_sp, and special_active."""
+
+    def __init__(self, config: MapConfig) -> None:
+        self.hand_cfg: HandConfig = config.hand
+        self.sp_cfg: SpGaugeConfig = config.sp_gauge
+        self._card_palette_lab: np.ndarray = config.card_palette_array()
+
+        self._latched_hand: List[HandCardInfo] = [HandCardInfo() for _ in range(HAND_CARD_COUNT)]
+        self._is_latched: bool = False
+        self._stable_hand_frames: int = 0
+        self._last_turn_left: int = 0
+
+        # Precompute 8x8 sampling coordinates for each of the 4 hand slots
+        self._slot_coords: List[Tuple[np.ndarray, np.ndarray]] = []
+        for slot in self.hand_cfg.slots:
+            ox, oy = slot.grid_origin_xy
+            sx, sy = slot.grid_step_xy
+            rows = np.arange(CARD_GRID_SIZE, dtype=np.float32)
+            cols = np.arange(CARD_GRID_SIZE, dtype=np.float32)
+            cc, rr = np.meshgrid(cols, rows, indexing="xy")
+            xs = ox + cc * sx
+            ys = oy + rr * sy
+            self._slot_coords.append((xs, ys))
+
+    def reset_latch(self) -> None:
+        """Clear latched hand cards (called on new turn, Mulligan, or Result)."""
+        self._is_latched = False
+        self._stable_hand_frames = 0
+
+    def sample_card_slot(self, frame_bgr: np.ndarray, slot_idx: int) -> HandCardInfo:
+        """Sample a single hand card's 8x8 geometry and SP cost pips."""
+        if slot_idx >= len(self.hand_cfg.slots):
+            return HandCardInfo()
+
+        slot_cfg: HandSlotConfig = self.hand_cfg.slots[slot_idx]
+        xs, ys = self._slot_coords[slot_idx]
+        means_bgr = sample_points_mean_bgr(
+            frame_bgr, xs, ys, radius=self.hand_cfg.sample_radius
+        )
+        means_lab = bgr_to_lab(means_bgr)
+        grid_cls, _ = classify_lab_nearest(means_lab, self._card_palette_lab)
+        grid = grid_cls.astype(np.uint8)
+
+        cell_count = int(np.count_nonzero(grid != int(CardCell.EMPTY)))
+        valid = 1 if cell_count > 0 else 0
+
+        # Sample SP cost pips horizontally from sp_origin_xy
+        sp_cost = 0
+        if valid and slot_cfg.sp_count_max > 0:
+            sp_xs = np.array(
+                [slot_cfg.sp_origin_xy[0] + i * slot_cfg.sp_step_x for i in range(slot_cfg.sp_count_max)],
+                dtype=np.float32,
+            )
+            sp_ys = np.full(slot_cfg.sp_count_max, slot_cfg.sp_origin_xy[1], dtype=np.float32)
+            sp_bgr = sample_points_mean_bgr(frame_bgr, sp_xs, sp_ys, radius=1)
+            sp_hsv = bgr_to_hsv(sp_bgr)
+            low = np.asarray(self.hand_cfg.sp_pip_hsv_low, dtype=np.float32)
+            high = np.asarray(self.hand_cfg.sp_pip_hsv_high, dtype=np.float32)
+            in_range = np.all((sp_hsv >= low) & (sp_hsv <= high), axis=-1)
+            sp_cost = int(np.count_nonzero(in_range))
+
+        return HandCardInfo(valid=valid, sp_cost=sp_cost, cell_count=cell_count, grid=grid)
+
+    def sample_all_hand_cards(self, frame_bgr: np.ndarray) -> List[HandCardInfo]:
+        return [self.sample_card_slot(frame_bgr, i) for i in range(HAND_CARD_COUNT)]
+
+    def detect_cursor_slot(self, frame_bgr: np.ndarray) -> int:
+        """Detect highlighted border across 6 slots: 0..3 (hand), 4 (Pass), 5 (Special)."""
+        border_groups: List[List[Tuple[int, int]]] = [
+            slot.border_points for slot in self.hand_cfg.slots[:HAND_CARD_COUNT]
+        ]
+        while len(border_groups) < HAND_CARD_COUNT:
+            border_groups.append([])
+        border_groups.append(self.hand_cfg.pass_button.border_points)
+        border_groups.append(self.hand_cfg.special_button.border_points)
+
+        best_slot = CURSOR_UNKNOWN
+        best_v = -1.0
+        for idx, pts in enumerate(border_groups):
+            if not pts:
+                continue
+            xs = np.array([p[0] for p in pts], dtype=np.float32)
+            ys = np.array([p[1] for p in pts], dtype=np.float32)
+            bgrs = sample_points_mean_bgr(frame_bgr, xs, ys, radius=1)
+            hsvs = bgr_to_hsv(bgrs)
+            mean_v = float(hsvs[:, 2].mean())
+            if mean_v > best_v:
+                best_v = mean_v
+                best_slot = idx
+
+        if best_v < self.hand_cfg.cursor_v_threshold:
+            return CURSOR_UNKNOWN
+        return best_slot
+
+    def detect_my_sp(self, frame_bgr: np.ndarray) -> int:
+        """Count lit SP pips in bottom-left SP gauge (0~30)."""
+        pts = self.sp_cfg.pip_centers
+        if not pts:
+            return 0
+        xs = np.array([p[0] for p in pts], dtype=np.float32)
+        ys = np.array([p[1] for p in pts], dtype=np.float32)
+        bgrs = sample_points_mean_bgr(frame_bgr, xs, ys, radius=self.sp_cfg.sample_radius)
+        hsvs = bgr_to_hsv(bgrs)
+        low = np.asarray(self.sp_cfg.active_hsv_low, dtype=np.float32)
+        high = np.asarray(self.sp_cfg.active_hsv_high, dtype=np.float32)
+        lit = np.all((hsvs >= low) & (hsvs <= high), axis=-1)
+        return min(30, int(np.count_nonzero(lit)))
+
+    def detect_special_active(self, frame_bgr: np.ndarray) -> int:
+        """Detect whether Special Attack mode is currently active (0/1) via Special button glow."""
+        x, y, w, h = self.hand_cfg.special_button.roi
+        fh, fw = frame_bgr.shape[:2]
+        x0 = max(0, min(fw - 1, int(x)))
+        y0 = max(0, min(fh - 1, int(y)))
+        x1 = max(x0 + 1, min(fw, int(x + w)))
+        y1 = max(y0 + 1, min(fh, int(y + h)))
+        crop = frame_bgr[y0:y1, x0:x1]
+        if crop.size == 0:
+            return 0
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        mean_s = float(hsv[:, :, 1].mean())
+        mean_v = float(hsv[:, :, 2].mean())
+        if mean_s >= self.hand_cfg.special_active_min_s and mean_v >= self.hand_cfg.special_active_min_v:
+            return 1
+        return 0
+
+    def update(
+        self,
+        frame_bgr: np.ndarray,
+        phase: GamePhase,
+        turn_left: int,
+    ) -> HandDetectionResult:
+        """Update hand latch, cursor slot, my_sp, and special_active for the current frame."""
+        # Reset latch on match boundaries or turn change
+        if phase in (GamePhase.MULLIGAN, GamePhase.RESULT_SKIP):
+            self.reset_latch()
+        elif turn_left > 0 and self._last_turn_left > 0 and turn_left != self._last_turn_left:
+            self.reset_latch()
+
+        if turn_left > 0:
+            self._last_turn_left = turn_left
+
+        cursor_slot = self.detect_cursor_slot(frame_bgr)
+        my_sp = self.detect_my_sp(frame_bgr)
+        special_active = self.detect_special_active(frame_bgr)
+
+        if phase == GamePhase.TURN_HAND:
+            if not self._is_latched:
+                # Single-state latch: wait for N stable frames in TURN_HAND (ideally cursor at Slot 0)
+                if cursor_slot in (0, CURSOR_UNKNOWN):
+                    self._stable_hand_frames += 1
+                    if self._stable_hand_frames >= max(1, self.hand_cfg.latch_stable_frames):
+                        self._latched_hand = self.sample_all_hand_cards(frame_bgr)
+                        self._is_latched = True
+                else:
+                    # Cursor already moved before latch; still sample immediately as fallback
+                    self._latched_hand = self.sample_all_hand_cards(frame_bgr)
+                    self._is_latched = True
+        elif phase == GamePhase.MULLIGAN:
+            # During Mulligan, sample live so AI can decide whether to redraw
+            self._latched_hand = self.sample_all_hand_cards(frame_bgr)
+            self._is_latched = False
+
+        return HandDetectionResult(
+            hand=self._latched_hand,
+            cursor_slot=cursor_slot,
+            my_sp=my_sp,
+            special_active=special_active,
+            latched=self._is_latched,
+        )

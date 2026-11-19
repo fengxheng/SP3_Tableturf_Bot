@@ -1,0 +1,151 @@
+"""27x27 Board color classifier with static wall_mask and persistent_special lifecycle (V2-02 §4)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Optional, Tuple
+
+import numpy as np
+
+from protocol import BOARD_MAX_SIZE, BoardCell, GamePhase
+from vision.color_utils import bgr_to_lab, classify_lab_nearest, sample_points_mean_bgr
+from vision.config import BoardConfig, MapConfig
+
+_CHROMATIC_CELLS = (
+    int(BoardCell.MY_NORMAL),
+    int(BoardCell.MY_SPECIAL),
+    int(BoardCell.ENEMY_NORMAL),
+    int(BoardCell.ENEMY_SPECIAL),
+)
+
+
+@dataclass
+class BoardDetectionResult:
+    board: np.ndarray               # (27, 27) uint8 BoardCell values
+    raw_lab: np.ndarray             # (27, 27, 3) float32 sampled Lab colors
+    clean_board_lab: Optional[np.ndarray]  # (27, 27, 3) float32 latched clean board Lab
+    persistent_special: np.ndarray  # (27, 27) uint8 (0, MY_SPECIAL=3, or ENEMY_SPECIAL=5)
+
+
+class BoardDetector:
+    """Classifies the 27x27 Tableturf board with wall masking and special-tile persistence."""
+
+    def __init__(self, config: MapConfig) -> None:
+        self.cfg: BoardConfig = config.board
+        self.wall_mask: np.ndarray = config.wall_mask_array()  # (27, 27) bool
+        self.palette_lab: np.ndarray = config.board_palette_array()  # (6, 3) float32
+
+        # Precompute 27x27 cell center coordinates
+        ox, oy = self.cfg.origin_xy
+        sx, sy = self.cfg.cell_step_xy
+        rows = np.arange(BOARD_MAX_SIZE, dtype=np.float32)
+        cols = np.arange(BOARD_MAX_SIZE, dtype=np.float32)
+        cc, rr = np.meshgrid(cols, rows, indexing="xy")
+        self.grid_xs: np.ndarray = ox + cc * sx  # (27, 27)
+        self.grid_ys: np.ndarray = oy + rr * sy  # (27, 27)
+
+        # Cross-turn persistent special memory: 0 = none, 3 = MY_SPECIAL, 5 = ENEMY_SPECIAL
+        self.persistent_special: np.ndarray = np.zeros(
+            (BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=np.uint8
+        )
+        # Consecutive frames a latched special cell is seen as dark-gray CELL_WALL (collision-to-wall)
+        self._wall_confirm_counts: np.ndarray = np.zeros(
+            (BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=np.uint8
+        )
+        # Clean board Lab snapshot latched in PHASE_TURN_HAND (no preview ghost)
+        self.clean_board_lab: Optional[np.ndarray] = None
+        self.last_clean_board: np.ndarray = np.full(
+            (BOARD_MAX_SIZE, BOARD_MAX_SIZE), int(BoardCell.WALL), dtype=np.uint8
+        )
+
+    def reset_match_state(self) -> None:
+        """Force-clear persistent_special and clean board snapshot (V2-02 §4.2 rule 1)."""
+        self.persistent_special.fill(0)
+        self._wall_confirm_counts.fill(0)
+        self.clean_board_lab = None
+
+    def sample_board_lab(self, frame_bgr: np.ndarray) -> np.ndarray:
+        """Vectorized 5x5 patch mean BGR -> CIE Lab for all 27x27 cells."""
+        means_bgr = sample_points_mean_bgr(
+            frame_bgr, self.grid_xs, self.grid_ys, radius=self.cfg.sample_radius
+        )
+        return bgr_to_lab(means_bgr)
+
+    def classify_raw(self, board_lab: np.ndarray) -> np.ndarray:
+        """Classify 27x27 Lab samples using 6-class nearest neighbor, skipping static walls."""
+        cls_ids, _ = classify_lab_nearest(
+            board_lab, self.palette_lab, weights=self.cfg.lab_weights
+        )
+        # Static walls are always CELL_WALL regardless of color
+        cls_ids[self.wall_mask] = int(BoardCell.WALL)
+        return cls_ids
+
+    def update(
+        self,
+        frame_bgr: np.ndarray,
+        phase: GamePhase,
+        turn_left: int,
+    ) -> BoardDetectionResult:
+        """Process one frame: classify board, maintain persistent_special, and latch clean_board."""
+        # Rule 1 (V2-02 §4.2): Force-clear persistent_special on match start / end / turn 12
+        if phase in (GamePhase.MULLIGAN, GamePhase.RESULT_SKIP) or turn_left == 12:
+            self.persistent_special.fill(0)
+            self._wall_confirm_counts.fill(0)
+
+        board_lab = self.sample_board_lab(frame_bgr)
+        raw_board = self.classify_raw(board_lab)
+
+        if phase == GamePhase.TURN_HAND:
+            # Update persistent_special only from clean board frames (no preview overlay)
+            final_board = self._apply_persistent_special(raw_board)
+            self.clean_board_lab = board_lab.copy()
+            self.last_clean_board = final_board.copy()
+        elif phase == GamePhase.TURN_BOARD:
+            # During TURN_BOARD, return last clean board if available (preview is tracked separately)
+            final_board = (
+                self.last_clean_board.copy()
+                if self.clean_board_lab is not None
+                else self._apply_persistent_special(raw_board)
+            )
+        else:
+            final_board = raw_board
+
+        return BoardDetectionResult(
+            board=final_board,
+            raw_lab=board_lab,
+            clean_board_lab=self.clean_board_lab,
+            persistent_special=self.persistent_special.copy(),
+        )
+
+    def _apply_persistent_special(self, raw_board: np.ndarray) -> np.ndarray:
+        """Apply V2-02 §4.2 rules 2 & 3 on a clean board frame."""
+        board = raw_board.copy()
+        wall_clear_frames = max(1, int(self.cfg.wall_clear_frames))
+
+        # New special cells observed directly -> latch them
+        is_my_sp = raw_board == int(BoardCell.MY_SPECIAL)
+        is_enemy_sp = raw_board == int(BoardCell.ENEMY_SPECIAL)
+        self.persistent_special[is_my_sp] = int(BoardCell.MY_SPECIAL)
+        self.persistent_special[is_enemy_sp] = int(BoardCell.ENEMY_SPECIAL)
+
+        # Static wall cells can never be persistent special
+        self.persistent_special[self.wall_mask] = 0
+
+        # Check existing latched special cells
+        latched_mask = self.persistent_special != 0
+        if np.any(latched_mask):
+            # Rule 2: Collision-to-wall clear (3 consecutive CELL_WALL frames -> clear latch)
+            seen_as_wall = latched_mask & (raw_board == int(BoardCell.WALL))
+            self._wall_confirm_counts[seen_as_wall] += 1
+            self._wall_confirm_counts[~seen_as_wall] = 0
+
+            cleared = seen_as_wall & (self._wall_confirm_counts >= wall_clear_frames)
+            self.persistent_special[cleared] = 0
+            self._wall_confirm_counts[cleared] = 0
+
+            # Rule 3: While cell remains chromatic, preserve latched special type (immune to pulse)
+            is_chromatic = np.isin(raw_board, _CHROMATIC_CELLS)
+            keep_mask = (self.persistent_special != 0) & is_chromatic
+            board[keep_mask] = self.persistent_special[keep_mask]
+
+        return board

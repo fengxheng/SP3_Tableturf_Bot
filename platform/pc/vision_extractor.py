@@ -1,0 +1,249 @@
+"""PC Vision Extractor entrypoint (V2-01 & V2-02).
+
+Captures 1920x1080 frames from a capture card, video file, or static image,
+runs the lightweight vision pipeline, produces 1016-byte TableturfStatePackets,
+optionally renders the debug overlay, and transmits over UART / UDP / file recorder.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+# Ensure platform/pc is importable when invoked directly as a script
+_PC_DIR = Path(__file__).resolve().parent
+if str(_PC_DIR) not in sys.path:
+    sys.path.insert(0, str(_PC_DIR))
+
+from protocol import (
+    PREVIEW_NONE,
+    DeckSummary,
+    GamePhase,
+    TableturfStatePacket,
+)
+from vision.board_detector import BoardDetectionResult, BoardDetector
+from vision.config import MapConfig, create_default_config
+from vision.debug_overlay import render_debug_overlay
+from vision.hand_detector import HandDetectionResult, HandDetector
+from vision.phase_detector import PhaseDetector
+from vision.preview_tracker import PreviewTracker, PreviewTrackResult
+from vision.transport import (
+    FileRecorderSender,
+    MultiSender,
+    NullSender,
+    PacketSender,
+    SerialSender,
+    UdpSender,
+)
+from vision.turn_ocr import TurnOCR
+
+
+@dataclass
+class FrameExtractionResult:
+    packet: TableturfStatePacket
+    board_result: BoardDetectionResult
+    hand_result: HandDetectionResult
+    preview_result: PreviewTrackResult
+    turn_hamming_dist: int
+
+
+class VisionExtractor:
+    """End-to-end PC vision recognition pipeline producing TableturfStatePacket."""
+
+    def __init__(
+        self,
+        config: MapConfig,
+        turn_ocr: Optional[TurnOCR] = None,
+    ) -> None:
+        self.config = config
+        self.phase_detector = PhaseDetector(config.phase_anchors)
+        self.turn_ocr = turn_ocr if turn_ocr is not None else TurnOCR(config.turn_counter)
+        self.hand_detector = HandDetector(config)
+        self.board_detector = BoardDetector(config)
+        self.preview_tracker = PreviewTracker(config.board, config.wall_mask_array())
+        self._seq_num: int = 0
+
+    def reset(self) -> None:
+        self.phase_detector.reset()
+        self.hand_detector.reset_latch()
+        self.board_detector.reset_match_state()
+        self._seq_num = 0
+
+    def process_frame(
+        self,
+        frame_bgr: np.ndarray,
+        phase_override: Optional[GamePhase] = None,
+        target_slot: Optional[int] = None,
+        target_rotation: Optional[int] = None,
+    ) -> FrameExtractionResult:
+        """Process a single 1920x1080 BGR frame and return a TableturfStatePacket + diagnostics."""
+        # Normalize resolution to configured 1080p if needed
+        target_w, target_h = self.config.resolution
+        if frame_bgr.shape[1] != target_w or frame_bgr.shape[0] != target_h:
+            frame_bgr = cv2.resize(frame_bgr, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+
+        # 1. Global phase & turn_left
+        phase = phase_override if phase_override is not None else self.phase_detector.update(frame_bgr)
+        turn_left, turn_dist = self.turn_ocr.recognize(frame_bgr)
+
+        # 2. Hand cards (2x2 latch), cursor_slot, my_sp, special_active
+        hand_res = self.hand_detector.update(frame_bgr, phase=phase, turn_left=turn_left)
+
+        # 3. 27x27 board & persistent_special lifecycle
+        board_res = self.board_detector.update(frame_bgr, phase=phase, turn_left=turn_left)
+
+        # 4. Preview anchor tracking (only active in TURN_BOARD)
+        if phase == GamePhase.TURN_BOARD:
+            preview_res = self.preview_tracker.track(
+                current_board_lab=board_res.raw_lab,
+                clean_board_lab=board_res.clean_board_lab,
+                hand=hand_res.hand,
+                clean_board_cells=board_res.board,
+                persistent_special=board_res.persistent_special,
+                target_slot=target_slot,
+                target_rotation=target_rotation,
+            )
+        else:
+            preview_res = PreviewTrackResult(
+                preview_row=PREVIEW_NONE,
+                preview_col=PREVIEW_NONE,
+            )
+
+        self._seq_num = (self._seq_num + 1) & 0xFFFF
+        packet = TableturfStatePacket(
+            seq_num=self._seq_num,
+            game_phase=phase,
+            turn_left=turn_left,
+            my_sp=hand_res.my_sp,
+            special_active=hand_res.special_active,
+            cursor_slot=hand_res.cursor_slot,
+            board_center_row=self.config.board.center_row,
+            board_center_col=self.config.board.center_col,
+            preview_row=preview_res.preview_row,
+            preview_col=preview_res.preview_col,
+            deck_info=DeckSummary(),
+            hand=hand_res.hand,
+            board=board_res.board,
+        )
+
+        return FrameExtractionResult(
+            packet=packet,
+            board_result=board_res,
+            hand_result=hand_res,
+            preview_result=preview_res,
+            turn_hamming_dist=turn_dist,
+        )
+
+
+def _build_sender(args: argparse.Namespace) -> PacketSender:
+    senders: List[PacketSender] = []
+    if args.udp:
+        host, port_str = args.udp.rsplit(":", 1)
+        senders.append(UdpSender(host=host, port=int(port_str)))
+    if args.serial:
+        senders.append(SerialSender(port=args.serial, baudrate=args.baud))
+    if args.record:
+        senders.append(FileRecorderSender(args.record))
+    if not senders:
+        return NullSender()
+    if len(senders) == 1:
+        return senders[0]
+    return MultiSender(senders)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Tableturf PC Vision Extractor (V2-02)")
+    parser.add_argument("--source", default="0", help="Camera index (e.g. 0), video file, or image path")
+    parser.add_argument("--config", default="", help="Path to map_config_<name>.json")
+    parser.add_argument("--udp", default="", help="UDP destination host:port (e.g. 192.168.1.100:5005)")
+    parser.add_argument("--serial", default="", help="Serial port (e.g. COM3 or /dev/ttyUSB0)")
+    parser.add_argument("--baud", type=int, default=921600, help="Serial baudrate (default: 921600)")
+    parser.add_argument("--record", default="", help="Optional binary output file to record 1016B packets")
+    parser.add_argument("--debug", action="store_true", help="Show 1080p OpenCV debug overlay window")
+    parser.add_argument("--fps-limit", type=float, default=30.0, help="Max processing rate in Hz")
+    args = parser.parse_args(argv)
+
+    config = MapConfig.load(args.config) if args.config else create_default_config()
+    extractor = VisionExtractor(config)
+    sender = _build_sender(args)
+
+    # Check if source is a single static image
+    src_path = Path(args.source)
+    is_image = src_path.is_file() and src_path.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp"}
+
+    with sender:
+        if is_image:
+            frame = cv2.imread(str(src_path))
+            if frame is None:
+                print(f"Failed to read image: {src_path}", file=sys.stderr)
+                return 1
+            res = extractor.process_frame(frame)
+            sender.send_packet(res.packet)
+            print(
+                f"phase={res.packet.game_phase.name} turn={res.packet.turn_left} "
+                f"sp={res.packet.my_sp} cur={res.packet.cursor_slot} "
+                f"prv=({res.packet.preview_row},{res.packet.preview_col})"
+            )
+            if args.debug:
+                vis = render_debug_overlay(frame, config, res.packet, res.preview_result, fps=0.0)
+                cv2.imshow("Tableturf Vision Debug", vis)
+                cv2.waitKey(0)
+                cv2.destroyAllWindows()
+            return 0
+
+        cap_src = int(args.source) if args.source.isdigit() else args.source
+        cap = cv2.VideoCapture(cap_src)
+        if not cap.isOpened():
+            print(f"Failed to open video source: {args.source}", file=sys.stderr)
+            return 1
+
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, config.resolution[0])
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, config.resolution[1])
+
+        min_period = 1.0 / args.fps_limit if args.fps_limit > 0 else 0.0
+        ema_fps = 0.0
+        prev_t = time.perf_counter()
+
+        try:
+            while True:
+                t0 = time.perf_counter()
+                ok, frame = cap.read()
+                if not ok:
+                    break
+
+                res = extractor.process_frame(frame)
+                sender.send_packet(res.packet)
+
+                dt = t0 - prev_t
+                prev_t = t0
+                if dt > 0:
+                    inst_fps = 1.0 / dt
+                    ema_fps = inst_fps if ema_fps == 0.0 else 0.9 * ema_fps + 0.1 * inst_fps
+
+                if args.debug:
+                    vis = render_debug_overlay(frame, config, res.packet, res.preview_result, fps=ema_fps)
+                    cv2.imshow("Tableturf Vision Debug", vis)
+                    key = cv2.waitKey(1) & 0xFF
+                    if key in (27, ord("q")):
+                        break
+
+                elapsed = time.perf_counter() - t0
+                if min_period > elapsed:
+                    time.sleep(min_period - elapsed)
+        finally:
+            cap.release()
+            if args.debug:
+                cv2.destroyAllWindows()
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

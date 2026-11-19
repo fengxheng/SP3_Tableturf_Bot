@@ -73,42 +73,44 @@ sp3/
 ### Milestone 0：仓库初始化与协同基础设施
 - [x] 初始化 Git 仓库（`main` 分支）、配置 `.gitignore` 并提交 `Doc/` 初始基线
 - [x] 创建 `TASK_PROGRESS.md` 任务规划与协同进度文档
-- [ ] 配置 PC 端 Python 虚拟环境（`uv` + `opencv-python` + `numpy` + `pytest`）
+- [x] 配置 PC 端 Python 虚拟环境（`uv` + `opencv-python` + `numpy` + `pyserial` + `pytest`）
 
-### Milestone 1：PC 端视觉识别子系统（当前重点）
-- [ ] **1.1 统一二进制协议层 (`platform/pc/protocol.py`)**
+### Milestone 1：PC 端视觉识别子系统（代码与单测已完成，待实机 1080p 画面标定微调）
+- [x] **1.1 统一二进制协议层 (`platform/pc/protocol.py`)**
   - 实现 `GamePhase`, `BoardCell`, `CardCell`, `DeckSummary`, `HandCardInfo`, `TableturfStatePacket`
-  - 实现 CRC16-CCITT（查表法）及 1016B `pack()` / `unpack()` 强校验
-- [ ] **1.2 标定配置模型 (`platform/pc/vision/config.py`)**
+  - 实现 CRC16-CCITT（查表法，`123456789 -> 0x29B1`）及 1016B `pack()` / `unpack()` 强校验
+- [x] **1.2 标定配置模型 (`platform/pc/vision/config.py`)**
   - 定义 `MapConfig` 数据结构与 `map_config_<name>.json` 读写
-  - 提供默认 1080p 模板配置（含 6 态 Lab 色卡、静态 `wall_mask[27][27]`、`2x2` 手牌区、6 槽光标、阶段锚点、回合数 ROI）
-- [ ] **1.3 基础颜色采样与分类 (`platform/pc/vision/color_utils.py`)**
-  - 向量化 $5\times 5$ 均值采样与 CIE Lab 转换
+  - 生成默认 1080p 模板配置 `platform/pc/configs/map_config_default.json`
+- [x] **1.3 基础颜色采样与分类 (`platform/pc/vision/color_utils.py`)**
+  - 向量化 $5\times 5$ 均值采样与 CIE Lab / HSV 转换
   - 6 态棋盘格与 3 态手牌格最近邻加权色差分类
-- [ ] **1.4 全局阶段与回合数识别 (`phase_detector.py`, `turn_ocr.py`)**
+- [x] **1.4 全局阶段与回合数识别 (`phase_detector.py`, `turn_ocr.py`)**
   - 多点特征锚点 + 连续 3 帧防抖输出 `GamePhase`
-  - `32×32` 二值 ROI + 12 张 `uint32[32]` 位图模板汉明距离（XOR + popcount）匹配 `turn_left (1~12)`
-- [ ] **1.5 手牌区、光标与 SP 识别 (`hand_detector.py`)**
+  - `32×32` 二值 ROI + 12 张 `uint32[32]` 位图模板汉明距离（XOR + popcount）匹配 `turn_left (1~12)`，含空白/全白防误报保护
+- [x] **1.5 手牌区、光标与 SP 识别 (`hand_detector.py`)**
   - `2×2` 手牌 `8×8` 点阵采样 + 底部 SP 消耗点数（`0~6`）统计
   - 进入 `PHASE_TURN_HAND` 稳定 2 帧后单态锁存（Latch）4 张手牌
   - `Slot 0~3` + `Pass(4)` + `Special(5)` 边框高亮检测输出 `cursor_slot`
   - 左下角我方可用 SP 槽计数（`0~30`）与 `special_active (0/1)` 判定
-- [ ] **1.6 棋盘采样与 `persistent_special` 生命周期 (`board_detector.py`)**
+- [x] **1.6 棋盘采样与 `persistent_special` 生命周期 (`board_detector.py`)**
   - 静态 `wall_mask[27][27]` 跳过墙格分类
   - 实现 `persistent_special` 完整生命周期：开局/换牌/结算/`turn_left==12` 清零；对撞变墙连续 3 帧清除；脉冲发光期保持锁存
   - `PHASE_TURN_HAND` 锁存干净底盘 `clean_board` 颜色快照
-- [ ] **1.7 模板匹配 + IoU 预览框定位 (`preview_tracker.py`)**
+- [x] **1.7 模板匹配 + IoU 预览框定位 (`preview_tracker.py`)**
   - `clean_board` 帧差 + 已知特殊格高阈值抑噪生成 `diff_map[27][27]`
-  - `cv2.matchTemplate(TM_CCORR)` 向量化卷积 + 精确 IoU 评分（阈值 `>= 0.75`）+ 越界过滤
+  - `cv2.matchTemplate(TM_CCORR)` 向量化卷积 + 精确 IoU 评分（阈值 `>= 0.75`）+ 越界过滤（支持 `[-7, 26]` 负锚点）
   - 无变化/未匹配严格返回 `(-128, -128)` (`PREVIEW_NONE`)
-- [ ] **1.8 Debug 覆盖层、通信后端与主入口 (`debug_overlay.py`, `transport.py`, `vision_extractor.py`)**
+- [x] **1.8 Debug 覆盖层、通信后端与主入口 (`debug_overlay.py`, `transport.py`, `vision_extractor.py`)**
   - 1080p 调试叠加层（棋盘网格点、墙掩码、手牌点阵、光标采样点、IoU 准星、实时状态栏）
-  - 支持 UDP、高速串口（`pyserial` 可选）及离线二进制录制后端
+  - 支持 UDP、高速串口（`pyserial`）及离线二进制录制后端
   - CLI 主程序支持采集卡/视频文件/单图输入
-- [ ] **1.9 交互式标定工具 (`platform/pc/calibrate.py`)**
-  - 支持实时画面或 1080p 截图交互式标定棋盘网格、6 态色卡一键采样、墙壁掩码编辑、手牌区微调与回合模板采集
-- [ ] **1.10 自动化单元测试 (`tests/test_pc_vision.py`)**
-  - 覆盖协议 1016B 布局与 CRC16、色偏鲁棒分类、特殊格生命周期、回合模板匹配、防抖、手牌锁存、IoU 抗小牌误匹配与负锚点、端到端合成 1080p 帧测试
+- [x] **1.9 交互式标定工具 (`platform/pc/calibrate.py`)**
+  - 支持实时画面或 1080p 截图交互式标定棋盘网格、6 态色卡一键采样、墙壁掩码编辑与回合模板采集
+- [x] **1.10 自动化单元测试 (`tests/test_pc_vision.py`)**
+  - 12 项单测与端到端集成测试全部通过（`uv run pytest -v`）
+- [ ] **1.11 实机 1080p 画面标定验收（Checklist Step 2）**
+  - 接入采集卡或真实 1080p 游戏截图，使用 `calibrate.py` 标定具体地图配置与 1~12 回合模板，验证连续 10 秒零跳变
 
 ### Milestone 2：平台无关 C99 核心层 (`core/`)
 - [ ] `core/tableturf_types.h`（与 `protocol.py` 比特级对齐）
@@ -143,4 +145,5 @@ sp3/
 | 日期 | 负责模块 | 变更摘要 | 提交哈希 |
 | :--- | :--- | :--- | :--- |
 | 2026-11-19 | Repo Setup | 初始化 Git 仓库，提交 `Doc/V2_01~04` 设计文档与 `.gitignore` | `3ae9acd` |
-| 2026-11-19 | Planning | 创建 `TASK_PROGRESS.md`，明确架构分工、协议契约与 Milestone 1 细化拆解 | 待提交 |
+| 2026-11-19 | Planning | 创建 `TASK_PROGRESS.md`，明确架构分工、协议契约与 Milestone 1 细化拆解 | `5e7454e` |
+| 2026-11-19 | PC Vision (M1) | 完成 1016B 协议、视觉识别全套子模块、标定工具、默认配置与 12 项单元测试（全部通过） | 待提交 |
