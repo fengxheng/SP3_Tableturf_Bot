@@ -119,13 +119,16 @@ class BoardConfig:
     cell_step_xy: Tuple[float, float] = (32.0, 32.0)
     center_row: int = 13
     center_col: int = 13
-    sample_radius: int = 2  # 5x5 patch
+    sample_radius: int = 2  # 5x5 tight center patch for 6-class tile classification
+    preview_sample_radius: int = 6  # 13x13 stripe-invariant patch for preview diffing
     # 27x27 matrix: 1 = static wall (skip classification), 0 = playable cell
     wall_mask: List[List[int]] = field(default_factory=list)
     # 6-class CIE Lab centroids (OpenCV 8-bit Lab scale: L 0..255, a 0..255, b 0..255)
     palette_lab: Dict[str, List[float]] = field(default_factory=dict)
     # Weights for (L, a, b) channels in weighted Euclidean distance
     lab_weights: Tuple[float, float, float] = (0.7, 1.0, 1.0)
+    # Consecutive clean TURN_HAND frames required to latch a new persistent_special cell
+    special_latch_frames: int = 3
     # Collision-to-wall confirmation frames to clear persistent_special
     wall_clear_frames: int = 3
     # Preview diff thresholds (Lab Euclidean distance against clean_board)
@@ -187,9 +190,11 @@ class MapConfig:
             center_row=int(b_raw.get("center_row", 13)),
             center_col=int(b_raw.get("center_col", 13)),
             sample_radius=int(b_raw.get("sample_radius", 2)),
+            preview_sample_radius=int(b_raw.get("preview_sample_radius", 6)),
             wall_mask=b_raw.get("wall_mask", []),
             palette_lab=b_raw.get("palette_lab", _default_board_palette_lab()),
             lab_weights=tuple(b_raw.get("lab_weights", (0.7, 1.0, 1.0))),
+            special_latch_frames=int(b_raw.get("special_latch_frames", 3)),
             wall_clear_frames=int(b_raw.get("wall_clear_frames", 3)),
             diff_threshold=float(b_raw.get("diff_threshold", 22.0)),
             special_diff_threshold=float(b_raw.get("special_diff_threshold", 42.0)),

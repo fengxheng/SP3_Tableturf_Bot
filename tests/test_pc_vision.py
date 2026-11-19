@@ -399,13 +399,20 @@ def test_persistent_special_lifecycle_rules() -> None:
     base = np.full((27, 27), int(BoardCell.EMPTY), dtype=np.uint8)
     base[cfg.wall_mask_array()] = int(BoardCell.WALL)
 
-    # Turn 10: observe MY_SPECIAL at (10, 12) and ENEMY_SPECIAL at (15, 12)
+    # Turn 10: observe MY_SPECIAL at (10, 12) and ENEMY_SPECIAL at (15, 12) for 3 frames to latch
     b1 = base.copy()
     b1[10, 12] = int(BoardCell.MY_SPECIAL)
     b1[15, 12] = int(BoardCell.ENEMY_SPECIAL)
-    res1 = det.update(_make_board_frame(b1), phase=GamePhase.TURN_HAND, turn_left=10)
+    f_b1 = _make_board_frame(b1)
+    # 1st & 2nd frames should NOT permanently latch yet (protects against 1-frame flame flicker)
+    det.update(f_b1, phase=GamePhase.TURN_HAND, turn_left=10)
+    assert det.persistent_special[10, 12] == 0
+    det.update(f_b1, phase=GamePhase.TURN_HAND, turn_left=10)
+    assert det.persistent_special[10, 12] == 0
+    res1 = det.update(f_b1, phase=GamePhase.TURN_HAND, turn_left=10)
     assert res1.board[10, 12] == int(BoardCell.MY_SPECIAL)
     assert res1.board[15, 12] == int(BoardCell.ENEMY_SPECIAL)
+    assert det.persistent_special[10, 12] == int(BoardCell.MY_SPECIAL)
 
     # Rule 3 (Pulse immunity): (10, 12) flickers to MY_NORMAL color -> must stay MY_SPECIAL
     b_pulse = b1.copy()
@@ -429,8 +436,9 @@ def test_persistent_special_lifecycle_rules() -> None:
     det.update(_make_board_frame(base), phase=GamePhase.MULLIGAN, turn_left=0)
     assert np.all(det.persistent_special == 0)
 
-    # Re-latch then verify turn_left == 12 also clears
-    det.update(_make_board_frame(b1), phase=GamePhase.TURN_HAND, turn_left=11)
+    # Re-latch (3 frames) then verify turn_left == 12 also clears
+    for _ in range(3):
+        det.update(f_b1, phase=GamePhase.TURN_HAND, turn_left=11)
     assert det.persistent_special[10, 12] == int(BoardCell.MY_SPECIAL)
     det.update(_make_board_frame(base), phase=GamePhase.TURN_HAND, turn_left=12)
     assert np.all(det.persistent_special == 0)

@@ -48,6 +48,13 @@ class BoardDetector:
         self.persistent_special: np.ndarray = np.zeros(
             (BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=np.uint8
         )
+        # Consecutive clean frames a cell is observed as MY_SPECIAL / ENEMY_SPECIAL before latching
+        self._my_sp_confirm_counts: np.ndarray = np.zeros(
+            (BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=np.uint8
+        )
+        self._en_sp_confirm_counts: np.ndarray = np.zeros(
+            (BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=np.uint8
+        )
         # Consecutive frames a latched special cell is seen as dark-gray CELL_WALL (collision-to-wall)
         self._wall_confirm_counts: np.ndarray = np.zeros(
             (BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=np.uint8
@@ -61,13 +68,24 @@ class BoardDetector:
     def reset_match_state(self) -> None:
         """Force-clear persistent_special and clean board snapshot (V2-02 §4.2 rule 1)."""
         self.persistent_special.fill(0)
+        self._my_sp_confirm_counts.fill(0)
+        self._en_sp_confirm_counts.fill(0)
         self._wall_confirm_counts.fill(0)
         self.clean_board_lab = None
 
     def sample_board_lab(self, frame_bgr: np.ndarray) -> np.ndarray:
-        """Vectorized 5x5 patch mean BGR -> CIE Lab for all 27x27 cells."""
+        """Vectorized tight patch (default 5x5) mean BGR -> CIE Lab for 6-class tile classification."""
         means_bgr = sample_points_mean_bgr(
             frame_bgr, self.grid_xs, self.grid_ys, radius=self.cfg.sample_radius
+        )
+        return bgr_to_lab(means_bgr)
+
+    def sample_preview_lab(self, frame_bgr: np.ndarray) -> np.ndarray:
+        """Vectorized wide patch (default 13x13) mean BGR -> CIE Lab for stripe-invariant preview diff."""
+        if self.cfg.preview_sample_radius == self.cfg.sample_radius:
+            return self.sample_board_lab(frame_bgr)
+        means_bgr = sample_points_mean_bgr(
+            frame_bgr, self.grid_xs, self.grid_ys, radius=self.cfg.preview_sample_radius
         )
         return bgr_to_lab(means_bgr)
 
@@ -91,16 +109,19 @@ class BoardDetector:
         # Rule 1 (V2-02 §4.2): Force-clear persistent_special on match start / end / turn 12
         if phase in (GamePhase.MULLIGAN, GamePhase.RESULT_SKIP) or turn_left == 12:
             self.persistent_special.fill(0)
+            self._my_sp_confirm_counts.fill(0)
+            self._en_sp_confirm_counts.fill(0)
             self._wall_confirm_counts.fill(0)
 
         board_lab = self.sample_board_lab(frame_bgr)
         raw_board = self.classify_raw(board_lab)
+        preview_lab = self.sample_preview_lab(frame_bgr)
 
         if phase == GamePhase.TURN_HAND:
             if allow_clean_latch:
                 # Update persistent_special & clean_board only from truly clean frames
                 final_board = self._apply_persistent_special(raw_board)
-                self.clean_board_lab = board_lab.copy()
+                self.clean_board_lab = preview_lab.copy()
                 self.last_clean_board = final_board.copy()
             else:
                 final_board = (
@@ -120,21 +141,38 @@ class BoardDetector:
 
         return BoardDetectionResult(
             board=final_board,
-            raw_lab=board_lab,
+            raw_lab=preview_lab,
             clean_board_lab=self.clean_board_lab,
             persistent_special=self.persistent_special.copy(),
         )
 
     def _apply_persistent_special(self, raw_board: np.ndarray) -> np.ndarray:
-        """Apply V2-02 §4.2 rules 2 & 3 on a clean board frame."""
+        """Apply V2-02 §4.2 rules 2 & 3 on a clean board frame with N-frame latch debounce."""
         board = raw_board.copy()
+        latch_frames = max(1, int(self.cfg.special_latch_frames))
         wall_clear_frames = max(1, int(self.cfg.wall_clear_frames))
 
-        # New special cells observed directly -> latch them
+        # Require N consecutive clean frames before latching a new special cell
+        # (prevents 1-frame neighbor flame flicker from permanently poisoning a normal tile)
         is_my_sp = raw_board == int(BoardCell.MY_SPECIAL)
         is_enemy_sp = raw_board == int(BoardCell.ENEMY_SPECIAL)
-        self.persistent_special[is_my_sp] = int(BoardCell.MY_SPECIAL)
-        self.persistent_special[is_enemy_sp] = int(BoardCell.ENEMY_SPECIAL)
+
+        self._my_sp_confirm_counts[is_my_sp] = np.minimum(
+            self._my_sp_confirm_counts[is_my_sp] + 1, 255
+        )
+        self._my_sp_confirm_counts[~is_my_sp] = 0
+
+        self._en_sp_confirm_counts[is_enemy_sp] = np.minimum(
+            self._en_sp_confirm_counts[is_enemy_sp] + 1, 255
+        )
+        self._en_sp_confirm_counts[~is_enemy_sp] = 0
+
+        self.persistent_special[self._my_sp_confirm_counts >= latch_frames] = int(
+            BoardCell.MY_SPECIAL
+        )
+        self.persistent_special[self._en_sp_confirm_counts >= latch_frames] = int(
+            BoardCell.ENEMY_SPECIAL
+        )
 
         # Static wall cells can never be persistent special
         self.persistent_special[self.wall_mask] = 0

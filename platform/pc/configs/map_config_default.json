@@ -15,7 +15,8 @@
     ],
     "center_row": 13,
     "center_col": 13,
-    "sample_radius": 6,
+    "sample_radius": 2,
+    "preview_sample_radius": 6,
     "wall_mask": [
       [
         1,
@@ -838,6 +839,7 @@
       1.0,
       1.0
     ],
+    "special_latch_frames": 3,
     "wall_clear_frames": 3,
     "diff_threshold": 22.0,
     "special_diff_threshold": 42.0,
