@@ -194,6 +194,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--baud", type=int, default=921600, help="Serial baudrate (default: 921600)")
     parser.add_argument("--record", default="", help="Optional binary output file to record 1016B packets")
     parser.add_argument("--debug", action="store_true", help="Show 1080p OpenCV debug overlay window")
+    parser.add_argument("--ai", action="store_true", help="Run C99 core engine live and overlay Top-4 moves")
+    parser.add_argument("--weights", default="", help="Optional JSON weights file for --ai (press 'r' to hot-reload)")
     parser.add_argument("--fps-limit", type=float, default=30.0, help="Max processing rate in Hz")
     args = parser.parse_args(argv)
 
@@ -211,6 +213,31 @@ def main(argv: Optional[List[str]] = None) -> int:
     except Exception as exc:
         print(f"采集设备选择失败: {exc}", file=sys.stderr)
         return 1
+
+    ai_bridge = None
+    ai_weights = None
+    if args.ai:
+        from py_bridge import TableturfCoreBridge, WeightsConfig
+
+        ai_bridge = TableturfCoreBridge()
+        if args.weights:
+            ai_weights = WeightsConfig.load_json(args.weights)
+            print(f"Loaded AI weights from {args.weights}")
+        else:
+            ai_weights = ai_bridge.get_default_weights()
+        print(f"Loaded C99 core library: {ai_bridge.lib_path}")
+
+    def _compute_ai_moves(pkt: TableturfStatePacket):
+        if ai_bridge is None:
+            return None
+        if pkt.game_phase == GamePhase.MULLIGAN:
+            return [ai_bridge.compute_best_move(pkt, ai_weights)]
+        if pkt.game_phase == GamePhase.TURN_HAND:
+            top = ai_bridge.compute_top_moves(pkt, ai_weights, max_moves=4)
+            if not top:
+                return [ai_bridge.compute_best_move(pkt, ai_weights)]
+            return top
+        return None
 
     config = MapConfig.load(args.config) if args.config else create_default_config()
     extractor = VisionExtractor(config)
@@ -236,7 +263,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f"prv=({res.packet.preview_row},{res.packet.preview_col})"
             )
             if args.debug:
-                vis = render_debug_overlay(frame, config, res.packet, res.preview_result, fps=0.0)
+                ai_moves = _compute_ai_moves(res.packet)
+                vis = render_debug_overlay(
+                    frame, config, res.packet, res.preview_result, fps=0.0, ai_moves=ai_moves
+                )
                 cv2.imshow("Tableturf Vision Debug", vis)
                 cv2.waitKey(0)
                 cv2.destroyAllWindows()
@@ -262,6 +292,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         min_period = 1.0 / args.fps_limit if args.fps_limit > 0 else 0.0
         ema_fps = 0.0
         prev_t = time.perf_counter()
+        cached_ai_moves = None
+        last_ai_turn = -1
+        last_ai_phase = None
 
         try:
             while True:
@@ -273,6 +306,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                 res = extractor.process_frame(frame)
                 sender.send_packet(res.packet)
 
+                if ai_bridge is not None:
+                    # Recompute AI suggestions when turn/phase changes (or live in TURN_HAND every 10 frames)
+                    if (
+                        res.packet.game_phase != last_ai_phase
+                        or res.packet.turn_left != last_ai_turn
+                        or (res.packet.game_phase == GamePhase.TURN_HAND and res.packet.seq_num % 10 == 0)
+                    ):
+                        cached_ai_moves = _compute_ai_moves(res.packet)
+                        last_ai_phase = res.packet.game_phase
+                        last_ai_turn = res.packet.turn_left
+
                 dt = t0 - prev_t
                 prev_t = t0
                 if dt > 0:
@@ -280,7 +324,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     ema_fps = inst_fps if ema_fps == 0.0 else 0.9 * ema_fps + 0.1 * inst_fps
 
                 if args.debug:
-                    vis = render_debug_overlay(frame, config, res.packet, res.preview_result, fps=ema_fps)
+                    vis = render_debug_overlay(
+                        frame, config, res.packet, res.preview_result, fps=ema_fps, ai_moves=cached_ai_moves
+                    )
                     cv2.imshow(win_name, vis)
                     key = cv2.waitKey(1) & 0xFF
                     if key == ord("p"):
@@ -292,6 +338,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                         cv2.imwrite(str(snap_dir / "latest_overlay.png"), vis)
                         cv2.imwrite(str(snap_dir / "latest_raw.png"), frame)
                         print(f"Saved snapshot -> debug_output/snap_{ts}_overlay.png (+ raw)")
+                    elif key == ord("r") and ai_bridge is not None and args.weights:
+                        try:
+                            from py_bridge import WeightsConfig
+
+                            ai_weights = WeightsConfig.load_json(args.weights)
+                            cached_ai_moves = _compute_ai_moves(res.packet)
+                            print(f"Hot-reloaded AI weights from {args.weights}")
+                        except Exception as exc:
+                            print(f"Weight reload failed: {exc}", file=sys.stderr)
                     elif key in (27, ord("q")) or cv2.getWindowProperty(win_name, cv2.WND_PROP_VISIBLE) < 1:
                         break
 

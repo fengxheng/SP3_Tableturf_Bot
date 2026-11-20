@@ -1,0 +1,153 @@
+"""Tests for Milestone 3: Python ctypes bridge, live AI Top-4 overlay, and self-play tuner (V2-03 §5)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from protocol import (
+    BOARD_MAX_SIZE,
+    BoardCell,
+    CardCell,
+    GamePhase,
+    HandCardInfo,
+    TableturfStatePacket,
+    crc16_ccitt,
+)
+from py_bridge import AIActionType, TableturfCoreBridge, WeightsConfig
+from tuner_sim import (
+    TableturfMatchSim,
+    evaluate_weights_paired,
+    mutate_weights,
+    replay_binary_session,
+)
+from vision.config import create_default_config
+from vision.debug_overlay import render_debug_overlay
+from vision.transport import FileRecorderSender
+
+
+@pytest.fixture(scope="module")
+def bridge() -> TableturfCoreBridge:
+    return TableturfCoreBridge()
+
+
+def test_bridge_crc16_and_packet_validation(bridge: TableturfCoreBridge) -> None:
+    assert bridge.crc16_ccitt(b"123456789") == crc16_ccitt(b"123456789") == 0x29B1
+
+    pkt = TableturfStatePacket(
+        seq_num=77,
+        game_phase=GamePhase.TURN_HAND,
+        turn_left=10,
+        my_sp=3,
+    )
+    raw = pkt.pack()
+    assert bridge.validate_packet(raw)
+
+    corrupted = bytearray(raw)
+    corrupted[300] ^= 0xFF
+    assert not bridge.validate_packet(bytes(corrupted))
+
+
+def test_bridge_weights_roundtrip_injection_and_header_export(
+    bridge: TableturfCoreBridge, tmp_path: Path
+) -> None:
+    default_w = bridge.get_default_weights()
+    assert len(default_w.stages) == 3
+    assert default_w.beam_width == 4
+    assert default_w.ply2_discount_pct == 45
+
+    # JSON save/load roundtrip
+    json_path = tmp_path / "weights.json"
+    default_w.save_json(json_path)
+    loaded_w = WeightsConfig.load_json(json_path)
+    assert loaded_w == default_w
+
+    # Hot weight injection: forcing high pass_threshold turns a legal move into PASS
+    pkt = TableturfStatePacket(game_phase=GamePhase.TURN_HAND, turn_left=10)
+    pkt.board[5, 5] = int(BoardCell.MY_NORMAL)
+    pkt.board[5, 6] = int(BoardCell.EMPTY)
+    pkt.hand[0] = HandCardInfo(valid=1, sp_cost=1, cell_count=1)
+    pkt.hand[0].grid[0, 0] = int(CardCell.NORMAL)
+
+    dec_default = bridge.compute_best_move(pkt, default_w)
+    assert dec_default.action_type == AIActionType.PLACE
+
+    pass_w = WeightsConfig.load_json(json_path)
+    pass_w.stages[0].pass_threshold = 50000
+    dec_pass = bridge.compute_best_move(pkt, pass_w)
+    assert dec_pass.action_type == AIActionType.PASS
+
+    # Export C99 header for STM32 Flash
+    hdr_path = tmp_path / "default_weights.h"
+    loaded_w.export_c_header(hdr_path)
+    hdr_text = hdr_path.read_text(encoding="utf-8")
+    assert "static const AI_WeightsConfig_t g_tuned_ai_weights" in hdr_text
+    assert ".ply2_discount_pct" in hdr_text
+    assert ".pass_threshold" in hdr_text
+
+
+def test_simulator_full_12_turn_match_and_mirror_symmetry(bridge: TableturfCoreBridge) -> None:
+    sim = TableturfMatchSim(bridge)
+    w = bridge.get_default_weights()
+
+    res = sim.play_match(w, w, seed=123)
+    assert res.score_a > 10
+    assert res.score_b > 10
+    assert res.score_a + res.score_b <= 9 * 26
+
+    # Mirror paired match (same weights vs same weights swapping sides) MUST be exact 0.500 / 0.0
+    wr, avg_diff = evaluate_weights_paired(sim, w, w, num_pairs=2, base_seed=7)
+    assert wr == pytest.approx(0.5)
+    assert avg_diff == pytest.approx(0.0)
+
+
+def test_mutate_weights_stays_in_bounds(bridge: TableturfCoreBridge) -> None:
+    import random
+
+    base = bridge.get_default_weights()
+    rng = random.Random(99)
+    for _ in range(10):
+        cand = mutate_weights(base, rng, scale=0.35)
+        assert 30 <= cand.ply2_discount_pct <= 60
+        for st in cand.stages:
+            assert 80 <= st.w_area <= 300
+            assert 0 <= st.w_sp_gain <= 800
+            assert -500 <= st.pass_threshold <= 500
+
+
+def test_replay_session_and_ai_top4_debug_overlay(
+    bridge: TableturfCoreBridge, tmp_path: Path
+) -> None:
+    cfg = create_default_config("overlay_test")
+    pkt = TableturfStatePacket(
+        seq_num=1,
+        game_phase=GamePhase.TURN_HAND,
+        turn_left=12,
+        my_sp=0,
+    )
+    pkt.board[0:26, 9:18] = int(BoardCell.EMPTY)
+    pkt.board[22, 13] = int(BoardCell.MY_SPECIAL)
+    pkt.board[4, 13] = int(BoardCell.ENEMY_SPECIAL)
+
+    c0 = HandCardInfo(valid=1, sp_cost=3, cell_count=4)
+    c0.grid[3:5, 3:5] = int(CardCell.NORMAL)
+    c0.grid[3, 3] = int(CardCell.SPECIAL)
+    pkt.hand[0] = c0
+
+    top4 = bridge.compute_top_moves(pkt, max_moves=4)
+    assert len(top4) >= 1
+    assert top4[0].action_type == AIActionType.PLACE
+
+    # Render 1080p overlay with AI Top-4 footprints & right-side HUD
+    frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    vis = render_debug_overlay(frame, cfg, pkt, ai_moves=top4, fps=60.0)
+    assert vis.shape == (1080, 1920, 3)
+
+    # Record & replay binary 1016B file
+    rec_path = tmp_path / "rec.bin"
+    with FileRecorderSender(rec_path) as rec:
+        rec.send_packet(pkt)
+    shown = replay_binary_session(bridge, rec_path)
+    assert shown == 1

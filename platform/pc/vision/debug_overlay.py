@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, List, Optional, Sequence
 
 import cv2
 import numpy as np
@@ -41,8 +41,9 @@ def render_debug_overlay(
     packet: TableturfStatePacket,
     preview_result: Optional[PreviewTrackResult] = None,
     fps: float = 0.0,
+    ai_moves: Optional[Sequence[Any]] = None,
 ) -> np.ndarray:
-    """Return a copy of frame_bgr annotated with board, hand, cursor, preview, and status HUD."""
+    """Return a copy of frame_bgr annotated with board, hand, cursor, preview, optional AI Top-4, and HUD."""
     vis = frame_bgr.copy()
     wall_mask = config.wall_mask_array()
 
@@ -60,6 +61,102 @@ def render_debug_overlay(
             else:
                 cv2.circle(vis, (cx, cy), 4, color, -1)
                 cv2.circle(vis, (cx, cy), 4, (0, 0, 0), 1)
+
+    # 1b. Draw AI Top-4 candidate moves as semi-transparent footprint + right-side HUD (V2-03 §5.2)
+    if ai_moves:
+        rank_colors = [
+            (0, 255, 128),   # #1: Vivid green-cyan
+            (255, 220, 0),   # #2: Cyan-blue
+            (0, 180, 255),   # #3: Orange
+            (220, 120, 255), # #4: Pink-purple
+        ]
+        half_x = max(5, int(sx * 0.44))
+        half_y = max(5, int(sy * 0.44))
+
+        # Overlay #1 move footprint semi-transparently, and #2..#4 as crisp thin outlines
+        overlay_layer = vis.copy()
+        drew_fill = False
+        for rank, mv in enumerate(ai_moves[:4]):
+            if int(mv.action_type) != 1:  # AI_ACTION_PLACE
+                continue
+            slot = int(mv.card_slot)
+            if slot < 0 or slot >= len(packet.hand) or not packet.hand[slot].valid:
+                continue
+            rot_grid = np.rot90(packet.hand[slot].grid, k=-int(mv.rotation))
+            nz_r, nz_c = np.nonzero(rot_grid != int(CardCell.EMPTY))
+            color = rank_colors[rank]
+            for dr, dc in zip(nz_r, nz_c):
+                br = int(mv.anchor_row) + int(dr)
+                bc = int(mv.anchor_col) + int(dc)
+                if not (0 <= br < BOARD_MAX_SIZE and 0 <= bc < BOARD_MAX_SIZE):
+                    continue
+                cx = int(round(ox + bc * sx))
+                cy = int(round(oy + br * sy))
+                if rank == 0:
+                    cv2.rectangle(
+                        overlay_layer,
+                        (cx - half_x, cy - half_y),
+                        (cx + half_x, cy + half_y),
+                        color,
+                        -1,
+                    )
+                    drew_fill = True
+                    cv2.rectangle(vis, (cx - half_x, cy - half_y), (cx + half_x, cy + half_y), color, 2)
+                    if int(rot_grid[dr, dc]) == int(CardCell.SPECIAL):
+                        cv2.circle(vis, (cx, cy), 7, (0, 255, 255), 2)
+                else:
+                    inset = rank * 2
+                    cv2.rectangle(
+                        vis,
+                        (cx - half_x + inset, cy - half_y + inset),
+                        (cx + half_x - inset, cy + half_y - inset),
+                        color,
+                        1,
+                    )
+        if drew_fill:
+            cv2.addWeighted(overlay_layer, 0.30, vis, 0.70, 0.0, vis)
+
+        # Compact right-side AI Top-4 score panel
+        px0, py0 = 1365, 52
+        pw, ph = 540, 34 + len(ai_moves[:4]) * 44
+        cv2.rectangle(vis, (px0, py0), (px0 + pw, py0 + ph), (18, 18, 24), -1)
+        cv2.rectangle(vis, (px0, py0), (px0 + pw, py0 + ph), (90, 90, 110), 1)
+        cv2.putText(
+            vis,
+            "C99 AI Top Candidates (r=reload weights)",
+            (px0 + 10, py0 + 22),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (220, 230, 255),
+            1,
+            cv2.LINE_AA,
+        )
+        for rank, mv in enumerate(ai_moves[:4]):
+            color = rank_colors[rank]
+            y_line1 = py0 + 48 + rank * 44
+            y_line2 = y_line1 + 18
+            act = int(mv.action_type)
+            if act == 1:
+                hdr = (
+                    f"#{rank+1} S{mv.card_slot} R{mv.rotation} "
+                    f"{'SP' if mv.use_sp else 'NM'} ({mv.anchor_row},{mv.anchor_col}) "
+                    f"TOT={mv.total_score}"
+                )
+            elif act == 2:
+                hdr = f"#{rank+1} PASS (discard S{mv.card_slot}) TOT={mv.total_score}"
+            elif act == 3:
+                hdr = f"#{rank+1} MULLIGAN: KEEP (cells={mv.total_score})"
+            elif act == 4:
+                hdr = f"#{rank+1} MULLIGAN: REDRAW (cells={mv.total_score})"
+            else:
+                hdr = f"#{rank+1} NONE"
+            bd = mv.breakdown
+            sub = (
+                f"   area={bd.area_score} sp+={bd.sp_gain_score} adv={bd.advance_score} "
+                f"blk={bd.block_score} hole=-{bd.dead_hole_penalty} p2={bd.ply2_score}"
+            )
+            cv2.putText(vis, hdr, (px0 + 10, y_line1), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
+            cv2.putText(vis, sub, (px0 + 10, y_line2), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (185, 195, 205), 1, cv2.LINE_AA)
 
     # 2. Draw preview diff cells and IoU anchor crosshair
     if preview_result is not None and preview_result.diff_map is not None:

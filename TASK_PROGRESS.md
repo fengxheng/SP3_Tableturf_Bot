@@ -128,9 +128,11 @@ sp3/
 - [x] **2.3 `core/tableturf_fsm.h / .c`**：`Tableturf_HAL_t` 回调解耦的两段式视觉闭环状态机与 `2×2 + 2` 二维光标最短路径导航（含 `PREVIEW_NONE (-128)` 严校验、Pass/Special 视觉确认、`turn_left != active_turn` 防早退、8s 防卡死超时、阶段突变 `clear_queue()`）
 - [x] **2.4 `platform/pc/CMakeLists.txt` 与 C99 单元测试 (`tests/test_core_c99.c`)**：以 `-std=c99 -Wall -Wextra -Werror -Wpedantic -O2` 零警告编出 `libtableturf_core.dll` 与 `test_core_c99.exe`，9 项 C99 单测全过；已完成真实 Turn 9 1016B 包 Python->C99 DLL 跨语言 CRC16 校验与 2-Ply 基准测试（PC 端单次 `0.72 ms`）
 
-### Milestone 3：PC 端调参桥接与仿真 (`platform/pc/`)
-- [ ] `py_bridge.py` (`ctypes` 封装加载 `libtableturf_core.dll/.so` + 权重热注入)
-- [ ] `tuner_sim.py`（离线回放/自博弈调参 + 一键导出 `default_weights.h`）
+### Milestone 3：PC 端调参桥接与仿真 (`platform/pc/`) —— 已完成并验收（Checklist Step 3）
+- [x] **3.1 `platform/pc/py_bridge.py`**：`ctypes` 封装加载 `libtableturf_core.dll/.so`，镜像 `AI_WeightsConfig_t` / `AI_Decision_t` / `AI_ScoreBreakdown_t`，支持权重 JSON 读写、热注入与一键导出 STM32 Flash C99 头文件（已通过 `gcc -std=c99 -Werror -fsyntax-only` 验证）
+- [x] **3.2 实时 AI Top-4 可视化热调参 (`debug_overlay.py`, `vision_extractor.py`)**：`vision_extractor.py` 新增 `--ai` 与 `--weights <weights.json>`（窗口内按 `r` 键热重载权重），在 1080p Debug 画面直接半透明叠加 Top-4 候选落子与右侧 6 维分项得分面板
+- [x] **3.3 `platform/pc/tuner_sim.py`**：12 回合双人同时出牌占地斗士模拟器（含大/小牌覆盖与同格数对撞变墙、8 邻域 SP 充能、精确 `DeckSummary`、镜像换边去偏评估）、`(1+λ)` 进化策略自动调参（实测 `35.3 games/s`）、1016B 录制文件离线回放与一键导出 `default_weights.h`
+- [x] **3.4 自动化单元测试 (`tests/test_pc_bridge_and_tuner.py`)**：全量 `uv run pytest -v` 18 项测试通过（PC 视觉 13 项 + 桥接/调参/叠加层 5 项）
 
 ### Milestone 4：STM32F407 嵌入式适配与双端实机联调 (`platform/stm32f407/`)
 - [ ] `hal_hid_gamepad.c`（HORI Pokken USB HID + 8ms 主循环报点）
@@ -150,9 +152,14 @@ sp3/
   ```powershell
   uv run python platform/pc/calibrate.py --config platform/pc/configs/map_config_default.json
   ```
-- 实时视觉提取与 Debug 叠加（窗口内按 `p` 一键保存叠加图+原始图到 `debug_output/`）：
+- 实时视觉提取与 Debug 叠加（加 `--ai` 开启实时 C99 Top-4 推荐叠加，窗口内按 `p` 截图、按 `r` 热重载权重）：
   ```powershell
-  uv run python platform/pc/vision_extractor.py --config platform/pc/configs/map_config_default.json --debug
+  uv run python platform/pc/vision_extractor.py --config platform/pc/configs/map_config_default.json --debug --ai
+  ```
+- 离线自博弈性能基准与自动权重调参（并一键导出 STM32 权重头文件）：
+  ```powershell
+  uv run python platform/pc/tuner_sim.py --mode bench --games 20
+  uv run python platform/pc/tuner_sim.py --mode tune --generations 10 --games 12 --save-json platform/pc/configs/tuned_weights.json --export-header core/default_weights.h
   ```
 
 ### PC 端 C99 核心编译与单测（MinGW64 GCC + CMake + Ninja）
@@ -183,4 +190,5 @@ sp3/
 | 2026-11-20 | PC Vision (火焰防串扰) | 解耦 5×5 紧中心格子分类与 13×13 预览采样，新增 `persistent_special` 3 帧锁存防抖（修复 `002316`） | `167b563` |
 | 2026-11-20 | PC Vision (设备选择) | 新增 `capture_device.py`，支持 Windows MSMF 设备枚举、交互选择、名称子串匹配与 `--list-devices`（13 项单测通过） | `989d04a` |
 | 2026-11-20 | Planning | 补齐 `TASK_PROGRESS.md` 完整记录与 Milestone 1 后续 3 项增强 Backlog，正式启动 Milestone 2 | `f637251` |
-| 2026-11-20 | C99 Core (M2) | 完成 `core/tableturf_types.h`、`tableturf_ai.h/.c`、`tableturf_fsm.h/.c`、`CMakeLists.txt` 与 `tests/test_core_c99.c`（9/9 C99 单测全过、零警告编出 DLL、Python->C99 1016B 实机帧校验通过且 2-Ply 耗时 0.72ms） | 待提交 |
+| 2026-11-20 | C99 Core (M2) | 完成 `core/tableturf_types.h`、`tableturf_ai.h/.c`、`tableturf_fsm.h/.c`、`CMakeLists.txt` 与 `tests/test_core_c99.c`（9/9 C99 单测全过、零警告编出 DLL、Python->C99 1016B 实机帧校验通过且 2-Ply 耗时 0.72ms） | `df6da4d` |
+| 2026-11-20 | PC Bridge & Tuner (M3) | 完成 `py_bridge.py`、`tuner_sim.py`（35.3 games/s 同时出牌自博弈 + 进化调参 + C99 权重头导出）、实时 Top-4 叠加与 `r` 键热重载权重（18/18 pytest + 9/9 CTest 全过） | 待提交 |
