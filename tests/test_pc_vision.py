@@ -444,6 +444,26 @@ def test_persistent_special_lifecycle_rules() -> None:
     det.update(_make_board_frame(base), phase=GamePhase.TURN_HAND, turn_left=12)
     assert np.all(det.persistent_special == 0)
 
+    # Mass-glitch dimmed-frame guard: >=6 sudden MY_SPECIAL cells in one frame must NOT latch
+    b_dim = base.copy()
+    for r in range(5, 13):
+        b_dim[r, 12] = int(BoardCell.MY_SPECIAL)
+    f_dim = _make_board_frame(b_dim)
+    for _ in range(5):
+        det.update(f_dim, phase=GamePhase.TURN_HAND, turn_left=5)
+    assert np.all(det.persistent_special == 0)
+
+    # Same-team consistency: MY_SPECIAL overwritten by ENEMY_NORMAL clears after 3 frames
+    for _ in range(3):
+        det.update(f_b1, phase=GamePhase.TURN_HAND, turn_left=5)
+    assert det.persistent_special[10, 12] == int(BoardCell.MY_SPECIAL)
+    b_over = b1.copy()
+    b_over[10, 12] = int(BoardCell.ENEMY_NORMAL)
+    f_over = _make_board_frame(b_over)
+    for _ in range(3):
+        det.update(f_over, phase=GamePhase.TURN_HAND, turn_left=4)
+    assert det.persistent_special[10, 12] == 0
+
 
 # ---------------------------------------------------------------------------
 # 6. Preview Tracker IoU Tests (V2-02 §5)

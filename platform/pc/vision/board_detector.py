@@ -11,9 +11,11 @@ from protocol import BOARD_MAX_SIZE, BoardCell, GamePhase
 from vision.color_utils import bgr_to_lab, classify_lab_nearest, sample_points_mean_bgr
 from vision.config import BoardConfig, MapConfig
 
-_CHROMATIC_CELLS = (
+_MY_TEAM_CELLS = (
     int(BoardCell.MY_NORMAL),
     int(BoardCell.MY_SPECIAL),
+)
+_ENEMY_TEAM_CELLS = (
     int(BoardCell.ENEMY_NORMAL),
     int(BoardCell.ENEMY_SPECIAL),
 )
@@ -152,27 +154,35 @@ class BoardDetector:
         latch_frames = max(1, int(self.cfg.special_latch_frames))
         wall_clear_frames = max(1, int(self.cfg.wall_clear_frames))
 
-        # Require N consecutive clean frames before latching a new special cell
-        # (prevents 1-frame neighbor flame flicker from permanently poisoning a normal tile)
         is_my_sp = raw_board == int(BoardCell.MY_SPECIAL)
         is_enemy_sp = raw_board == int(BoardCell.ENEMY_SPECIAL)
 
-        self._my_sp_confirm_counts[is_my_sp] = np.minimum(
-            self._my_sp_confirm_counts[is_my_sp] + 1, 255
-        )
-        self._my_sp_confirm_counts[~is_my_sp] = 0
+        # Dimmed-frame mass-glitch guard: in Tableturf each card adds at most 1 special cell
+        # per turn. If >= 6 unlatched cells suddenly classify as MY_SPECIAL in one frame
+        # (e.g., transient board dimming), skip latching so MY_NORMAL tiles can never be poisoned.
+        new_my_sp_cnt = int(np.count_nonzero(is_my_sp & (self.persistent_special != int(BoardCell.MY_SPECIAL))))
+        if new_my_sp_cnt < 6:
+            self._my_sp_confirm_counts[is_my_sp] = np.minimum(
+                self._my_sp_confirm_counts[is_my_sp] + 1, 255
+            )
+            self._my_sp_confirm_counts[~is_my_sp] = 0
+            self.persistent_special[self._my_sp_confirm_counts >= latch_frames] = int(
+                BoardCell.MY_SPECIAL
+            )
+        else:
+            self._my_sp_confirm_counts.fill(0)
 
-        self._en_sp_confirm_counts[is_enemy_sp] = np.minimum(
-            self._en_sp_confirm_counts[is_enemy_sp] + 1, 255
-        )
-        self._en_sp_confirm_counts[~is_enemy_sp] = 0
-
-        self.persistent_special[self._my_sp_confirm_counts >= latch_frames] = int(
-            BoardCell.MY_SPECIAL
-        )
-        self.persistent_special[self._en_sp_confirm_counts >= latch_frames] = int(
-            BoardCell.ENEMY_SPECIAL
-        )
+        new_en_sp_cnt = int(np.count_nonzero(is_enemy_sp & (self.persistent_special != int(BoardCell.ENEMY_SPECIAL))))
+        if new_en_sp_cnt < 6:
+            self._en_sp_confirm_counts[is_enemy_sp] = np.minimum(
+                self._en_sp_confirm_counts[is_enemy_sp] + 1, 255
+            )
+            self._en_sp_confirm_counts[~is_enemy_sp] = 0
+            self.persistent_special[self._en_sp_confirm_counts >= latch_frames] = int(
+                BoardCell.ENEMY_SPECIAL
+            )
+        else:
+            self._en_sp_confirm_counts.fill(0)
 
         # Static wall cells can never be persistent special
         self.persistent_special[self.wall_mask] = 0
@@ -180,18 +190,27 @@ class BoardDetector:
         # Check existing latched special cells
         latched_mask = self.persistent_special != 0
         if np.any(latched_mask):
-            # Rule 2: Collision-to-wall clear (3 consecutive CELL_WALL frames -> clear latch)
-            seen_as_wall = latched_mask & (raw_board == int(BoardCell.WALL))
-            self._wall_confirm_counts[seen_as_wall] += 1
-            self._wall_confirm_counts[~seen_as_wall] = 0
+            is_my_team = np.isin(raw_board, _MY_TEAM_CELLS)
+            is_en_team = np.isin(raw_board, _ENEMY_TEAM_CELLS)
+            # Same-team color consistency: MY_SPECIAL only holds on MY_* tiles;
+            # ENEMY_SPECIAL only holds on ENEMY_* tiles. Otherwise (collision WALL, EMPTY,
+            # or overwritten by opposite team) increment clear counter -> clear after N frames.
+            still_consistent = (
+                ((self.persistent_special == int(BoardCell.MY_SPECIAL)) & is_my_team)
+                | ((self.persistent_special == int(BoardCell.ENEMY_SPECIAL)) & is_en_team)
+            )
+            invalidated = latched_mask & (~still_consistent)
+            self._wall_confirm_counts[invalidated] = np.minimum(
+                self._wall_confirm_counts[invalidated] + 1, 255
+            )
+            self._wall_confirm_counts[~invalidated] = 0
 
-            cleared = seen_as_wall & (self._wall_confirm_counts >= wall_clear_frames)
+            cleared = invalidated & (self._wall_confirm_counts >= wall_clear_frames)
             self.persistent_special[cleared] = 0
             self._wall_confirm_counts[cleared] = 0
 
-            # Rule 3: While cell remains chromatic, preserve latched special type (immune to pulse)
-            is_chromatic = np.isin(raw_board, _CHROMATIC_CELLS)
-            keep_mask = (self.persistent_special != 0) & is_chromatic
+            # Rule 3: Preserve latched special type while same-team chromatic (immune to pulse)
+            keep_mask = (self.persistent_special != 0) & still_consistent
             board[keep_mask] = self.persistent_special[keep_mask]
 
         return board

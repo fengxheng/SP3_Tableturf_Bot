@@ -114,9 +114,14 @@ class VisionExtractor:
         hand_res = self.hand_detector.update(frame_bgr, phase=phase, turn_left=turn_left)
 
         # 3. 27x27 board & persistent_special lifecycle
-        # Freeze clean_board immediately if raw_phase already left TURN_HAND (prevents
-        # preview frames from polluting clean_board during the N-frame phase debounce window)
-        allow_clean_latch = (phase == GamePhase.TURN_HAND) and (raw_phase == GamePhase.TURN_HAND)
+        # Freeze clean_board & persistent_special immediately if raw_phase left TURN_HAND
+        # OR if Special Attack mode is active (game dims the entire board by ~50L when
+        # Special is toggled on, which would otherwise misclassify MY_NORMAL as MY_SPECIAL).
+        allow_clean_latch = (
+            (phase == GamePhase.TURN_HAND)
+            and (raw_phase == GamePhase.TURN_HAND)
+            and (hand_res.special_active == 0)
+        )
         board_res = self.board_detector.update(
             frame_bgr, phase=phase, turn_left=turn_left, allow_clean_latch=allow_clean_latch
         )

@@ -191,4 +191,5 @@ sp3/
 | 2026-11-20 | PC Vision (设备选择) | 新增 `capture_device.py`，支持 Windows MSMF 设备枚举、交互选择、名称子串匹配与 `--list-devices`（13 项单测通过） | `989d04a` |
 | 2026-11-20 | Planning | 补齐 `TASK_PROGRESS.md` 完整记录与 Milestone 1 后续 3 项增强 Backlog，正式启动 Milestone 2 | `f637251` |
 | 2026-11-20 | C99 Core (M2) | 完成 `core/tableturf_types.h`、`tableturf_ai.h/.c`、`tableturf_fsm.h/.c`、`CMakeLists.txt` 与 `tests/test_core_c99.c`（9/9 C99 单测全过、零警告编出 DLL、Python->C99 1016B 实机帧校验通过且 2-Ply 耗时 0.72ms） | `df6da4d` |
-| 2026-11-20 | PC Bridge & Tuner (M3) | 完成 `py_bridge.py`、`tuner_sim.py`（35.3 games/s 同时出牌自博弈 + 进化调参 + C99 权重头导出）、实时 Top-4 叠加与 `r` 键热重载权重（18/18 pytest + 9/9 CTest 全过） | 待提交 |
+| 2026-11-20 | PC Bridge & Tuner (M3) | 完成 `py_bridge.py`、`tuner_sim.py`（35.3 games/s 同时出牌自博弈 + 进化调参 + C99 权重头导出）、实时 Top-4 叠加与 `r` 键热重载权重（18/18 pytest + 9/9 CTest 全过） | `9568aee` |
+| 2026-11-21 | PC Vision (热修复) | 修复开启 Special 压暗棋盘导致全盘 `MY_NORMAL` 被批量误锁成 `MY_SPECIAL` 的严重 Bug（`special_active==1` 冻结底盘 + 单帧 `>=6` 异常锁存熔断 + 同阵营一致性清理），并在左侧手牌区增加 `AI #1` 绿框与旋转提示 | 待提交 |

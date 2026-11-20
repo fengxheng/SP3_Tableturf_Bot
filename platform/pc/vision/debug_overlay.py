@@ -116,6 +116,34 @@ def render_debug_overlay(
         if drew_fill:
             cv2.addWeighted(overlay_layer, 0.30, vis, 0.70, 0.0, vis)
 
+        # Highlight the #1 recommended card directly on the left 2x2 hand panel
+        best_mv = ai_moves[0]
+        if int(best_mv.action_type) in (1, 2):  # PLACE or PASS
+            bslot = int(best_mv.card_slot)
+            if 0 <= bslot < len(config.hand.slots):
+                scfg = config.hand.slots[bslot]
+                bx0 = int(round(scfg.grid_origin_xy[0] - scfg.grid_step_xy[0] * 0.65))
+                by0 = int(round(scfg.grid_origin_xy[1] - scfg.grid_step_xy[1] * 0.65))
+                bx1 = int(round(scfg.grid_origin_xy[0] + scfg.grid_step_xy[0] * 7.65))
+                by1 = int(round(scfg.grid_origin_xy[1] + scfg.grid_step_xy[1] * 7.65))
+                cv2.rectangle(vis, (bx0, by0), (bx1, by1), (0, 255, 128), 3)
+                rot_hint = {0: "NoRot", 1: "X x1", 2: "X x2", 3: "Y x1"}.get(int(best_mv.rotation), "")
+                if int(best_mv.action_type) == 2:
+                    tag = "AI #1: PASS"
+                else:
+                    tag = f"AI #1 {'SP ' if best_mv.use_sp else ''}{rot_hint}"
+                cv2.rectangle(vis, (bx0, max(42, by0 - 24)), (bx0 + 175, by0), (0, 140, 60), -1)
+                cv2.putText(
+                    vis,
+                    tag,
+                    (bx0 + 6, max(58, by0 - 6)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.52,
+                    (255, 255, 255),
+                    2,
+                    cv2.LINE_AA,
+                )
+
         # Compact right-side AI Top-4 score panel
         px0, py0 = 1365, 52
         pw, ph = 540, 34 + len(ai_moves[:4]) * 44
