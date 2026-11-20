@@ -117,20 +117,53 @@ class VisionExtractor:
         # Freeze clean_board & persistent_special immediately if raw_phase left TURN_HAND
         # OR if Special Attack mode is active (game dims the entire board by ~50L when
         # Special is toggled on, which would otherwise misclassify MY_NORMAL as MY_SPECIAL).
+        # Meanwhile, when Special is active in TURN_HAND, capture a dimmed clean snapshot
+        # (clean_special_board_lab) so Special Attack TURN_BOARD preview diffing stays exact!
         allow_clean_latch = (
             (phase == GamePhase.TURN_HAND)
             and (raw_phase == GamePhase.TURN_HAND)
             and (hand_res.special_active == 0)
         )
+        latch_special_clean = (
+            (phase == GamePhase.TURN_HAND)
+            and (raw_phase == GamePhase.TURN_HAND)
+            and (hand_res.special_active == 1)
+        )
         board_res = self.board_detector.update(
-            frame_bgr, phase=phase, turn_left=turn_left, allow_clean_latch=allow_clean_latch
+            frame_bgr,
+            phase=phase,
+            turn_left=turn_left,
+            allow_clean_latch=allow_clean_latch,
+            latch_special_clean=latch_special_clean,
         )
 
         # 4. Preview anchor tracking (only active in TURN_BOARD)
         if phase == GamePhase.TURN_BOARD:
+            # Auto-pick between normal clean_board_lab and dimmed clean_special_board_lab
+            # by choosing whichever reference has smaller median Lab distance on playable cells.
+            ref_lab = board_res.clean_board_lab
+            if board_res.clean_special_board_lab is not None:
+                if ref_lab is None:
+                    ref_lab = board_res.clean_special_board_lab
+                else:
+                    play = ~self.board_detector.wall_mask
+                    d_norm = float(
+                        np.median(np.linalg.norm(board_res.raw_lab[play] - ref_lab[play], axis=-1))
+                    )
+                    d_spec = float(
+                        np.median(
+                            np.linalg.norm(
+                                board_res.raw_lab[play] - board_res.clean_special_board_lab[play],
+                                axis=-1,
+                            )
+                        )
+                    )
+                    if d_spec < d_norm:
+                        ref_lab = board_res.clean_special_board_lab
+
             preview_res = self.preview_tracker.track(
                 current_board_lab=board_res.raw_lab,
-                clean_board_lab=board_res.clean_board_lab,
+                clean_board_lab=ref_lab,
                 hand=hand_res.hand,
                 clean_board_cells=board_res.board,
                 persistent_special=board_res.persistent_special,

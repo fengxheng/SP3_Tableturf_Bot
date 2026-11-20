@@ -76,9 +76,8 @@ class HandDetector:
             frame_bgr, xs, ys, radius=self.hand_cfg.sample_radius
         )
         means_lab = bgr_to_lab(means_bgr)
-        # Weight L higher than a/b so dark card artwork behind empty cells never triggers yellow
         grid_cls, _ = classify_lab_nearest(
-            means_lab, self._card_palette_lab, weights=(1.5, 1.0, 1.0)
+            means_lab, self._card_palette_lab, weights=(1.0, 1.0, 1.0)
         )
         grid = grid_cls.astype(np.uint8)
 

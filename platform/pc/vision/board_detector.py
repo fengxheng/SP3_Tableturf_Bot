@@ -24,8 +24,9 @@ _ENEMY_TEAM_CELLS = (
 @dataclass
 class BoardDetectionResult:
     board: np.ndarray               # (27, 27) uint8 BoardCell values
-    raw_lab: np.ndarray             # (27, 27, 3) float32 sampled Lab colors
-    clean_board_lab: Optional[np.ndarray]  # (27, 27, 3) float32 latched clean board Lab
+    raw_lab: np.ndarray             # (27, 27, 3) float32 sampled Lab colors (preview radius)
+    clean_board_lab: Optional[np.ndarray]          # (27, 27, 3) float32 latched normal clean board Lab
+    clean_special_board_lab: Optional[np.ndarray]  # (27, 27, 3) float32 latched dimmed Special clean board Lab
     persistent_special: np.ndarray  # (27, 27) uint8 (0, MY_SPECIAL=3, or ENEMY_SPECIAL=5)
 
 
@@ -61,8 +62,10 @@ class BoardDetector:
         self._wall_confirm_counts: np.ndarray = np.zeros(
             (BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=np.uint8
         )
-        # Clean board Lab snapshot latched in PHASE_TURN_HAND (no preview ghost)
+        # Clean board Lab snapshots latched in PHASE_TURN_HAND (no preview ghost)
         self.clean_board_lab: Optional[np.ndarray] = None
+        # Dimmed clean board Lab snapshot latched while special_active==1 in PHASE_TURN_HAND
+        self.clean_special_board_lab: Optional[np.ndarray] = None
         self.last_clean_board: np.ndarray = np.full(
             (BOARD_MAX_SIZE, BOARD_MAX_SIZE), int(BoardCell.WALL), dtype=np.uint8
         )
@@ -74,6 +77,7 @@ class BoardDetector:
         self._en_sp_confirm_counts.fill(0)
         self._wall_confirm_counts.fill(0)
         self.clean_board_lab = None
+        self.clean_special_board_lab = None
 
     def sample_board_lab(self, frame_bgr: np.ndarray) -> np.ndarray:
         """Vectorized tight patch (default 5x5) mean BGR -> CIE Lab for 6-class tile classification."""
@@ -106,6 +110,7 @@ class BoardDetector:
         phase: GamePhase,
         turn_left: int,
         allow_clean_latch: bool = True,
+        latch_special_clean: bool = False,
     ) -> BoardDetectionResult:
         """Process one frame: classify board, maintain persistent_special, and latch clean_board."""
         # Rule 1 (V2-02 §4.2): Force-clear persistent_special on match start / end / turn 12
@@ -121,11 +126,16 @@ class BoardDetector:
 
         if phase == GamePhase.TURN_HAND:
             if allow_clean_latch:
-                # Update persistent_special & clean_board only from truly clean frames
+                # Update persistent_special & normal clean_board only from un-dimmed clean frames
                 final_board = self._apply_persistent_special(raw_board)
                 self.clean_board_lab = preview_lab.copy()
+                self.clean_special_board_lab = None
                 self.last_clean_board = final_board.copy()
             else:
+                if latch_special_clean:
+                    # Capture dimmed clean board for Special Attack TURN_BOARD preview diffing
+                    # without touching persistent_special or last_clean_board!
+                    self.clean_special_board_lab = preview_lab.copy()
                 final_board = (
                     self.last_clean_board.copy()
                     if self.clean_board_lab is not None
@@ -145,6 +155,7 @@ class BoardDetector:
             board=final_board,
             raw_lab=preview_lab,
             clean_board_lab=self.clean_board_lab,
+            clean_special_board_lab=self.clean_special_board_lab,
             persistent_special=self.persistent_special.copy(),
         )
 

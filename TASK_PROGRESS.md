@@ -118,7 +118,7 @@ sp3/
 - [x] **1.11 实机 1080p 画面标定验收（Checklist Step 2）**
   - 完成 Main Street 全套 1080p 标定与完整对局（40 帧实机样本，含 `002316` 火焰边界回归用例）回放验证：全部 `1~12` 回合、全部 5 种阶段、6 槽小鱿鱼光标与常规斜纹预览 IoU（`0.80~1.00`）全部通过。
 - [ ] **1.12 Milestone 1 后续增强项（非阻塞 Backlog，联调阶段按需补齐）**
-  - [ ] **Special Attack 发动上盘态预览框跟踪（`000810` 场景）**：开启 Special 上棋盘时整盘压暗（`ΔL ≈ -52`）且特殊格周围带光效，需补充针对 Special 上盘态的预览高亮条纹提取与 IoU 定位。
+  - [x] **Special Attack 发动上盘态预览框跟踪（`000810` / `015721` 场景）**：已通过双干净底盘快照（常规 `clean_board_lab` + 压暗态 `clean_special_board_lab` 自动择优对比）彻底解决 Special 上盘时整盘误亮绿框问题，同时校准碰撞银灰墙壁 Lab 色卡（`[175, 128, 128]`）。
   - [ ] **`deck_info` 牌库宏观特征记牌器**：当前按规范填 `0xFF`（未知）；后续可在 PC 端基于已出场手牌做本地记牌器，实时填充 `has_1cell_card / has_2cell_card / rem_big_cards` 以提升 AI 死穴豁免准确度。
   - [ ] **多局连续自动挂机菜单 & 多地图配置扩展**：将「要继续对战吗？」(`001612`) 与「请选择牌组」(`001623`) 纳入连续自动挂机流程（自动按 `A` 进下一局），并按需用 `calibrate.py` 扩展其余对战地图的 `map_config_<name>.json`。
 
@@ -192,4 +192,5 @@ sp3/
 | 2026-11-20 | Planning | 补齐 `TASK_PROGRESS.md` 完整记录与 Milestone 1 后续 3 项增强 Backlog，正式启动 Milestone 2 | `f637251` |
 | 2026-11-20 | C99 Core (M2) | 完成 `core/tableturf_types.h`、`tableturf_ai.h/.c`、`tableturf_fsm.h/.c`、`CMakeLists.txt` 与 `tests/test_core_c99.c`（9/9 C99 单测全过、零警告编出 DLL、Python->C99 1016B 实机帧校验通过且 2-Ply 耗时 0.72ms） | `df6da4d` |
 | 2026-11-20 | PC Bridge & Tuner (M3) | 完成 `py_bridge.py`、`tuner_sim.py`（35.3 games/s 同时出牌自博弈 + 进化调参 + C99 权重头导出）、实时 Top-4 叠加与 `r` 键热重载权重（18/18 pytest + 9/9 CTest 全过） | `9568aee` |
-| 2026-11-21 | PC Vision (热修复) | 修复开启 Special 压暗棋盘导致全盘 `MY_NORMAL` 被批量误锁成 `MY_SPECIAL` 的严重 Bug（`special_active==1` 冻结底盘 + 单帧 `>=6` 异常锁存熔断 + 同阵营一致性清理），并在左侧手牌区增加 `AI #1` 绿框与旋转提示 | 待提交 |
+| 2026-11-21 | PC Vision (热修复) | 修复开启 Special 压暗棋盘导致全盘 `MY_NORMAL` 被批量误锁成 `MY_SPECIAL` 的严重 Bug（`special_active==1` 冻结底盘 + 单帧 `>=6` 异常锁存熔断 + 同阵营一致性清理），并在左侧手牌区增加 `AI #1` 绿框与旋转提示 | `7c7ba9c` |
+| 2026-11-21 | Rules & Vision (实机打磨) | 核对 9 页官方规则并加固 `0-SP` 防护与模拟器大招优先级（`ae42d84`）；修复火焰闪烁跨帧锁存与 AI 每回合锁存防跳动（`a5a4a55`）；新增 Special 压暗双底盘预览对比消除上盘满屏绿框、校准碰撞银灰墙壁色卡 | 待提交 |
