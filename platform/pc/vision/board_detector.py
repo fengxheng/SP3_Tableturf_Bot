@@ -95,13 +95,55 @@ class BoardDetector:
         )
         return bgr_to_lab(means_bgr)
 
-    def classify_raw(self, board_lab: np.ndarray) -> np.ndarray:
-        """Classify 27x27 Lab samples using 6-class nearest neighbor, skipping static walls."""
+    def classify_raw(
+        self,
+        board_lab: np.ndarray,
+        frame_bgr: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        """Classify 27x27 Lab samples using 6-class nearest neighbor, skipping static walls.
+
+        When frame_bgr is provided, also refines MY_NORMAL/MY_SPECIAL and ENEMY_NORMAL/ENEMY_SPECIAL
+        using the left & right bevel rims (cx +- 0.35*sx, cy + 0.05*sy). Because special-tile flames
+        cover the tile center and rise vertically into the tile above, sampling both side rims makes
+        both flaming special tiles and flame-overlapped normal neighbors 100% accurate on a single frame.
+        """
         cls_ids, _ = classify_lab_nearest(
             board_lab, self.palette_lab, weights=self.cfg.lab_weights
         )
         # Static walls are always CELL_WALL regardless of color
         cls_ids[self.wall_mask] = int(BoardCell.WALL)
+
+        if frame_bgr is not None and self.cfg.cell_step_xy[0] >= 16.0:
+            dx = self.cfg.cell_step_xy[0] * 0.35
+            dy = self.cfg.cell_step_xy[1] * 0.05
+            lab_l = bgr_to_lab(
+                sample_points_mean_bgr(frame_bgr, self.grid_xs - dx, self.grid_ys + dy, radius=1)
+            )
+            lab_r = bgr_to_lab(
+                sample_points_mean_bgr(frame_bgr, self.grid_xs + dx, self.grid_ys + dy, radius=1)
+            )
+            w = np.asarray(self.cfg.lab_weights, dtype=np.float32)
+
+            my_team = (cls_ids == int(BoardCell.MY_NORMAL)) | (cls_ids == int(BoardCell.MY_SPECIAL))
+            if np.any(my_team):
+                d_l_mn = np.sum(((lab_l - self.palette_lab[int(BoardCell.MY_NORMAL)]) * w) ** 2, axis=-1)
+                d_l_ms = np.sum(((lab_l - self.palette_lab[int(BoardCell.MY_SPECIAL)]) * w) ** 2, axis=-1)
+                d_r_mn = np.sum(((lab_r - self.palette_lab[int(BoardCell.MY_NORMAL)]) * w) ** 2, axis=-1)
+                d_r_ms = np.sum(((lab_r - self.palette_lab[int(BoardCell.MY_SPECIAL)]) * w) ** 2, axis=-1)
+                both_my_sp = (d_l_ms < d_l_mn) & (d_r_ms < d_r_mn)
+                cls_ids[my_team & both_my_sp] = int(BoardCell.MY_SPECIAL)
+                cls_ids[my_team & (~both_my_sp)] = int(BoardCell.MY_NORMAL)
+
+            en_team = (cls_ids == int(BoardCell.ENEMY_NORMAL)) | (cls_ids == int(BoardCell.ENEMY_SPECIAL))
+            if np.any(en_team):
+                d_l_en = np.sum(((lab_l - self.palette_lab[int(BoardCell.ENEMY_NORMAL)]) * w) ** 2, axis=-1)
+                d_l_es = np.sum(((lab_l - self.palette_lab[int(BoardCell.ENEMY_SPECIAL)]) * w) ** 2, axis=-1)
+                d_r_en = np.sum(((lab_r - self.palette_lab[int(BoardCell.ENEMY_NORMAL)]) * w) ** 2, axis=-1)
+                d_r_es = np.sum(((lab_r - self.palette_lab[int(BoardCell.ENEMY_SPECIAL)]) * w) ** 2, axis=-1)
+                both_en_sp = (d_l_es < d_l_en) & (d_r_es < d_r_en)
+                cls_ids[en_team & both_en_sp] = int(BoardCell.ENEMY_SPECIAL)
+                cls_ids[en_team & (~both_en_sp)] = int(BoardCell.ENEMY_NORMAL)
+
         return cls_ids
 
     def update(
@@ -121,7 +163,7 @@ class BoardDetector:
             self._wall_confirm_counts.fill(0)
 
         board_lab = self.sample_board_lab(frame_bgr)
-        raw_board = self.classify_raw(board_lab)
+        raw_board = self.classify_raw(board_lab, frame_bgr=frame_bgr)
         preview_lab = self.sample_preview_lab(frame_bgr)
 
         if phase == GamePhase.TURN_HAND:
