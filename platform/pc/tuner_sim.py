@@ -286,12 +286,18 @@ class TableturfMatchSim:
                 else:
                     sp_tile_a = cells_a[coord]
                     sp_tile_b = cells_b[coord]
+                    sp_atk_a = bool(dec_a.action_type == AIActionType.PLACE and dec_a.use_sp)
+                    sp_atk_b = bool(dec_b.action_type == AIActionType.PLACE and dec_b.use_sp)
                     if sp_tile_a and sp_tile_b:
                         board[r, c] = int(BoardCell.WALL)
                     elif sp_tile_a and not sp_tile_b:
                         board[r, c] = int(BoardCell.MY_SPECIAL)
                     elif sp_tile_b and not sp_tile_a:
                         board[r, c] = int(BoardCell.ENEMY_SPECIAL)
+                    elif sp_atk_a and not sp_atk_b:
+                        board[r, c] = int(BoardCell.MY_NORMAL)
+                    elif sp_atk_b and not sp_atk_a:
+                        board[r, c] = int(BoardCell.ENEMY_NORMAL)
                     elif size_a < size_b:
                         board[r, c] = int(BoardCell.MY_NORMAL)
                     elif size_b < size_a:

@@ -821,7 +821,9 @@ static void tt_search_ply(
                 terr_min_c = sum->my_min_c - 1;
                 terr_max_c = sum->my_max_c + 1;
             } else {
-                if (!sum->has_my_sp || available_sp < state->hand[slot].sp_cost) {
+                if (!sum->has_my_sp ||
+                    state->hand[slot].sp_cost == 0u ||
+                    available_sp < state->hand[slot].sp_cost) {
                     continue;
                 }
                 terr_min_r = sum->sp_min_r - 1;
@@ -945,7 +947,8 @@ TT_API bool Tableturf_AI_IsPlacementLegal(
     if (!state->hand[card_slot].valid) {
         return false;
     }
-    if (use_sp && state->my_sp < state->hand[card_slot].sp_cost) {
+    if (use_sp && (state->hand[card_slot].sp_cost == 0u ||
+                   state->my_sp < state->hand[card_slot].sp_cost)) {
         return false;
     }
     tt_build_card_rotations(state->hand, false);
