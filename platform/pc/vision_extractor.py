@@ -300,6 +300,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         cached_ai_moves = None
         last_ai_turn = -1
         last_ai_phase = None
+        last_ai_sp = -1
+        hand_settle_frames = 0
 
         try:
             while True:
@@ -312,15 +314,38 @@ def main(argv: Optional[List[str]] = None) -> int:
                 sender.send_packet(res.packet)
 
                 if ai_bridge is not None:
-                    # Recompute AI suggestions when turn/phase changes (or live in TURN_HAND every 10 frames)
-                    if (
-                        res.packet.game_phase != last_ai_phase
-                        or res.packet.turn_left != last_ai_turn
-                        or (res.packet.game_phase == GamePhase.TURN_HAND and res.packet.seq_num % 10 == 0)
-                    ):
+                    cur_phase = res.packet.game_phase
+                    cur_turn = res.packet.turn_left
+                    cur_sp = res.packet.my_sp
+
+                    if cur_phase == GamePhase.TURN_HAND and res.hand_result.latched:
+                        hand_settle_frames += 1
+                    else:
+                        hand_settle_frames = 0
+
+                    # Compute and lock AI decision ONCE per turn (after hand latch + 5 settle frames)
+                    # or when turn_left / my_sp changes, preventing UI flicker from flame animations.
+                    need_recompute = False
+                    if cur_phase == GamePhase.MULLIGAN and last_ai_phase != GamePhase.MULLIGAN:
+                        need_recompute = True
+                    elif cur_phase == GamePhase.TURN_HAND and res.hand_result.latched:
+                        if (
+                            cached_ai_moves is None
+                            or last_ai_phase != GamePhase.TURN_HAND
+                            or cur_turn != last_ai_turn
+                            or cur_sp != last_ai_sp
+                            or hand_settle_frames == 5
+                        ):
+                            need_recompute = True
+                    elif cur_phase not in (GamePhase.TURN_HAND, GamePhase.TURN_BOARD, GamePhase.MULLIGAN):
+                        cached_ai_moves = None
+                        last_ai_phase = cur_phase
+
+                    if need_recompute:
                         cached_ai_moves = _compute_ai_moves(res.packet)
-                        last_ai_phase = res.packet.game_phase
-                        last_ai_turn = res.packet.turn_left
+                        last_ai_phase = cur_phase
+                        last_ai_turn = cur_turn
+                        last_ai_sp = cur_sp
 
                 dt = t0 - prev_t
                 prev_t = t0
@@ -343,13 +368,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                         cv2.imwrite(str(snap_dir / "latest_overlay.png"), vis)
                         cv2.imwrite(str(snap_dir / "latest_raw.png"), frame)
                         print(f"Saved snapshot -> debug_output/snap_{ts}_overlay.png (+ raw)")
-                    elif key == ord("r") and ai_bridge is not None and args.weights:
+                    elif key == ord("r") and ai_bridge is not None:
                         try:
-                            from py_bridge import WeightsConfig
+                            if args.weights:
+                                from py_bridge import WeightsConfig
 
-                            ai_weights = WeightsConfig.load_json(args.weights)
+                                ai_weights = WeightsConfig.load_json(args.weights)
+                                print(f"Hot-reloaded AI weights from {args.weights}")
                             cached_ai_moves = _compute_ai_moves(res.packet)
-                            print(f"Hot-reloaded AI weights from {args.weights}")
                         except Exception as exc:
                             print(f"Weight reload failed: {exc}", file=sys.stderr)
                     elif key in (27, ord("q")) or cv2.getWindowProperty(win_name, cv2.WND_PROP_VISIBLE) < 1:

@@ -160,12 +160,16 @@ class BoardDetector:
         # Dimmed-frame mass-glitch guard: in Tableturf each card adds at most 1 special cell
         # per turn. If >= 6 unlatched cells suddenly classify as MY_SPECIAL in one frame
         # (e.g., transient board dimming), skip latching so MY_NORMAL tiles can never be poisoned.
+        is_my_team = np.isin(raw_board, _MY_TEAM_CELLS)
+        is_en_team = np.isin(raw_board, _ENEMY_TEAM_CELLS)
+
         new_my_sp_cnt = int(np.count_nonzero(is_my_sp & (self.persistent_special != int(BoardCell.MY_SPECIAL))))
         if new_my_sp_cnt < 6:
+            # Accumulate across MY_NORMAL flame pulses (only reset when cell leaves MY team)
             self._my_sp_confirm_counts[is_my_sp] = np.minimum(
                 self._my_sp_confirm_counts[is_my_sp] + 1, 255
             )
-            self._my_sp_confirm_counts[~is_my_sp] = 0
+            self._my_sp_confirm_counts[~is_my_team] = 0
             self.persistent_special[self._my_sp_confirm_counts >= latch_frames] = int(
                 BoardCell.MY_SPECIAL
             )
@@ -174,10 +178,11 @@ class BoardDetector:
 
         new_en_sp_cnt = int(np.count_nonzero(is_enemy_sp & (self.persistent_special != int(BoardCell.ENEMY_SPECIAL))))
         if new_en_sp_cnt < 6:
+            # Accumulate across ENEMY_NORMAL flame pulses (only reset when cell leaves ENEMY team)
             self._en_sp_confirm_counts[is_enemy_sp] = np.minimum(
                 self._en_sp_confirm_counts[is_enemy_sp] + 1, 255
             )
-            self._en_sp_confirm_counts[~is_enemy_sp] = 0
+            self._en_sp_confirm_counts[~is_en_team] = 0
             self.persistent_special[self._en_sp_confirm_counts >= latch_frames] = int(
                 BoardCell.ENEMY_SPECIAL
             )
@@ -190,8 +195,6 @@ class BoardDetector:
         # Check existing latched special cells
         latched_mask = self.persistent_special != 0
         if np.any(latched_mask):
-            is_my_team = np.isin(raw_board, _MY_TEAM_CELLS)
-            is_en_team = np.isin(raw_board, _ENEMY_TEAM_CELLS)
             # Same-team color consistency: MY_SPECIAL only holds on MY_* tiles;
             # ENEMY_SPECIAL only holds on ENEMY_* tiles. Otherwise (collision WALL, EMPTY,
             # or overwritten by opposite team) increment clear counter -> clear after N frames.
