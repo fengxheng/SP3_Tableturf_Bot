@@ -26,6 +26,7 @@ from protocol import (
     crc16_ccitt,
 )
 from vision.board_detector import BoardDetector
+from vision.capture_device import CaptureDevice, resolve_capture_source
 from vision.color_utils import bgr_to_lab, classify_lab_nearest, sample_patch_mean_bgr, sample_points_mean_bgr
 from vision.config import (
     AnchorCheck,
@@ -575,3 +576,37 @@ def test_end_to_end_vision_extractor_and_recording(tmp_path: Path) -> None:
 
     # NullSender sanity check
     NullSender().send_packet(res_board.packet)
+
+
+def test_resolve_capture_source_modes(tmp_path: Path) -> None:
+    devs = [
+        CaptureDevice(index=0, name="Virtual Camera"),
+        CaptureDevice(index=1, name="Display capture-UVC02"),
+    ]
+
+    # 1. Explicit numeric index
+    assert resolve_capture_source("1", devices=devs) == 1
+
+    # 2. Existing file path
+    img_path = tmp_path / "sample.png"
+    img_path.write_bytes(b"png")
+    assert resolve_capture_source(str(img_path), devices=devs) == str(img_path)
+
+    # 3. Name substring match (case-insensitive)
+    assert resolve_capture_source("uvc02", devices=devs, print_fn=lambda _: None) == 1
+
+    # 4. Interactive selection with invalid input then valid input
+    answers = iter(["99", "1"])
+    chosen = resolve_capture_source(
+        "", devices=devs, input_fn=lambda _: next(answers), print_fn=lambda _: None
+    )
+    assert chosen == 1
+
+    # 5. Interactive empty Enter -> defaults to first device
+    assert resolve_capture_source(
+        "", devices=devs, input_fn=lambda _: "", print_fn=lambda _: None
+    ) == 0
+
+    # 6. Unknown name raises ValueError
+    with pytest.raises(ValueError, match="未找到名称包含"):
+        resolve_capture_source("nonexistent_card", devices=devs, print_fn=lambda _: None)

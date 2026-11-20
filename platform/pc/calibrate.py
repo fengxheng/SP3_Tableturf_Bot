@@ -32,6 +32,7 @@ if str(_PC_DIR) not in sys.path:
     sys.path.insert(0, str(_PC_DIR))
 
 from protocol import BOARD_MAX_SIZE, BoardCell, GamePhase
+from vision.capture_device import list_capture_devices, resolve_capture_source
 from vision.color_utils import bgr_to_lab, sample_patch_mean_bgr
 from vision.config import BOARD_PALETTE_KEYS, MapConfig, create_default_config
 from vision.debug_overlay import render_debug_overlay
@@ -176,7 +177,12 @@ class InteractiveCalibrator:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Tableturf Interactive Calibration Tool (V2-02)")
-    parser.add_argument("--source", default="0", help="Camera index, video file, or 1080p screenshot")
+    parser.add_argument(
+        "--source",
+        default="",
+        help="Camera index, device name substring (e.g. UVC02), video/screenshot path, or omit to choose interactively",
+    )
+    parser.add_argument("--list-devices", action="store_true", help="List available video capture devices and exit")
     parser.add_argument(
         "--config",
         default=str(_PC_DIR / "configs" / "map_config_default.json"),
@@ -185,15 +191,32 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--map-name", default="default", help="Map name when creating a new config")
     args = parser.parse_args(argv)
 
+    if args.list_devices:
+        devs = list_capture_devices()
+        if not devs:
+            print("未检测到可用的视频采集设备。")
+        else:
+            for d in devs:
+                print(f"[{d.index}] {d.name}")
+        return 0
+
+    try:
+        cap_src = resolve_capture_source(args.source)
+    except Exception as exc:
+        print(f"采集设备选择失败: {exc}", file=sys.stderr)
+        return 1
+
     cfg_path = Path(args.config)
     config = MapConfig.load(cfg_path) if cfg_path.exists() else create_default_config(args.map_name)
     cal = InteractiveCalibrator(config, save_path=cfg_path)
 
-    src_path = Path(args.source)
-    is_image = src_path.is_file() and src_path.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp"}
+    is_image = isinstance(cap_src, str) and Path(cap_src).is_file() and Path(cap_src).suffix.lower() in {
+        ".png", ".jpg", ".jpeg", ".bmp"
+    }
     win_name = "Tableturf Calibrator"
 
     if is_image:
+        src_path = Path(cap_src)
         frame = cv2.imread(str(src_path))
         if frame is None:
             print(f"Failed to read image: {src_path}", file=sys.stderr)
@@ -210,14 +233,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         cv2.destroyAllWindows()
         return 0
 
-    cap_src = int(args.source) if args.source.isdigit() else args.source
     # Open capture BEFORE creating HighGUI window to avoid Windows COM/MSMF deadlock
     if isinstance(cap_src, int) and sys.platform == "win32":
         cap = cv2.VideoCapture(cap_src, cv2.CAP_MSMF)
     else:
         cap = cv2.VideoCapture(cap_src)
     if not cap.isOpened():
-        print(f"Failed to open source: {args.source}", file=sys.stderr)
+        print(f"Failed to open source: {cap_src}", file=sys.stderr)
         return 1
 
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, config.resolution[0])

@@ -31,6 +31,7 @@ from protocol import (
     TableturfStatePacket,
 )
 from vision.board_detector import BoardDetectionResult, BoardDetector
+from vision.capture_device import list_capture_devices, resolve_capture_source
 from vision.config import MapConfig, create_default_config
 from vision.debug_overlay import render_debug_overlay
 from vision.hand_detector import HandDetectionResult, HandDetector
@@ -181,7 +182,12 @@ def _build_sender(args: argparse.Namespace) -> PacketSender:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Tableturf PC Vision Extractor (V2-02)")
-    parser.add_argument("--source", default="0", help="Camera index (e.g. 0), video file, or image path")
+    parser.add_argument(
+        "--source",
+        default="",
+        help="Camera index (e.g. 0), device name substring (e.g. UVC02), video/image path, or omit to choose interactively",
+    )
+    parser.add_argument("--list-devices", action="store_true", help="List available video capture devices and exit")
     parser.add_argument("--config", default="", help="Path to map_config_<name>.json")
     parser.add_argument("--udp", default="", help="UDP destination host:port (e.g. 192.168.1.100:5005)")
     parser.add_argument("--serial", default="", help="Serial port (e.g. COM3 or /dev/ttyUSB0)")
@@ -191,16 +197,33 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--fps-limit", type=float, default=30.0, help="Max processing rate in Hz")
     args = parser.parse_args(argv)
 
+    if args.list_devices:
+        devs = list_capture_devices()
+        if not devs:
+            print("未检测到可用的视频采集设备。")
+        else:
+            for d in devs:
+                print(f"[{d.index}] {d.name}")
+        return 0
+
+    try:
+        cap_src = resolve_capture_source(args.source)
+    except Exception as exc:
+        print(f"采集设备选择失败: {exc}", file=sys.stderr)
+        return 1
+
     config = MapConfig.load(args.config) if args.config else create_default_config()
     extractor = VisionExtractor(config)
     sender = _build_sender(args)
 
     # Check if source is a single static image
-    src_path = Path(args.source)
-    is_image = src_path.is_file() and src_path.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp"}
+    is_image = isinstance(cap_src, str) and Path(cap_src).is_file() and Path(cap_src).suffix.lower() in {
+        ".png", ".jpg", ".jpeg", ".bmp"
+    }
 
     with sender:
         if is_image:
+            src_path = Path(cap_src)
             frame = cv2.imread(str(src_path))
             if frame is None:
                 print(f"Failed to read image: {src_path}", file=sys.stderr)
@@ -219,13 +242,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 cv2.destroyAllWindows()
             return 0
 
-        cap_src = int(args.source) if args.source.isdigit() else args.source
         if isinstance(cap_src, int) and sys.platform == "win32":
             cap = cv2.VideoCapture(cap_src, cv2.CAP_MSMF)
         else:
             cap = cv2.VideoCapture(cap_src)
         if not cap.isOpened():
-            print(f"Failed to open video source: {args.source}", file=sys.stderr)
+            print(f"Failed to open video source: {cap_src}", file=sys.stderr)
             return 1
 
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, config.resolution[0])
