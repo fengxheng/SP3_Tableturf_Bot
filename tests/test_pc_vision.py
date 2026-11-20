@@ -464,6 +464,71 @@ def test_persistent_special_lifecycle_rules() -> None:
         det.update(f_over, phase=GamePhase.TURN_HAND, turn_left=4)
     assert det.persistent_special[10, 12] == 0
 
+    # Leaky-integrator debounce: sparse 1-frame glitches separated by normal frames never latch
+    b_norm = base.copy()
+    b_norm[12, 12] = int(BoardCell.MY_NORMAL)
+    b_glitch = base.copy()
+    b_glitch[12, 12] = int(BoardCell.MY_SPECIAL)
+    f_norm = _make_board_frame(b_norm)
+    f_glitch = _make_board_frame(b_glitch)
+    for _ in range(6):
+        det.update(f_glitch, phase=GamePhase.TURN_HAND, turn_left=4)
+        det.update(f_norm, phase=GamePhase.TURN_HAND, turn_left=4)
+        det.update(f_norm, phase=GamePhase.TURN_HAND, turn_left=4)
+    assert det.persistent_special[12, 12] == 0
+
+
+def test_flame_immune_top_edge_and_bevel_rim_classification() -> None:
+    """Verify multi-probe classifier handles rising flames without cross-tile spillover."""
+    cfg = create_default_config()
+    det = BoardDetector(cfg)
+    sx, sy = cfg.board.cell_step_xy
+    pal = cfg.board.palette_lab
+    bgr = {
+        "wall": _lab_to_bgr_tuple(pal["wall"]),
+        "my_normal": _lab_to_bgr_tuple(pal["my_normal"]),
+        "my_special": _lab_to_bgr_tuple(pal["my_special"]),
+        "enemy_normal": _lab_to_bgr_tuple(pal["enemy_normal"]),
+        "enemy_special": _lab_to_bgr_tuple(pal["enemy_special"]),
+    }
+
+    base = np.full((27, 27), int(BoardCell.EMPTY), dtype=np.uint8)
+    base[cfg.wall_mask_array()] = int(BoardCell.WALL)
+    # (12, 12): flaming MY_SPECIAL; (11, 12): ENEMY_NORMAL right above it
+    base[12, 12] = int(BoardCell.MY_SPECIAL)
+    base[11, 12] = int(BoardCell.ENEMY_NORMAL)
+    # (16, 14): flaming ENEMY_SPECIAL; (15, 14): ENEMY_NORMAL right above it
+    base[16, 14] = int(BoardCell.ENEMY_SPECIAL)
+    base[15, 14] = int(BoardCell.ENEMY_NORMAL)
+    # (8, 13): real silver collision wall
+    base[8, 13] = int(BoardCell.WALL)
+
+    frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    _draw_synthetic_board(frame, cfg, base)
+
+    # 1) Paint yellow flame over center & top edge of flaming MY_SPECIAL (12, 12)
+    cx, cy = int(round(det.grid_xs[12, 12])), int(round(det.grid_ys[12, 12]))
+    cv2.rectangle(frame, (cx - 6, cy - int(0.4 * sy)), (cx + 6, cy + 4), bgr["my_normal"], -1)
+
+    # 2) Paint rising yellow/orange flame spillover over center & lower half of blue tile (11, 12)
+    cx, cy = int(round(det.grid_xs[11, 12])), int(round(det.grid_ys[11, 12]))
+    cv2.rectangle(frame, (cx - int(0.4 * sx), cy - 2), (cx + int(0.4 * sx), cy + int(0.4 * sy)), bgr["my_special"], -1)
+
+    # 3) Paint white-peak flame over center & top edge of flaming ENEMY_SPECIAL (16, 14)
+    cx, cy = int(round(det.grid_xs[16, 14])), int(round(det.grid_ys[16, 14]))
+    cv2.rectangle(frame, (cx - 6, cy - int(0.4 * sy)), (cx + 6, cy + 4), (255, 255, 255), -1)
+
+    # 4) Paint white-cyan flame tip over center & lower half of blue tile (15, 14)
+    cx, cy = int(round(det.grid_xs[15, 14])), int(round(det.grid_ys[15, 14]))
+    cv2.rectangle(frame, (cx - int(0.4 * sx), cy - 2), (cx + int(0.4 * sx), cy + int(0.4 * sy)), (240, 240, 240), -1)
+
+    pred = det.classify_raw(det.sample_board_lab(frame), frame_bgr=frame)
+    assert pred[12, 12] == int(BoardCell.MY_SPECIAL)
+    assert pred[11, 12] == int(BoardCell.ENEMY_NORMAL)
+    assert pred[16, 14] == int(BoardCell.ENEMY_SPECIAL)
+    assert pred[15, 14] == int(BoardCell.ENEMY_NORMAL)
+    assert pred[8, 13] == int(BoardCell.WALL)
+
 
 # ---------------------------------------------------------------------------
 # 6. Preview Tracker IoU Tests (V2-02 §5)

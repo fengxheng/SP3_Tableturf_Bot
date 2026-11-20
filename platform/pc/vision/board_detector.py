@@ -100,50 +100,77 @@ class BoardDetector:
         board_lab: np.ndarray,
         frame_bgr: Optional[np.ndarray] = None,
     ) -> np.ndarray:
-        """Classify 27x27 Lab samples using 6-class nearest neighbor, skipping static walls.
+        """Classify 27x27 board tiles using flame-immune multi-probe CIE Lab classification.
 
-        When frame_bgr is provided, also refines MY_NORMAL/MY_SPECIAL and ENEMY_NORMAL/ENEMY_SPECIAL
-        using the left & right bevel rims (cx +- 0.35*sx, cy + 0.05*sy). Because special-tile flames
-        cover the tile center and rise vertically into the tile above, sampling both side rims makes
-        both flaming special tiles and flame-overlapped normal neighbors 100% accurate on a single frame.
+        In Splatoon 3 Tableturf, active Special tiles emit bright flames that cover their own
+        center and rise vertically into the lower half & center of the tile directly above
+        (r - 1, c). When frame_bgr is provided (1080p live/recorded frames):
+          1. Primary probe at the top edge T(0, -0.35*sy) is completely above any flame rising
+             from (r + 1, c), accurately identifying WALL, EMPTY, ENEMY_NORMAL, ENEMY_SPECIAL,
+             unlit MY_SPECIAL, and preventing cross-team flame spillover (e.g. a blue tile above
+             a flaming yellow/cyan special tile).
+          2. Four side/lower bevel rim probes ML/MR(+-0.35*sx, +0.05*sy) and LL/LR(+-0.35*sx,
+             +0.25*sy) recover flaming MY_SPECIAL (>= 3/4 rims are MY_SPECIAL when T is yellow
+             MY_NORMAL or white-peak WALL) and white-peak flaming ENEMY_SPECIAL (both ML & MR
+             are ENEMY_SPECIAL when T is ENEMY_NORMAL or non-static WALL).
         """
+        if frame_bgr is not None and self.cfg.cell_step_xy[0] >= 20.0:
+            sx, sy = self.cfg.cell_step_xy
+            w = self.cfg.lab_weights
+
+            def _cls_probe(fx: float, fy: float) -> np.ndarray:
+                lab = bgr_to_lab(
+                    sample_points_mean_bgr(
+                        frame_bgr, self.grid_xs + fx * sx, self.grid_ys + fy * sy, radius=1
+                    )
+                )
+                c, _ = classify_lab_nearest(lab, self.palette_lab, weights=w)
+                return c
+
+            cls_ids = _cls_probe(0.0, -0.35)
+            cls_ids[self.wall_mask] = int(BoardCell.WALL)
+
+            c_ml = _cls_probe(-0.35, 0.05)
+            c_mr = _cls_probe(0.35, 0.05)
+            c_ll = _cls_probe(-0.35, 0.25)
+            c_lr = _cls_probe(0.35, 0.25)
+
+            ms_votes = (
+                (c_ml == int(BoardCell.MY_SPECIAL)).astype(np.uint8)
+                + (c_mr == int(BoardCell.MY_SPECIAL)).astype(np.uint8)
+                + (c_ll == int(BoardCell.MY_SPECIAL)).astype(np.uint8)
+                + (c_lr == int(BoardCell.MY_SPECIAL)).astype(np.uint8)
+            )
+            # Flaming MY_SPECIAL: top edge is occluded by yellow flame (MY_NORMAL),
+            # while >= 3 of the 4 side/lower bevel rims preserve orange MY_SPECIAL.
+            cls_ids[(cls_ids == int(BoardCell.MY_NORMAL)) & (ms_votes >= 3)] = int(
+                BoardCell.MY_SPECIAL
+            )
+
+            # Flaming ENEMY_SPECIAL white-peak recovery on non-static-wall tiles:
+            # A flaming ENEMY_SPECIAL's top edge is bright cyan (ENEMY_SPECIAL) or, at peak
+            # white flame, flashes white (WALL / MY_NORMAL) -- never dark blue (ENEMY_NORMAL).
+            # Excluding ENEMY_NORMAL prevents a blue tile sitting above a flaming ENEMY_SPECIAL
+            # from being misclassified when cyan flames lick its ML/MR rims.
+            es_mid = (c_ml == int(BoardCell.ENEMY_SPECIAL)) & (
+                c_mr == int(BoardCell.ENEMY_SPECIAL)
+            )
+            en_rec_mask = (
+                (~self.wall_mask)
+                & ((cls_ids == int(BoardCell.WALL)) | (cls_ids == int(BoardCell.MY_NORMAL)))
+                & es_mid
+            )
+            cls_ids[en_rec_mask] = int(BoardCell.ENEMY_SPECIAL)
+            dyn_wall = (cls_ids == int(BoardCell.WALL)) & (~self.wall_mask)
+            if np.any(dyn_wall):
+                cls_ids[dyn_wall & (ms_votes >= 3)] = int(BoardCell.MY_SPECIAL)
+            return cls_ids
+
         cls_ids, _ = classify_lab_nearest(
             board_lab, self.palette_lab, weights=self.cfg.lab_weights
         )
         # Static walls are always CELL_WALL regardless of color
         cls_ids[self.wall_mask] = int(BoardCell.WALL)
-
-        if frame_bgr is not None and self.cfg.cell_step_xy[0] >= 16.0:
-            dx = self.cfg.cell_step_xy[0] * 0.35
-            dy = self.cfg.cell_step_xy[1] * 0.05
-            lab_l = bgr_to_lab(
-                sample_points_mean_bgr(frame_bgr, self.grid_xs - dx, self.grid_ys + dy, radius=1)
-            )
-            lab_r = bgr_to_lab(
-                sample_points_mean_bgr(frame_bgr, self.grid_xs + dx, self.grid_ys + dy, radius=1)
-            )
-            w = np.asarray(self.cfg.lab_weights, dtype=np.float32)
-
-            my_team = (cls_ids == int(BoardCell.MY_NORMAL)) | (cls_ids == int(BoardCell.MY_SPECIAL))
-            if np.any(my_team):
-                d_l_mn = np.sum(((lab_l - self.palette_lab[int(BoardCell.MY_NORMAL)]) * w) ** 2, axis=-1)
-                d_l_ms = np.sum(((lab_l - self.palette_lab[int(BoardCell.MY_SPECIAL)]) * w) ** 2, axis=-1)
-                d_r_mn = np.sum(((lab_r - self.palette_lab[int(BoardCell.MY_NORMAL)]) * w) ** 2, axis=-1)
-                d_r_ms = np.sum(((lab_r - self.palette_lab[int(BoardCell.MY_SPECIAL)]) * w) ** 2, axis=-1)
-                both_my_sp = (d_l_ms < d_l_mn) & (d_r_ms < d_r_mn)
-                cls_ids[my_team & both_my_sp] = int(BoardCell.MY_SPECIAL)
-                cls_ids[my_team & (~both_my_sp)] = int(BoardCell.MY_NORMAL)
-
-            en_team = (cls_ids == int(BoardCell.ENEMY_NORMAL)) | (cls_ids == int(BoardCell.ENEMY_SPECIAL))
-            if np.any(en_team):
-                d_l_en = np.sum(((lab_l - self.palette_lab[int(BoardCell.ENEMY_NORMAL)]) * w) ** 2, axis=-1)
-                d_l_es = np.sum(((lab_l - self.palette_lab[int(BoardCell.ENEMY_SPECIAL)]) * w) ** 2, axis=-1)
-                d_r_en = np.sum(((lab_r - self.palette_lab[int(BoardCell.ENEMY_NORMAL)]) * w) ** 2, axis=-1)
-                d_r_es = np.sum(((lab_r - self.palette_lab[int(BoardCell.ENEMY_SPECIAL)]) * w) ** 2, axis=-1)
-                both_en_sp = (d_l_es < d_l_en) & (d_r_es < d_r_en)
-                cls_ids[en_team & both_en_sp] = int(BoardCell.ENEMY_SPECIAL)
-                cls_ids[en_team & (~both_en_sp)] = int(BoardCell.ENEMY_NORMAL)
-
         return cls_ids
 
     def update(
@@ -218,9 +245,17 @@ class BoardDetector:
 
         new_my_sp_cnt = int(np.count_nonzero(is_my_sp & (self.persistent_special != int(BoardCell.MY_SPECIAL))))
         if new_my_sp_cnt < 6:
-            # Accumulate across MY_NORMAL flame pulses (only reset when cell leaves MY team)
+            # Leaky-integrator debounce (+1 on MY_SPECIAL, -1 on MY_NORMAL, 0 on leaving team):
+            # latches true special tiles in 3 frames while preventing rare 1-frame glitches
+            # from accumulating over thousands of frames into a permanent false latch.
             self._my_sp_confirm_counts[is_my_sp] = np.minimum(
                 self._my_sp_confirm_counts[is_my_sp] + 1, 255
+            )
+            my_norm_only = is_my_team & (~is_my_sp)
+            self._my_sp_confirm_counts[my_norm_only] = np.where(
+                self._my_sp_confirm_counts[my_norm_only] > 0,
+                self._my_sp_confirm_counts[my_norm_only] - 1,
+                0,
             )
             self._my_sp_confirm_counts[~is_my_team] = 0
             self.persistent_special[self._my_sp_confirm_counts >= latch_frames] = int(
@@ -231,9 +266,15 @@ class BoardDetector:
 
         new_en_sp_cnt = int(np.count_nonzero(is_enemy_sp & (self.persistent_special != int(BoardCell.ENEMY_SPECIAL))))
         if new_en_sp_cnt < 6:
-            # Accumulate across ENEMY_NORMAL flame pulses (only reset when cell leaves ENEMY team)
+            # Leaky-integrator debounce (+1 on ENEMY_SPECIAL, -1 on ENEMY_NORMAL, 0 on leaving team)
             self._en_sp_confirm_counts[is_enemy_sp] = np.minimum(
                 self._en_sp_confirm_counts[is_enemy_sp] + 1, 255
+            )
+            en_norm_only = is_en_team & (~is_enemy_sp)
+            self._en_sp_confirm_counts[en_norm_only] = np.where(
+                self._en_sp_confirm_counts[en_norm_only] > 0,
+                self._en_sp_confirm_counts[en_norm_only] - 1,
+                0,
             )
             self._en_sp_confirm_counts[~is_en_team] = 0
             self.persistent_special[self._en_sp_confirm_counts >= latch_frames] = int(

@@ -193,4 +193,5 @@ sp3/
 | 2026-11-20 | C99 Core (M2) | 完成 `core/tableturf_types.h`、`tableturf_ai.h/.c`、`tableturf_fsm.h/.c`、`CMakeLists.txt` 与 `tests/test_core_c99.c`（9/9 C99 单测全过、零警告编出 DLL、Python->C99 1016B 实机帧校验通过且 2-Ply 耗时 0.72ms） | `df6da4d` |
 | 2026-11-20 | PC Bridge & Tuner (M3) | 完成 `py_bridge.py`、`tuner_sim.py`（35.3 games/s 同时出牌自博弈 + 进化调参 + C99 权重头导出）、实时 Top-4 叠加与 `r` 键热重载权重（18/18 pytest + 9/9 CTest 全过） | `9568aee` |
 | 2026-11-21 | PC Vision (热修复) | 修复开启 Special 压暗棋盘导致全盘 `MY_NORMAL` 被批量误锁成 `MY_SPECIAL` 的严重 Bug（`special_active==1` 冻结底盘 + 单帧 `>=6` 异常锁存熔断 + 同阵营一致性清理），并在左侧手牌区增加 `AI #1` 绿框与旋转提示 | `7c7ba9c` |
-| 2026-11-21 | Rules & Vision (实机打磨) | 核对 9 页官方规则并加固 `0-SP` 防护与模拟器大招优先级（`ae42d84`）；修复火焰闪烁跨帧锁存与 AI 每回合锁存防跳动（`a5a4a55`）；新增 Special 压暗双底盘预览对比消除上盘满屏绿框、校准碰撞银灰墙壁色卡 | 待提交 |
+| 2026-11-21 | Rules & Vision (实机打磨) | 核对 9 页官方规则并加固 `0-SP` 防护与模拟器大招优先级（`ae42d84`）；修复火焰闪烁跨帧锁存与 AI 每回合锁存防跳动（`a5a4a55`）；新增 Special 压暗双底盘预览对比消除上盘满屏绿框、校准碰撞银灰墙壁色卡 | `c687a26` |
+| 2026-11-21 | PC Vision (抗火焰分类) | 棋盘格子升级为「顶边主探针 `T(0,-0.35)` + 4 侧边倒角投票 (`ML/MR/LL/LR`)」全抗火焰多探针分类（根除火焰向上溢出污染上方黄/蓝格以及白焰峰值误判墙壁）+ 漏桶计数防抖（19/19 pytest + 9/9 CTest 全过，实机全帧 0 误报） | `ecdef53` → 待提交 |
