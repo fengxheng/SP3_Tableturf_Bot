@@ -1,0 +1,648 @@
+/**
+ * @file test_core_c99.c
+ * @brief Unit tests for platform-independent C99 core (V2-04 §5 Checklist Step 1).
+ */
+
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "tableturf_ai.h"
+#include "tableturf_fsm.h"
+#include "tableturf_types.h"
+
+static int g_tests_run = 0;
+static int g_tests_failed = 0;
+
+#define ASSERT_TRUE(cond)                                                              \
+    do {                                                                               \
+        if (!(cond)) {                                                                 \
+            fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #cond);          \
+            g_tests_failed++;                                                          \
+            return;                                                                    \
+        }                                                                              \
+    } while (0)
+
+#define ASSERT_EQ(actual, expected)                                                    \
+    do {                                                                               \
+        long long _a = (long long)(actual);                                            \
+        long long _e = (long long)(expected);                                          \
+        if (_a != _e) {                                                                \
+            fprintf(stderr, "FAIL [%s:%d]: %s == %lld (expected %lld)\n",              \
+                    __FILE__, __LINE__, #actual, _a, _e);                              \
+            g_tests_failed++;                                                          \
+            return;                                                                    \
+        }                                                                              \
+    } while (0)
+
+#define RUN_TEST(fn)                                                                   \
+    do {                                                                               \
+        int _before = g_tests_failed;                                                  \
+        g_tests_run++;                                                                 \
+        fn();                                                                          \
+        if (g_tests_failed == _before) {                                               \
+            printf("  [PASS] %s\n", #fn);                                              \
+        } else {                                                                       \
+            printf("  [FAIL] %s\n", #fn);                                              \
+        }                                                                              \
+    } while (0)
+
+/* Static packet workspace (never on stack, matching STM32 best practice) */
+static TableturfStatePacket_t g_pkt;
+
+static void init_empty_packet(TableturfStatePacket_t *p) {
+    memset(p, 0, sizeof(*p));
+    p->header[0] = TT_PACKET_HEADER_0;
+    p->header[1] = TT_PACKET_HEADER_1;
+    p->game_phase = (uint8_t)PHASE_TURN_HAND;
+    p->turn_left = 10u;
+    p->cursor_slot = 0;
+    p->board_center_row = 13;
+    p->board_center_col = 13;
+    p->preview_row = TT_PREVIEW_NONE;
+    p->preview_col = TT_PREVIEW_NONE;
+    p->deck_info.has_1cell_card = TT_DECK_UNKNOWN;
+    p->deck_info.has_2cell_card = TT_DECK_UNKNOWN;
+    p->deck_info.rem_big_cards = TT_DECK_UNKNOWN;
+    p->deck_info.reserved = TT_DECK_UNKNOWN;
+    memset(p->board, (int)CELL_WALL, sizeof(p->board));
+}
+
+static void fill_playable_rect(TableturfStatePacket_t *p, int r0, int r1, int c0, int c1) {
+    int r, c;
+    for (r = r0; r <= r1; ++r) {
+        for (c = c0; c <= c1; ++c) {
+            p->board[r][c] = (uint8_t)CELL_EMPTY;
+        }
+    }
+}
+
+static void set_card_1x1(HandCardInfo_t *card, int r, int c, uint8_t sp_cost, bool is_sp) {
+    memset(card, 0, sizeof(*card));
+    card->valid = 1u;
+    card->sp_cost = sp_cost;
+    card->cell_count = 1u;
+    card->grid[r][c] = is_sp ? (uint8_t)CARD_CELL_SPECIAL : (uint8_t)CARD_CELL_NORMAL;
+}
+
+static void set_card_rect(HandCardInfo_t *card, int r0, int c0, int h, int w, uint8_t sp_cost) {
+    int r, c;
+    memset(card, 0, sizeof(*card));
+    card->valid = 1u;
+    card->sp_cost = sp_cost;
+    card->cell_count = (uint8_t)(h * w);
+    for (r = 0; r < h; ++r) {
+        for (c = 0; c < w; ++c) {
+            card->grid[r0 + r][c0 + c] = (uint8_t)CARD_CELL_NORMAL;
+        }
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Test 1: 1016B Packet Layout & CRC16-CCITT                                  */
+/* -------------------------------------------------------------------------- */
+
+static void test_protocol_layout_and_crc16(void) {
+    const uint8_t tv[] = "123456789";
+
+    ASSERT_EQ(sizeof(TableturfStatePacket_t), 1016);
+    ASSERT_EQ(offsetof(TableturfStatePacket_t, header), 0);
+    ASSERT_EQ(offsetof(TableturfStatePacket_t, seq_num), 2);
+    ASSERT_EQ(offsetof(TableturfStatePacket_t, game_phase), 4);
+    ASSERT_EQ(offsetof(TableturfStatePacket_t, turn_left), 5);
+    ASSERT_EQ(offsetof(TableturfStatePacket_t, my_sp), 6);
+    ASSERT_EQ(offsetof(TableturfStatePacket_t, special_active), 7);
+    ASSERT_EQ(offsetof(TableturfStatePacket_t, cursor_slot), 8);
+    ASSERT_EQ(offsetof(TableturfStatePacket_t, board_center_row), 9);
+    ASSERT_EQ(offsetof(TableturfStatePacket_t, board_center_col), 10);
+    ASSERT_EQ(offsetof(TableturfStatePacket_t, preview_row), 11);
+    ASSERT_EQ(offsetof(TableturfStatePacket_t, preview_col), 12);
+    ASSERT_EQ(offsetof(TableturfStatePacket_t, deck_info), 13);
+    ASSERT_EQ(offsetof(TableturfStatePacket_t, hand), 17);
+    ASSERT_EQ(offsetof(TableturfStatePacket_t, board), 285);
+    ASSERT_EQ(offsetof(TableturfStatePacket_t, crc16), 1014);
+
+    ASSERT_EQ(Tableturf_CRC16_CCITT(tv, 9u), 0x29B1u);
+
+    init_empty_packet(&g_pkt);
+    g_pkt.crc16 = Tableturf_CRC16_CCITT((const uint8_t *)&g_pkt, TT_PACKET_PAYLOAD_LEN);
+    ASSERT_TRUE(Tableturf_ValidatePacket(&g_pkt));
+
+    g_pkt.board[5][5] ^= 0x01u;
+    ASSERT_TRUE(!Tableturf_ValidatePacket(&g_pkt));
+}
+
+/* -------------------------------------------------------------------------- */
+/* Test 2: Legality, Boundary, Negative Anchor, Special Rules & Rotations     */
+/* -------------------------------------------------------------------------- */
+
+static void test_placement_legality_and_boundaries(void) {
+    init_empty_packet(&g_pkt);
+    fill_playable_rect(&g_pkt, 0, 10, 0, 10);
+    g_pkt.board[0][0] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.board[5][5] = (uint8_t)CELL_MY_SPECIAL;
+    g_pkt.board[5][6] = (uint8_t)CELL_ENEMY_NORMAL;
+    g_pkt.board[5][7] = (uint8_t)CELL_ENEMY_SPECIAL;
+
+    /* Card 0: 1x2 horizontal bar placed at grid[3][3..4] */
+    set_card_rect(&g_pkt.hand[0], 3, 3, 1, 2, 2u);
+
+    /* Negative anchor (-3, -2) -> cells at board[0][1..2], adjacent to (0,0) -> LEGAL! */
+    ASSERT_TRUE(Tableturf_AI_IsPlacementLegal(&g_pkt, 0u, 0u, 0u, -3, -2));
+
+    /* Negative anchor (-3, -4) -> board[0][-1..0] out of bounds -> ILLEGAL */
+    ASSERT_TRUE(!Tableturf_AI_IsPlacementLegal(&g_pkt, 0u, 0u, 0u, -3, -4));
+
+    /* Overlap own normal tile (0,0) in normal mode -> ILLEGAL */
+    ASSERT_TRUE(!Tableturf_AI_IsPlacementLegal(&g_pkt, 0u, 0u, 0u, -3, -3));
+
+    /* Disconnected from own territory (board[8][8..9]) -> ILLEGAL */
+    ASSERT_TRUE(!Tableturf_AI_IsPlacementLegal(&g_pkt, 0u, 0u, 0u, 5, 5));
+
+    /* Special Attack: my_sp=1 < sp_cost=2 -> ILLEGAL */
+    g_pkt.my_sp = 1u;
+    ASSERT_TRUE(!Tableturf_AI_IsPlacementLegal(&g_pkt, 0u, 0u, 1u, 2, 3));
+
+    /* Special Attack: my_sp=2, overwrite ENEMY_NORMAL (5,6) adjacent to MY_SPECIAL (5,5) */
+    /* Card 1: 1x1 at grid[3][3] */
+    set_card_1x1(&g_pkt.hand[1], 3, 3, 2u, false);
+    g_pkt.my_sp = 2u;
+    ASSERT_TRUE(Tableturf_AI_IsPlacementLegal(&g_pkt, 1u, 0u, 1u, 2, 3)); /* lands on (5,6) ENEMY_NORMAL */
+    ASSERT_TRUE(!Tableturf_AI_IsPlacementLegal(&g_pkt, 1u, 0u, 1u, 2, 2)); /* cannot overwrite MY_SPECIAL (5,5) */
+    ASSERT_TRUE(!Tableturf_AI_IsPlacementLegal(&g_pkt, 1u, 0u, 1u, 2, 4)); /* cannot overwrite ENEMY_SPECIAL (5,7) */
+    ASSERT_TRUE(!Tableturf_AI_IsPlacementLegal(&g_pkt, 1u, 0u, 1u, -3, -2)); /* (0,1) not adjacent to MY_SPECIAL */
+
+    /* Clockwise 90-deg rotation check: grid[3][3..4] rot=1 -> (3,4) and (4,4) */
+    /* At anchor (-3, -3) -> lands on board[0..1][1], adjacent to (0,0) -> LEGAL */
+    ASSERT_TRUE(Tableturf_AI_IsPlacementLegal(&g_pkt, 0u, 1u, 0u, -3, -3));
+}
+
+/* -------------------------------------------------------------------------- */
+/* Test 3: 1-Cell & 2-Cell Dead-Hole Penalty & Strict Exemption (V2-03 §3.1)  */
+/* -------------------------------------------------------------------------- */
+
+static void test_dead_hole_1cell_and_2cell_rules(void) {
+    AI_WeightsConfig_t w = *Tableturf_AI_GetDefaultWeights();
+    AI_Decision_t moves[4];
+    int32_t n;
+
+    /* Isolate dead-hole penalty cleanly */
+    w.ply2_discount_pct = 0;
+    w.stages[0].w_area = 100;
+    w.stages[0].w_advance = 0;
+    w.stages[0].w_block = 0;
+    w.stages[0].w_sp_gain = 0;
+    w.stages[0].w_near_sp = 0;
+    w.stages[0].p_dead_hole_1 = 800;
+    w.stages[0].p_dead_hole_2 = 400;
+
+    /* Corridor: row 0, cols 0..3 playable, surrounded by WALL.
+     * (0,0)=MY_NORMAL. Placing 1x1 at (0,2) leaves (0,1) isolated? No, (0,2) is not adj to (0,0).
+     * Instead: (0,0)=MY_NORMAL, (0,1)=EMPTY, (0,2)=EMPTY, (1,0)=MY_NORMAL, (1,1)=MY_NORMAL, (1,2)=EMPTY.
+     * Actually simplest 1-cell hole:
+     * Row 0: [WALL, EMPTY(0,1), EMPTY(0,2), WALL]
+     * Row 1: [MY_NORMAL(1,0), MY_NORMAL(1,1), MY_NORMAL(1,2), WALL]
+     * Placing 1x1 at (0,2) seals (0,1) into a 1-cell isolated hole!
+     * Placing 1x1 at (0,1) leaves (0,2) isolated too — so make col 3 also EMPTY:
+     * Row 0: [WALL, EMPTY(0,1), EMPTY(0,2), EMPTY(0,3), WALL]
+     * Row 1: [MY_NORMAL(1,0), MY_NORMAL(1,1), MY_NORMAL(1,2), WALL, WALL]
+     * - Placing at (0,1): remaining empty = {(0,2),(0,3)} -> 2-cell dead pocket (400 penalty)
+     * - Placing at (0,2): seals (0,1) AND (0,3) into TWO 1-cell dead holes (1600 penalty)!
+     * - Placing at (0,3): remaining empty = {(0,1),(0,2)} -> 2-cell dead pocket (400 penalty)
+     */
+    init_empty_packet(&g_pkt);
+    g_pkt.turn_left = 10u;
+    g_pkt.board[0][1] = (uint8_t)CELL_EMPTY;
+    g_pkt.board[0][2] = (uint8_t)CELL_EMPTY;
+    g_pkt.board[0][3] = (uint8_t)CELL_EMPTY;
+    g_pkt.board[1][0] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.board[1][1] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.board[1][2] = (uint8_t)CELL_MY_NORMAL;
+
+    /* Card 0: 1x1 at grid[0][0] */
+    set_card_1x1(&g_pkt.hand[0], 0, 0, 1u, false);
+
+    /* Case A: NO 1-cell card, YES 2-cell card in deck!
+     * V2-03 Fix 1: 2-cell card MUST exempt 2-cell pocket (0 penalty at (0,1)),
+     * but MUST NOT exempt 1-cell holes (1600 penalty at (0,2))! */
+    g_pkt.deck_info.has_1cell_card = 0u;
+    g_pkt.deck_info.has_2cell_card = 1u;
+
+    n = Tableturf_AI_ComputeTopMoves(&g_pkt, &w, moves, 3);
+    ASSERT_EQ(n, 3);
+    /* Top move must avoid (0,2) and have 0 dead-hole penalty */
+    ASSERT_TRUE(moves[0].anchor_col == 1 || moves[0].anchor_col == 3);
+    ASSERT_EQ(moves[0].breakdown.dead_hole_penalty, 0);
+    /* Worst move must be (0,2) with 2 * 800 = 1600 penalty! */
+    ASSERT_EQ(moves[2].anchor_col, 2);
+    ASSERT_EQ(moves[2].breakdown.dead_hole_penalty, 1600);
+
+    /* Case B: NO 1-cell and NO 2-cell -> (0,1) gets 400 penalty (2-cell pocket) */
+    g_pkt.deck_info.has_2cell_card = 0u;
+    n = Tableturf_AI_ComputeTopMoves(&g_pkt, &w, moves, 3);
+    ASSERT_EQ(moves[0].breakdown.dead_hole_penalty, 400);
+    ASSERT_EQ(moves[2].breakdown.dead_hole_penalty, 1600);
+
+    /* Case C: YES 1-cell card in deck -> BOTH 1-cell and 2-cell holes exempted (0 penalty) */
+    g_pkt.deck_info.has_1cell_card = 1u;
+    n = Tableturf_AI_ComputeTopMoves(&g_pkt, &w, moves, 3);
+    ASSERT_EQ(moves[0].breakdown.dead_hole_penalty, 0);
+    ASSERT_EQ(moves[2].breakdown.dead_hole_penalty, 0);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Test 4: Dynamic Enemy Centroid Advance (Map Symmetry, V2-03 §3.1 Fix 2)    */
+/* -------------------------------------------------------------------------- */
+
+static void test_dynamic_enemy_centroid_advance(void) {
+    AI_WeightsConfig_t w = *Tableturf_AI_GetDefaultWeights();
+    AI_Decision_t dec;
+
+    w.ply2_discount_pct = 0;
+    w.stages[0].w_area = 100;
+    w.stages[0].w_advance = 100;
+    w.stages[0].w_block = 0;
+    w.stages[0].p_dead_hole_1 = 0;
+    w.stages[0].p_dead_hole_2 = 0;
+    w.stages[0].pass_threshold = -10000;
+
+    /* Open 11x11 arena, my tile at center (5, 5), 1x1 card at grid[0][0] */
+    init_empty_packet(&g_pkt);
+    fill_playable_rect(&g_pkt, 0, 10, 0, 10);
+    g_pkt.board[5][5] = (uint8_t)CELL_MY_NORMAL;
+    set_card_1x1(&g_pkt.hand[0], 0, 0, 1u, false);
+
+    /* Enemy on RIGHT (5, 10) -> best move should advance RIGHT to col 6 */
+    g_pkt.board[5][10] = (uint8_t)CELL_ENEMY_NORMAL;
+    dec = Tableturf_AI_ComputeBestMove(&g_pkt, &w);
+    ASSERT_EQ(dec.action_type, AI_ACTION_PLACE);
+    ASSERT_EQ(dec.anchor_col, 6);
+
+    /* Move enemy to TOP (0, 5) -> best move should advance UP to row 4 */
+    g_pkt.board[5][10] = (uint8_t)CELL_EMPTY;
+    g_pkt.board[0][5] = (uint8_t)CELL_ENEMY_NORMAL;
+    dec = Tableturf_AI_ComputeBestMove(&g_pkt, &w);
+    ASSERT_EQ(dec.action_type, AI_ACTION_PLACE);
+    ASSERT_EQ(dec.anchor_row, 4);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Test 5: Passive Pass & Active Pass + Mulligan (V2-03 §3.1 Fix 3)           */
+/* -------------------------------------------------------------------------- */
+
+static void test_active_pass_passive_pass_and_mulligan(void) {
+    AI_WeightsConfig_t w = *Tableturf_AI_GetDefaultWeights();
+    AI_Decision_t dec;
+
+    /* 1. Passive Pass: completely boxed in, 0 legal moves */
+    init_empty_packet(&g_pkt);
+    g_pkt.board[5][5] = (uint8_t)CELL_MY_NORMAL; /* surrounded by WALL */
+    set_card_rect(&g_pkt.hand[0], 0, 0, 2, 2, 2u);
+    dec = Tableturf_AI_ComputeBestMove(&g_pkt, &w);
+    ASSERT_EQ(dec.action_type, AI_ACTION_PASS);
+    ASSERT_EQ(dec.anchor_row, TT_PREVIEW_NONE);
+    ASSERT_EQ(dec.anchor_col, TT_PREVIEW_NONE);
+
+    /* 2. Active Pass: 1-cell move exists, but pass_threshold is higher than its 1-Ply score */
+    g_pkt.board[5][6] = (uint8_t)CELL_EMPTY;
+    set_card_1x1(&g_pkt.hand[0], 0, 0, 1u, false);
+    w.stages[0].pass_threshold = 50000;
+    dec = Tableturf_AI_ComputeBestMove(&g_pkt, &w);
+    ASSERT_EQ(dec.action_type, AI_ACTION_PASS);
+
+    /* 3. Mulligan: tiny hand (total 12 cells < 30) -> REDRAW */
+    init_empty_packet(&g_pkt);
+    g_pkt.game_phase = (uint8_t)PHASE_MULLIGAN;
+    set_card_rect(&g_pkt.hand[0], 0, 0, 1, 3, 1u);
+    set_card_rect(&g_pkt.hand[1], 0, 0, 1, 3, 1u);
+    set_card_rect(&g_pkt.hand[2], 0, 0, 1, 3, 1u);
+    set_card_rect(&g_pkt.hand[3], 0, 0, 1, 3, 1u);
+    dec = Tableturf_AI_ComputeBestMove(&g_pkt, NULL);
+    ASSERT_EQ(dec.action_type, AI_ACTION_MULLIGAN_REDRAW);
+
+    /* Balanced hand (total 40 cells, 2 big cards >= 10) -> KEEP */
+    set_card_rect(&g_pkt.hand[0], 0, 0, 3, 4, 4u); /* 12 */
+    set_card_rect(&g_pkt.hand[1], 0, 0, 3, 4, 4u); /* 12 */
+    set_card_rect(&g_pkt.hand[2], 0, 0, 2, 4, 3u); /* 8 */
+    set_card_rect(&g_pkt.hand[3], 0, 0, 2, 4, 3u); /* 8 */
+    dec = Tableturf_AI_ComputeBestMove(&g_pkt, NULL);
+    ASSERT_EQ(dec.action_type, AI_ACTION_MULLIGAN_KEEP);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Test 6: 2-Ply Beam Search on Realistic Main Street 9x26 Board              */
+/* -------------------------------------------------------------------------- */
+
+static void test_two_ply_main_street_search(void) {
+    AI_Decision_t top[4];
+    int32_t n;
+
+    init_empty_packet(&g_pkt);
+    fill_playable_rect(&g_pkt, 0, 25, 9, 17);
+    g_pkt.turn_left = 12u;
+    g_pkt.my_sp = 0u;
+    g_pkt.board[22][13] = (uint8_t)CELL_MY_SPECIAL;
+    g_pkt.board[3][13] = (uint8_t)CELL_ENEMY_SPECIAL;
+
+    set_card_rect(&g_pkt.hand[0], 2, 2, 3, 3, 4u); /* 9 cells */
+    g_pkt.hand[0].grid[3][3] = (uint8_t)CARD_CELL_SPECIAL;
+    set_card_rect(&g_pkt.hand[1], 2, 2, 3, 4, 5u); /* 12 cells */
+    g_pkt.hand[1].grid[3][3] = (uint8_t)CARD_CELL_SPECIAL;
+    set_card_rect(&g_pkt.hand[2], 3, 2, 2, 4, 3u); /* 8 cells */
+    set_card_rect(&g_pkt.hand[3], 3, 3, 2, 3, 2u); /* 6 cells */
+
+    n = Tableturf_AI_ComputeTopMoves(&g_pkt, NULL, top, 4);
+    ASSERT_EQ(n, 4);
+    ASSERT_TRUE(top[0].total_score >= top[1].total_score);
+    ASSERT_TRUE(top[1].total_score >= top[2].total_score);
+    ASSERT_TRUE(top[2].total_score >= top[3].total_score);
+    ASSERT_TRUE(Tableturf_AI_IsPlacementLegal(
+        &g_pkt, top[0].card_slot, top[0].rotation, top[0].use_sp,
+        top[0].anchor_row, top[0].anchor_col
+    ));
+}
+
+/* -------------------------------------------------------------------------- */
+/* Mock HAL for FSM Tests                                                     */
+/* -------------------------------------------------------------------------- */
+
+typedef struct {
+    uint16_t btns;
+    uint8_t  hat;
+    uint16_t hold_ms;
+    uint16_t release_ms;
+} MockBtnEvent_t;
+
+static uint32_t       g_mock_tick = 0u;
+static MockBtnEvent_t g_mock_q[128];
+static int32_t        g_mock_q_len = 0;
+static bool           g_mock_q_busy = false;
+static int32_t        g_mock_clear_calls = 0;
+
+static uint32_t mock_get_tick(void) { return g_mock_tick; }
+static bool mock_push_btn(uint16_t btns, uint8_t hat, uint16_t hold_ms, uint16_t rel_ms) {
+    if (g_mock_q_len < 128) {
+        g_mock_q[g_mock_q_len].btns = btns;
+        g_mock_q[g_mock_q_len].hat = hat;
+        g_mock_q[g_mock_q_len].hold_ms = hold_ms;
+        g_mock_q[g_mock_q_len].release_ms = rel_ms;
+        g_mock_q_len++;
+    }
+    return true;
+}
+static bool mock_is_empty(void) { return !g_mock_q_busy; }
+static void mock_clear(void) { g_mock_q_len = 0; g_mock_q_busy = false; g_mock_clear_calls++; }
+
+static Tableturf_HAL_t make_mock_hal(void) {
+    Tableturf_HAL_t hal;
+    g_mock_tick = 1000u;
+    g_mock_q_len = 0;
+    g_mock_q_busy = false;
+    g_mock_clear_calls = 0;
+    hal.get_tick_ms = mock_get_tick;
+    hal.push_btn = mock_push_btn;
+    hal.is_queue_empty = mock_is_empty;
+    hal.clear_queue = mock_clear;
+    hal.on_log = NULL;
+    return hal;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Test 7: 2x2+2 Cursor Navigation Shortest Paths (V2-04 §2)                  */
+/* -------------------------------------------------------------------------- */
+
+static void test_fsm_2x2_cursor_navigation(void) {
+    Tableturf_HAL_t hal = make_mock_hal();
+    int32_t steps;
+
+    /* Slot 0 (0,0) -> Slot 3 (1,1): RIGHT, DOWN (2 steps) */
+    steps = Tableturf_FSM_PushNav2D(&hal, 0, 3, 40u, 48u);
+    ASSERT_EQ(steps, 2);
+    ASSERT_EQ(g_mock_q_len, 2);
+    ASSERT_EQ(g_mock_q[0].hat, TT_HAT_RIGHT);
+    ASSERT_EQ(g_mock_q[1].hat, TT_HAT_DOWN);
+
+    /* Slot 0 (0,0) -> Special(5) (2,1): RIGHT, DOWN, DOWN (3 steps) */
+    g_mock_q_len = 0;
+    steps = Tableturf_FSM_PushNav2D(&hal, 0, 5, 40u, 48u);
+    ASSERT_EQ(steps, 3);
+    ASSERT_EQ(g_mock_q[0].hat, TT_HAT_RIGHT);
+    ASSERT_EQ(g_mock_q[1].hat, TT_HAT_DOWN);
+    ASSERT_EQ(g_mock_q[2].hat, TT_HAT_DOWN);
+
+    /* Special(5) (2,1) -> Slot 2 (1,0): LEFT, UP (2 steps) */
+    g_mock_q_len = 0;
+    steps = Tableturf_FSM_PushNav2D(&hal, 5, 2, 40u, 48u);
+    ASSERT_EQ(steps, 2);
+    ASSERT_EQ(g_mock_q[0].hat, TT_HAT_LEFT);
+    ASSERT_EQ(g_mock_q[1].hat, TT_HAT_UP);
+
+    /* Invalid cursor (-1) -> 0 steps */
+    g_mock_q_len = 0;
+    steps = Tableturf_FSM_PushNav2D(&hal, TT_CURSOR_UNKNOWN, 3, 40u, 48u);
+    ASSERT_EQ(steps, 0);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Test 8: Full Closed-Loop FSM (Verify, Delta, PREVIEW_NONE, Pass, PhaseJump)*/
+/* -------------------------------------------------------------------------- */
+
+static void test_fsm_closed_loop_lifecycle(void) {
+    Tableturf_HAL_t hal = make_mock_hal();
+    Tableturf_FSM_t fsm;
+    int8_t target_r, target_c;
+
+    Tableturf_FSM_Init(&fsm, &hal, NULL, NULL);
+
+    /* Simple board with 1 legal placement at (5, 6) for Card 0 (1x1 at grid[0][0]) */
+    init_empty_packet(&g_pkt);
+    g_pkt.seq_num = 10u;
+    g_pkt.turn_left = 10u;
+    g_pkt.board[5][5] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.board[5][6] = (uint8_t)CELL_EMPTY;
+    set_card_1x1(&g_pkt.hand[0], 0, 0, 1u, false);
+
+    /* Step 1: TURN_HAND -> computes placement & pushes macro -> CTRL_EXEC_MACRO */
+    Tableturf_FSM_Step(&fsm, &g_pkt);
+    ASSERT_EQ(fsm.state, CTRL_EXEC_MACRO);
+    ASSERT_EQ(fsm.active_decision.action_type, AI_ACTION_PLACE);
+    target_r = fsm.active_decision.anchor_row;
+    target_c = fsm.active_decision.anchor_col;
+    ASSERT_EQ(target_r, 5);
+    ASSERT_EQ(target_c, 6);
+
+    /* Step 2: Queue empties -> CTRL_WAIT_SETTLE */
+    g_mock_q_len = 0;
+    Tableturf_FSM_Step(&fsm, &g_pkt);
+    ASSERT_EQ(fsm.state, CTRL_WAIT_SETTLE);
+
+    /* Step 3: Advance 150ms -> CTRL_VISUAL_VERIFY (baseline_seq=10) */
+    g_mock_tick += 150u;
+    Tableturf_FSM_Step(&fsm, &g_pkt);
+    ASSERT_EQ(fsm.state, CTRL_VISUAL_VERIFY);
+
+    /* Step 4: New frame seq=11 with preview off by (-1, +2) -> delta adjust -> CTRL_EXEC_MACRO */
+    g_pkt.seq_num = 11u;
+    g_pkt.game_phase = (uint8_t)PHASE_TURN_BOARD;
+    g_pkt.preview_row = (int8_t)(target_r - 1);
+    g_pkt.preview_col = (int8_t)(target_c + 2);
+    g_mock_q_len = 0;
+    Tableturf_FSM_Step(&fsm, &g_pkt);
+    ASSERT_EQ(fsm.state, CTRL_EXEC_MACRO);
+    ASSERT_EQ(fsm.verify_retries, 1);
+    /* Delta dr=+1 (DOWN), dc=-2 (LEFT, LEFT) -> 3 presses */
+    ASSERT_EQ(g_mock_q_len, 3);
+    ASSERT_EQ(g_mock_q[0].hat, TT_HAT_LEFT);
+    ASSERT_EQ(g_mock_q[1].hat, TT_HAT_LEFT);
+    ASSERT_EQ(g_mock_q[2].hat, TT_HAT_DOWN);
+
+    /* Step 5: Queue empties -> WAIT_SETTLE -> +150ms -> VISUAL_VERIFY */
+    Tableturf_FSM_Step(&fsm, &g_pkt);
+    g_mock_tick += 150u;
+    Tableturf_FSM_Step(&fsm, &g_pkt);
+    ASSERT_EQ(fsm.state, CTRL_VISUAL_VERIFY);
+
+    /* Step 6: New frame seq=12 with exact preview match -> presses A -> CTRL_WAIT_NEXT_TURN */
+    g_pkt.seq_num = 12u;
+    g_pkt.preview_row = target_r;
+    g_pkt.preview_col = target_c;
+    g_mock_q_len = 0;
+    Tableturf_FSM_Step(&fsm, &g_pkt);
+    ASSERT_EQ(fsm.state, CTRL_WAIT_NEXT_TURN);
+    ASSERT_EQ(g_mock_q_len, 1);
+    ASSERT_EQ(g_mock_q[0].btns, TT_BTN_A);
+
+    /* Step 7: Still turn 10 -> MUST stay in CTRL_WAIT_NEXT_TURN (no premature re-trigger!) */
+    g_pkt.game_phase = (uint8_t)PHASE_TURN_HAND;
+    g_pkt.seq_num = 13u;
+    Tableturf_FSM_Step(&fsm, &g_pkt);
+    ASSERT_EQ(fsm.state, CTRL_WAIT_NEXT_TURN);
+
+    /* Step 8: Turn decrements to 9 -> returns to CTRL_IDLE */
+    g_pkt.turn_left = 9u;
+    g_pkt.seq_num = 14u;
+    Tableturf_FSM_Step(&fsm, &g_pkt);
+    ASSERT_EQ(fsm.state, CTRL_IDLE);
+
+    /* Step 9: PREVIEW_NONE (-128) timeout (300ms) -> sends B cancel and resets to IDLE */
+    g_pkt.preview_row = TT_PREVIEW_NONE;
+    g_pkt.preview_col = TT_PREVIEW_NONE;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* IDLE -> EXEC_MACRO */
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* EXEC_MACRO -> WAIT_SETTLE */
+    g_mock_tick += 150u;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* WAIT_SETTLE -> VISUAL_VERIFY */
+    g_pkt.seq_num = 15u;
+    g_mock_q_len = 0;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* starts preview_none timer */
+    ASSERT_EQ(fsm.state, CTRL_VISUAL_VERIFY);
+    g_mock_tick += 300u;
+    g_pkt.seq_num = 16u;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* timeout -> B cancel -> IDLE */
+    ASSERT_EQ(fsm.state, CTRL_IDLE);
+    ASSERT_EQ(g_mock_q_len, 1);
+    ASSERT_EQ(g_mock_q[0].btns, TT_BTN_B);
+
+    /* Step 10: Sudden phase jump to RESULT_SKIP clears queue immediately */
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* IDLE -> EXEC_MACRO */
+    ASSERT_EQ(fsm.state, CTRL_EXEC_MACRO);
+    g_pkt.game_phase = (uint8_t)PHASE_RESULT_SKIP;
+    g_mock_clear_calls = 0;
+    Tableturf_FSM_Step(&fsm, &g_pkt);
+    ASSERT_EQ(fsm.state, CTRL_IDLE);
+    ASSERT_EQ(g_mock_clear_calls, 1);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Test 9: Special Activation Ack Flow & Pass Non-Premature Exit (V2-04 §2-3) */
+/* -------------------------------------------------------------------------- */
+
+static void test_fsm_special_and_pass_flows(void) {
+    Tableturf_HAL_t hal = make_mock_hal();
+    Tableturf_FSM_t fsm;
+    AI_WeightsConfig_t w = *Tableturf_AI_GetDefaultWeights();
+
+    /* Force Special Attack to be preferred: only legal move is SP overwrite of enemy tile */
+    w.stages[2].p_sp_unit = 0;
+    Tableturf_FSM_Init(&fsm, &hal, &w, NULL);
+
+    init_empty_packet(&g_pkt);
+    g_pkt.seq_num = 100u;
+    g_pkt.turn_left = 1u;
+    g_pkt.my_sp = 3u;
+    g_pkt.special_active = 0u;
+    g_pkt.cursor_slot = 0;
+    g_pkt.board[5][5] = (uint8_t)CELL_MY_SPECIAL;
+    g_pkt.board[5][6] = (uint8_t)CELL_ENEMY_NORMAL; /* surrounded by walls -> only SP move is legal */
+    set_card_1x1(&g_pkt.hand[1], 0, 0, 2u, false);
+
+    /* Step 1: TURN_HAND -> nav to Special(5) + press A -> CTRL_WAIT_SPECIAL_ACK */
+    Tableturf_FSM_Step(&fsm, &g_pkt);
+    ASSERT_EQ(fsm.state, CTRL_WAIT_SPECIAL_ACK);
+    ASSERT_EQ(fsm.active_decision.action_type, AI_ACTION_PLACE);
+    ASSERT_EQ(fsm.active_decision.use_sp, 1);
+    ASSERT_EQ(fsm.active_decision.card_slot, 1);
+    /* Slot 0 -> Slot 5 = RIGHT, DOWN, DOWN + A (4 presses) */
+    ASSERT_EQ(g_mock_q_len, 4);
+    ASSERT_EQ(g_mock_q[3].btns, TT_BTN_A);
+
+    /* Step 2: Visual frame confirms special_active==1 and cursor_slot==0 -> pushes PLACE macro */
+    g_pkt.seq_num = 101u;
+    g_pkt.special_active = 1u;
+    g_pkt.cursor_slot = 0;
+    g_mock_q_len = 0;
+    Tableturf_FSM_Step(&fsm, &g_pkt);
+    ASSERT_EQ(fsm.state, CTRL_EXEC_MACRO);
+    /* Nav from Slot 0 to Slot 1 (RIGHT) + A + board move -> first press is RIGHT, second is A */
+    ASSERT_TRUE(g_mock_q_len >= 2);
+    ASSERT_EQ(g_mock_q[0].hat, TT_HAT_RIGHT);
+    ASSERT_EQ(g_mock_q[1].btns, TT_BTN_A);
+
+    /* Step 3: Pass flow -> MUST stay in CTRL_WAIT_NEXT_TURN while turn_left unchanged */
+    Tableturf_FSM_Reset(&fsm);
+    init_empty_packet(&g_pkt);
+    g_pkt.seq_num = 200u;
+    g_pkt.turn_left = 7u;
+    g_pkt.cursor_slot = 0;
+    g_pkt.board[5][5] = (uint8_t)CELL_MY_NORMAL; /* completely walled off -> Passive Pass */
+    set_card_1x1(&g_pkt.hand[2], 0, 0, 1u, false);
+
+    g_mock_q_len = 0;
+    Tableturf_FSM_Step(&fsm, &g_pkt);
+    ASSERT_EQ(fsm.state, CTRL_EXEC_MACRO);
+    ASSERT_EQ(fsm.active_decision.action_type, AI_ACTION_PASS);
+    ASSERT_EQ(fsm.active_decision.card_slot, 2);
+
+    /* Queue empties -> CTRL_WAIT_NEXT_TURN */
+    Tableturf_FSM_Step(&fsm, &g_pkt);
+    ASSERT_EQ(fsm.state, CTRL_WAIT_NEXT_TURN);
+
+    /* Still PHASE_TURN_HAND with turn_left==7 -> MUST NOT re-trigger! */
+    g_pkt.seq_num = 201u;
+    g_mock_q_len = 0;
+    Tableturf_FSM_Step(&fsm, &g_pkt);
+    ASSERT_EQ(fsm.state, CTRL_WAIT_NEXT_TURN);
+    ASSERT_EQ(g_mock_q_len, 0);
+
+    /* Turn decrements to 6 -> returns to CTRL_IDLE */
+    g_pkt.turn_left = 6u;
+    g_pkt.seq_num = 202u;
+    Tableturf_FSM_Step(&fsm, &g_pkt);
+    ASSERT_EQ(fsm.state, CTRL_IDLE);
+}
+
+int main(void) {
+    printf("Running Tableturf C99 Core Unit Tests...\n");
+    RUN_TEST(test_protocol_layout_and_crc16);
+    RUN_TEST(test_placement_legality_and_boundaries);
+    RUN_TEST(test_dead_hole_1cell_and_2cell_rules);
+    RUN_TEST(test_dynamic_enemy_centroid_advance);
+    RUN_TEST(test_active_pass_passive_pass_and_mulligan);
+    RUN_TEST(test_two_ply_main_street_search);
+    RUN_TEST(test_fsm_2x2_cursor_navigation);
+    RUN_TEST(test_fsm_closed_loop_lifecycle);
+    RUN_TEST(test_fsm_special_and_pass_flows);
+
+    printf("\nSummary: %d/%d tests passed.\n", g_tests_run - g_tests_failed, g_tests_run);
+    return (g_tests_failed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
+}

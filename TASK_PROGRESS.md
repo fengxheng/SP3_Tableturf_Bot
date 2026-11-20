@@ -122,11 +122,11 @@ sp3/
   - [ ] **`deck_info` 牌库宏观特征记牌器**：当前按规范填 `0xFF`（未知）；后续可在 PC 端基于已出场手牌做本地记牌器，实时填充 `has_1cell_card / has_2cell_card / rem_big_cards` 以提升 AI 死穴豁免准确度。
   - [ ] **多局连续自动挂机菜单 & 多地图配置扩展**：将「要继续对战吗？」(`001612`) 与「请选择牌组」(`001623`) 纳入连续自动挂机流程（自动按 `A` 进下一局），并按需用 `calibrate.py` 扩展其余对战地图的 `map_config_<name>.json`。
 
-### Milestone 2：平台无关 C99 核心层 (`core/`) —— 当前进行中
-- [/] **2.1 `core/tableturf_types.h`**：1016B 协议结构体（`#pragma pack(push, 1)`、`static_assert` 锁死大小）、枚举、`TT_FAST_BSS` 宏、`AI_WeightsConfig_t`、`AI_Decision_t`、`Tableturf_HAL_t` 与 `Tableturf_CRC16_CCITT`
-- [/] **2.2 `core/tableturf_ai.h / .c`**：纯 C99 零 `malloc` 定点整数决策引擎（紧凑非空格坐标表、包围盒裁剪、预计算特殊格表、原地增量落子回滚、1/2 格死穴检测、敌方质心动态推进、主动 Pass、2-Ply Beam Search、开局换牌评估、默认常量权重表）
-- [/] **2.3 `core/tableturf_fsm.h / .c`**：`Tableturf_HAL_t` 回调解耦的两段式视觉闭环状态机与 `2×2 + 2` 二维光标最短路径导航（含 `PREVIEW_NONE (-128)` 严校验、Pass/Special 交互确认、`turn_left != active_turn` 防早退、8s 防卡死超时、阶段突变 `clear_queue()`）
-- [/] **2.4 `platform/pc/CMakeLists.txt` 与 C99 单元测试 (`tests/test_core_c99.c`)**：编译 `libtableturf_core.dll/.so` 与 C99 单元测试，验收 Checklist Step 1 并验证与 Python `protocol.py` 1016B 跨语言字节一致
+### Milestone 2：平台无关 C99 核心层 (`core/`) —— 已完成并验收（Checklist Step 1）
+- [x] **2.1 `core/tableturf_types.h`**：1016B 协议结构体（`#pragma pack(push, 1)` + 编译期大小锁死）、枚举、`TT_FAST_BSS` / `TT_API` 宏、`AI_WeightsConfig_t`、`AI_Decision_t`、`Tableturf_HAL_t` 与 `Tableturf_CRC16_CCITT`
+- [x] **2.2 `core/tableturf_ai.h / .c`**：纯 C99 零 `malloc` 定点整数决策引擎（紧凑非空格坐标表 + 对称旋转去重、包围盒+领地边界裁剪、单次扫描特殊格表、原地增量落子回滚、1/2 格死穴严格豁免、敌方质心动态推进、主动/被动 Pass、2-Ply Beam Search、开局换牌评估、Flash 默认权重表）
+- [x] **2.3 `core/tableturf_fsm.h / .c`**：`Tableturf_HAL_t` 回调解耦的两段式视觉闭环状态机与 `2×2 + 2` 二维光标最短路径导航（含 `PREVIEW_NONE (-128)` 严校验、Pass/Special 视觉确认、`turn_left != active_turn` 防早退、8s 防卡死超时、阶段突变 `clear_queue()`）
+- [x] **2.4 `platform/pc/CMakeLists.txt` 与 C99 单元测试 (`tests/test_core_c99.c`)**：以 `-std=c99 -Wall -Wextra -Werror -Wpedantic -O2` 零警告编出 `libtableturf_core.dll` 与 `test_core_c99.exe`，9 项 C99 单测全过；已完成真实 Turn 9 1016B 包 Python->C99 DLL 跨语言 CRC16 校验与 2-Ply 基准测试（PC 端单次 `0.72 ms`）
 
 ### Milestone 3：PC 端调参桥接与仿真 (`platform/pc/`)
 - [ ] `py_bridge.py` (`ctypes` 封装加载 `libtableturf_core.dll/.so` + 权重热注入)
@@ -182,4 +182,5 @@ sp3/
 | 2026-11-20 | PC Vision (Mulligan) | 完成 `PHASE_MULLIGAN` 锚点标定并在 39 帧实机样本上零误报验证全部 5 种阶段 | `1dee13d` |
 | 2026-11-20 | PC Vision (火焰防串扰) | 解耦 5×5 紧中心格子分类与 13×13 预览采样，新增 `persistent_special` 3 帧锁存防抖（修复 `002316`） | `167b563` |
 | 2026-11-20 | PC Vision (设备选择) | 新增 `capture_device.py`，支持 Windows MSMF 设备枚举、交互选择、名称子串匹配与 `--list-devices`（13 项单测通过） | `989d04a` |
-| 2026-11-20 | Planning | 补齐 `TASK_PROGRESS.md` 完整记录与 Milestone 1 后续 3 项增强 Backlog，正式启动 Milestone 2 | 待提交 |
+| 2026-11-20 | Planning | 补齐 `TASK_PROGRESS.md` 完整记录与 Milestone 1 后续 3 项增强 Backlog，正式启动 Milestone 2 | `f637251` |
+| 2026-11-20 | C99 Core (M2) | 完成 `core/tableturf_types.h`、`tableturf_ai.h/.c`、`tableturf_fsm.h/.c`、`CMakeLists.txt` 与 `tests/test_core_c99.c`（9/9 C99 单测全过、零警告编出 DLL、Python->C99 1016B 实机帧校验通过且 2-Ply 耗时 0.72ms） | 待提交 |

@@ -1,0 +1,241 @@
+/**
+ * @file tableturf_types.h
+ * @brief Platform-independent C99 types, 1016-byte protocol packet, AI weights, and HAL interface.
+ *
+ * Shared 100% verbatim between PC (libtableturf_core.dll/.so) and STM32F407ZGT6.
+ * Strict C99, zero malloc, zero OS/HAL header dependencies.
+ */
+
+#ifndef TABLETURF_TYPES_H
+#define TABLETURF_TYPES_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* -------------------------------------------------------------------------- */
+/* Platform & Memory Section Macros (V2-03 §1)                                */
+/* -------------------------------------------------------------------------- */
+
+#if defined(TT_TARGET_STM32)
+#define TT_FAST_BSS __attribute__((section(".ccmram")))
+#else
+#define TT_FAST_BSS
+#endif
+
+#if defined(_WIN32) && defined(TT_CORE_EXPORTS)
+#define TT_API __declspec(dllexport)
+#elif defined(_WIN32) && defined(TT_CORE_IMPORTS)
+#define TT_API __declspec(dllimport)
+#else
+#define TT_API
+#endif
+
+/* -------------------------------------------------------------------------- */
+/* Protocol Constants & Enums (V2-01 §3, locked to 1016 bytes)                */
+/* -------------------------------------------------------------------------- */
+
+#define TT_PACKET_HEADER_0       0xAAu
+#define TT_PACKET_HEADER_1       0x55u
+#define TT_PACKET_SIZE           1016u
+#define TT_PACKET_PAYLOAD_LEN    1014u
+
+#define TT_BOARD_MAX_SIZE        27
+#define TT_BOARD_FLAT_SIZE       729
+#define TT_CARD_GRID_SIZE        8
+#define TT_CARD_FLAT_SIZE        64
+#define TT_HAND_CARD_COUNT       4
+
+#define TT_PREVIEW_NONE          ((int8_t)-128) /* INT8_MIN; NEVER use -1 */
+#define TT_CURSOR_UNKNOWN        ((int8_t)-1)
+#define TT_DECK_UNKNOWN          0xFFu
+
+#define TT_ANCHOR_MIN            (-7)
+#define TT_ANCHOR_MAX            (26)
+
+typedef enum {
+    PHASE_IDLE_OR_LOADING = 0,
+    PHASE_MULLIGAN        = 1,
+    PHASE_TURN_HAND       = 2,
+    PHASE_TURN_BOARD      = 3,
+    PHASE_RESULT_SKIP     = 4
+} GamePhase_e;
+
+typedef enum {
+    CELL_WALL          = 0,
+    CELL_EMPTY         = 1,
+    CELL_MY_NORMAL     = 2,
+    CELL_MY_SPECIAL    = 3,
+    CELL_ENEMY_NORMAL  = 4,
+    CELL_ENEMY_SPECIAL = 5
+} BoardCell_e;
+
+typedef enum {
+    CARD_CELL_EMPTY   = 0,
+    CARD_CELL_NORMAL  = 1,
+    CARD_CELL_SPECIAL = 2
+} CardCell_e;
+
+typedef enum {
+    CURSOR_HAND_TL  = 0,
+    CURSOR_HAND_TR  = 1,
+    CURSOR_HAND_BL  = 2,
+    CURSOR_HAND_BR  = 3,
+    CURSOR_BTN_PASS = 4,
+    CURSOR_BTN_SPEC = 5
+} CursorSlot_e;
+
+/* -------------------------------------------------------------------------- */
+/* Packed 1016-Byte Binary State Packet (Little-Endian, #pragma pack(1))      */
+/* -------------------------------------------------------------------------- */
+
+#pragma pack(push, 1)
+
+typedef struct {
+    uint8_t has_1cell_card;  /* 0=no, 1=yes, 0xFF=unknown */
+    uint8_t has_2cell_card;  /* 0=no, 1=yes, 0xFF=unknown */
+    uint8_t rem_big_cards;   /* Remaining >=10-cell cards, 0xFF=unknown */
+    uint8_t reserved;        /* Reserved, 0xFF=unknown */
+} DeckSummary_t;
+
+typedef struct {
+    uint8_t valid;                                       /* 0=invalid/empty, 1=valid */
+    uint8_t sp_cost;                                     /* 0..6 */
+    uint8_t cell_count;                                  /* Non-empty cell count */
+    uint8_t grid[TT_CARD_GRID_SIZE][TT_CARD_GRID_SIZE];  /* CardCell_e values (64B) */
+} HandCardInfo_t;
+
+typedef struct {
+    uint8_t        header[2];       /* Offset 0:    0xAA, 0x55 */
+    uint16_t       seq_num;         /* Offset 2:    Incrementing frame counter */
+    uint8_t        game_phase;      /* Offset 4:    GamePhase_e */
+    uint8_t        turn_left;       /* Offset 5:    1..12, 0 if unknown */
+    uint8_t        my_sp;           /* Offset 6:    0..30 */
+    uint8_t        special_active;  /* Offset 7:    0/1 */
+    int8_t         cursor_slot;     /* Offset 8:    0..5 or -1 (TT_CURSOR_UNKNOWN) */
+    int8_t         board_center_row;/* Offset 9:    Default anchor row on entering board */
+    int8_t         board_center_col;/* Offset 10:   Default anchor col on entering board */
+    int8_t         preview_row;     /* Offset 11:   [-7, 26] or -128 (TT_PREVIEW_NONE) */
+    int8_t         preview_col;     /* Offset 12:   [-7, 26] or -128 (TT_PREVIEW_NONE) */
+    DeckSummary_t  deck_info;       /* Offset 13:   4 bytes */
+    HandCardInfo_t hand[TT_HAND_CARD_COUNT]; /* Offset 17: 4 * 67 = 268 bytes */
+    uint8_t        board[TT_BOARD_MAX_SIZE][TT_BOARD_MAX_SIZE]; /* Offset 285: 729 bytes */
+    uint16_t       crc16;           /* Offset 1014: CRC16-CCITT over bytes 0..1013 */
+} TableturfStatePacket_t;
+
+#pragma pack(pop)
+
+/* Compile-time size locks (pure C99) */
+typedef char tt_static_assert_deck_size[(sizeof(DeckSummary_t) == 4u) ? 1 : -1];
+typedef char tt_static_assert_hand_size[(sizeof(HandCardInfo_t) == 67u) ? 1 : -1];
+typedef char tt_static_assert_pkt_size[(sizeof(TableturfStatePacket_t) == TT_PACKET_SIZE) ? 1 : -1];
+
+/* -------------------------------------------------------------------------- */
+/* AI Weights & Decision Structures (V2-03 §3-4, Fixed-Point int32_t)         */
+/* -------------------------------------------------------------------------- */
+
+typedef struct {
+    int32_t w_area;         /* Net territory delta weight (empty +1, overwrite enemy +2) */
+    int32_t w_sp_gain;      /* Reward per newly activated SP tile */
+    int32_t w_near_sp;      /* Reward for special tiles with 5/6/7 filled 8-neighbors */
+    int32_t w_advance;      /* Reward for advancing toward enemy centroid */
+    int32_t w_block;        /* Reward for bordering enemy tiles or sealing cleanly to walls */
+    int32_t p_sp_unit;      /* Penalty per SP point spent on a Special Attack */
+    int32_t p_dead_hole_1;  /* Penalty per unfillable 1-cell isolated dead hole */
+    int32_t p_dead_hole_2;  /* Penalty per unfillable 2-cell closed dead pocket */
+    int32_t pass_threshold; /* Active Pass minimum threshold (added to w_sp_gain) */
+} AI_StageWeights_t;
+
+typedef struct {
+    /* [0]=Early (turn 12..9), [1]=Mid (turn 8..3), [2]=Late (turn 2..1) */
+    AI_StageWeights_t stages[3];
+    int32_t ply2_discount_pct;        /* 2-Ply discount percentage (0..100, default 45) */
+    int32_t beam_width;               /* 2-Ply beam width (1..8, default 4) */
+    int32_t mulligan_min_total_cells; /* Redraw if sum(hand cell_count) < min */
+    int32_t mulligan_max_total_cells; /* Redraw if sum(hand cell_count) > max */
+    int32_t mulligan_min_big_cards;   /* Redraw if count(cell_count >= 10) < min */
+    int32_t mulligan_max_big_cards;   /* Redraw if count(cell_count >= 10) > max */
+} AI_WeightsConfig_t;
+
+typedef enum {
+    AI_ACTION_NONE            = 0,
+    AI_ACTION_PLACE           = 1,
+    AI_ACTION_PASS            = 2,
+    AI_ACTION_MULLIGAN_KEEP   = 3,
+    AI_ACTION_MULLIGAN_REDRAW = 4
+} AI_ActionType_e;
+
+typedef struct {
+    int32_t area_score;
+    int32_t sp_gain_score;
+    int32_t near_sp_score;
+    int32_t advance_score;
+    int32_t block_score;
+    int32_t sp_cost_penalty;
+    int32_t dead_hole_penalty;
+    int32_t ply1_score;
+    int32_t ply2_score;
+} AI_ScoreBreakdown_t;
+
+typedef struct {
+    uint8_t             action_type; /* AI_ActionType_e */
+    uint8_t             card_slot;   /* 0..3 */
+    uint8_t             rotation;    /* 0..3 (clockwise 90*rot deg) */
+    uint8_t             use_sp;      /* 0=normal, 1=Special Attack */
+    int8_t              anchor_row;  /* [-7, 26] or TT_PREVIEW_NONE */
+    int8_t              anchor_col;  /* [-7, 26] or TT_PREVIEW_NONE */
+    uint8_t             reserved[2];
+    int32_t             total_score;
+    AI_ScoreBreakdown_t breakdown;
+} AI_Decision_t;
+
+/* -------------------------------------------------------------------------- */
+/* HORI Pokken Switch HID Button & HAT Constants (V2-04 §4.1)                 */
+/* -------------------------------------------------------------------------- */
+
+#define TT_BTN_NONE    0x0000u
+#define TT_BTN_Y       (1u << 0)
+#define TT_BTN_B       (1u << 1)
+#define TT_BTN_A       (1u << 2)
+#define TT_BTN_X       (1u << 3)
+#define TT_BTN_L       (1u << 4)
+#define TT_BTN_R       (1u << 5)
+#define TT_BTN_ZL      (1u << 6)
+#define TT_BTN_ZR      (1u << 7)
+#define TT_BTN_MINUS   (1u << 8)
+#define TT_BTN_PLUS    (1u << 9)
+
+#define TT_HAT_UP      0x00u
+#define TT_HAT_RIGHT   0x02u
+#define TT_HAT_DOWN    0x04u
+#define TT_HAT_LEFT    0x06u
+#define TT_HAT_NEUTRAL 0x08u
+
+/* -------------------------------------------------------------------------- */
+/* Platform HAL Callback Table (V2-04 §1)                                     */
+/* -------------------------------------------------------------------------- */
+
+typedef struct {
+    uint32_t (*get_tick_ms)(void);
+    bool     (*push_btn)(uint16_t btns, uint8_t hat, uint16_t hold_ms, uint16_t release_ms);
+    bool     (*is_queue_empty)(void);
+    void     (*clear_queue)(void);
+    void     (*on_log)(const char *msg); /* Optional; may be NULL */
+} Tableturf_HAL_t;
+
+/* -------------------------------------------------------------------------- */
+/* CRC16-CCITT & Packet Validation Helpers                                    */
+/* -------------------------------------------------------------------------- */
+
+TT_API uint16_t Tableturf_CRC16_CCITT(const uint8_t *data, size_t len);
+TT_API bool     Tableturf_ValidatePacket(const TableturfStatePacket_t *pkt);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* TABLETURF_TYPES_H */
