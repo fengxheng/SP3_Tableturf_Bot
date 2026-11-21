@@ -530,6 +530,100 @@ def test_flame_immune_top_edge_and_bevel_rim_classification() -> None:
     assert pred[8, 13] == int(BoardCell.WALL)
 
 
+def test_flame_spillover_above_special_never_latches_or_displays() -> None:
+    """A (newly-painted gating) + B (per-turn quota) + C (vertical suppression & display hold)."""
+    cfg = create_default_config()
+    det = BoardDetector(cfg)
+    wall = cfg.wall_mask_array()
+    my_sp, en_sp = int(BoardCell.MY_SPECIAL), int(BoardCell.ENEMY_SPECIAL)
+    my_n, en_n = int(BoardCell.MY_NORMAL), int(BoardCell.ENEMY_NORMAL)
+    for rc in ((12, 12), (11, 12), (12, 14), (11, 14), (20, 10), (15, 16), (18, 10), (14, 15), (13, 15)):
+        assert not wall[rc]
+
+    def _frame(cells: np.ndarray) -> np.ndarray:
+        f = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        _draw_synthetic_board(f, cfg, cells)
+        return f
+
+    base = np.full((27, 27), int(BoardCell.EMPTY), dtype=np.uint8)
+    base[wall] = int(BoardCell.WALL)
+    base[12, 12] = my_sp
+    base[11, 12] = en_n   # blue tile above my lit special
+    base[12, 14] = my_sp
+    base[11, 14] = my_n   # yellow tile above my lit special
+    f_base = _frame(base)
+
+    # Turn 5: specials placed on EMPTY cells latch normally
+    for _ in range(3):
+        det.update(f_base, phase=GamePhase.TURN_HAND, turn_left=5)
+    assert det.persistent_special[12, 12] == my_sp
+    assert det.persistent_special[12, 14] == my_sp
+
+    # Turn 4: flames now paint the tiles above orange in EVERY frame (worst case)
+    flame = base.copy()
+    flame[11, 12] = my_sp
+    flame[11, 14] = my_sp
+    f_flame = _frame(flame)
+    for _ in range(40):
+        res = det.update(f_flame, phase=GamePhase.TURN_HAND, turn_left=4)
+        # C. display hold: never shown as special, keeps original team colour
+        assert res.board[11, 12] == en_n
+        assert res.board[11, 14] == my_n
+    assert det.prev_turn_board is not None
+    # A. pre-existing tiles can never become NEW specials
+    assert det.persistent_special[11, 12] == 0
+    assert det.persistent_special[11, 14] == 0
+    assert det.persistent_special[12, 12] == my_sp
+
+    # C. white-peak flame (reads as WALL) over a coloured tile is held too
+    peak = base.copy()
+    peak[11, 12] = int(BoardCell.WALL)
+    res = det.update(_frame(peak), phase=GamePhase.TURN_HAND, turn_left=4)
+    assert res.board[11, 12] == en_n
+
+    # A. a genuinely new special on an EMPTY cell still latches in 3 frames this turn
+    placed = base.copy()
+    placed[20, 10] = my_sp
+    f_placed = _frame(placed)
+    for _ in range(3):
+        res = det.update(f_placed, phase=GamePhase.TURN_HAND, turn_left=4)
+    assert det.persistent_special[20, 10] == my_sp
+    assert res.board[20, 10] == my_sp
+
+    # B. quota: two new MY_SPECIAL candidates in one turn -> only the bottom-most latches
+    two = placed.copy()
+    two[15, 16] = my_sp
+    two[18, 10] = my_sp
+    f_two = _frame(two)
+    for _ in range(3):
+        det.update(f_two, phase=GamePhase.TURN_HAND, turn_left=3)  # turn change confirm
+    for _ in range(5):
+        det.update(f_two, phase=GamePhase.TURN_HAND, turn_left=3)
+    assert det.persistent_special[18, 10] == my_sp
+    assert det.persistent_special[15, 16] == 0
+
+    # C. without gating (no previous-turn reference), flicker above a special never latches,
+    # while a genuinely stacked special (stable reading) still latches after the longer window.
+    det2 = BoardDetector(cfg)
+    b2 = np.full((27, 27), int(BoardCell.EMPTY), dtype=np.uint8)
+    b2[wall] = int(BoardCell.WALL)
+    b2[14, 15] = my_sp
+    b2[13, 15] = my_n
+    f_norm2 = _frame(b2)
+    b2f = b2.copy()
+    b2f[13, 15] = my_sp
+    f_flk2 = _frame(b2f)
+    for i in range(90):
+        det2.update(f_flk2 if i % 3 == 0 else f_norm2, phase=GamePhase.TURN_HAND, turn_left=6)
+    assert det2.prev_turn_board is None
+    assert det2.persistent_special[14, 15] == my_sp
+    assert det2.persistent_special[13, 15] == 0
+    for _ in range(int(cfg.board.special_latch_frames_above_special)):
+        det2.update(f_flk2, phase=GamePhase.TURN_HAND, turn_left=6)
+    assert det2.persistent_special[13, 15] == my_sp
+    _ = en_sp
+
+
 # ---------------------------------------------------------------------------
 # 6. Preview Tracker IoU Tests (V2-02 §5)
 # ---------------------------------------------------------------------------

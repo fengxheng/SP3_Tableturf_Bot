@@ -135,6 +135,7 @@ class VisionExtractor:
             turn_left=turn_left,
             allow_clean_latch=allow_clean_latch,
             latch_special_clean=latch_special_clean,
+            special_active=hand_res.special_active,
         )
 
         # 4. Preview anchor tracking (only active in TURN_BOARD)

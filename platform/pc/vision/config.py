@@ -131,6 +131,11 @@ class BoardConfig:
     special_latch_frames: int = 3
     # Collision-to-wall confirmation frames to clear persistent_special
     wall_clear_frames: int = 3
+    # Stricter leaky-integrator latch threshold for cells sitting directly above a special tile
+    # (rising flames periodically paint them orange / white -> must never latch from flicker)
+    special_latch_frames_above_special: int = 15
+    # Max NEW persistent_special latches per team per turn (1 card = 1 special cell)
+    max_new_specials_per_turn: int = 1
     # Preview diff thresholds (Lab Euclidean distance against clean_board)
     diff_threshold: float = 22.0
     special_diff_threshold: float = 42.0
@@ -196,6 +201,10 @@ class MapConfig:
             lab_weights=tuple(b_raw.get("lab_weights", (0.7, 1.0, 1.0))),
             special_latch_frames=int(b_raw.get("special_latch_frames", 3)),
             wall_clear_frames=int(b_raw.get("wall_clear_frames", 3)),
+            special_latch_frames_above_special=int(
+                b_raw.get("special_latch_frames_above_special", 15)
+            ),
+            max_new_specials_per_turn=int(b_raw.get("max_new_specials_per_turn", 1)),
             diff_threshold=float(b_raw.get("diff_threshold", 22.0)),
             special_diff_threshold=float(b_raw.get("special_diff_threshold", 42.0)),
             preview_iou_threshold=float(b_raw.get("preview_iou_threshold", 0.75)),

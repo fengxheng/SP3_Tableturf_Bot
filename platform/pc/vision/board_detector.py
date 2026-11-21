@@ -70,6 +70,35 @@ class BoardDetector:
             (BOARD_MAX_SIZE, BOARD_MAX_SIZE), int(BoardCell.WALL), dtype=np.uint8
         )
 
+        # --- Game-rule gating state (A: newly-painted gating, B: per-turn quota) ---
+        # Stable board of the previous turn (snapshot of last_clean_board at turn change).
+        # None -> gating disabled (match joined mid-way / first turn).
+        self.prev_turn_board: Optional[np.ndarray] = None
+        self._cur_turn: Optional[int] = None
+        self._turn_candidate: Optional[int] = None
+        self._turn_candidate_frames: int = 0
+        self._pending_prev_board: Optional[np.ndarray] = None
+        self._clean_seen_this_turn: bool = False
+        # special_active observed during current / previous turn (my Special Attack may
+        # overwrite normal tiles, so MY_SPECIAL may then appear on a previously-filled cell)
+        self._special_seen_this_turn: bool = False
+        self._my_special_used_prev_turn: bool = False
+        self._new_my_latched_this_turn: int = 0
+        self._new_en_latched_this_turn: int = 0
+        self._hide_unlatched_specials: bool = True
+
+    def _reset_turn_tracking(self) -> None:
+        self.prev_turn_board = None
+        self._cur_turn = None
+        self._turn_candidate = None
+        self._turn_candidate_frames = 0
+        self._pending_prev_board = None
+        self._clean_seen_this_turn = False
+        self._special_seen_this_turn = False
+        self._my_special_used_prev_turn = False
+        self._new_my_latched_this_turn = 0
+        self._new_en_latched_this_turn = 0
+
     def reset_match_state(self) -> None:
         """Force-clear persistent_special and clean board snapshot (V2-02 §4.2 rule 1)."""
         self.persistent_special.fill(0)
@@ -78,6 +107,51 @@ class BoardDetector:
         self._wall_confirm_counts.fill(0)
         self.clean_board_lab = None
         self.clean_special_board_lab = None
+        self._reset_turn_tracking()
+
+    def _track_turn(self, phase: GamePhase, turn_left: int, special_active: int) -> None:
+        """Detect (3-frame debounced) turn transitions and snapshot the previous turn's board."""
+        if phase in (GamePhase.MULLIGAN, GamePhase.RESULT_SKIP):
+            self._reset_turn_tracking()
+            return
+        if special_active:
+            self._special_seen_this_turn = True
+        if phase not in (GamePhase.TURN_HAND, GamePhase.TURN_BOARD) or not (1 <= turn_left <= 12):
+            return
+        if turn_left == 12 and self._cur_turn != 12:
+            # New match start: no previous-turn reference yet
+            self._reset_turn_tracking()
+            self._special_seen_this_turn = bool(special_active)
+            self._cur_turn = 12
+            return
+        if self._cur_turn is None:
+            self._cur_turn = turn_left
+            return
+        if turn_left >= self._cur_turn:
+            self._turn_candidate = None
+            self._turn_candidate_frames = 0
+            return
+        # turn_left decreased: require 3 consecutive frames (guards against OCR glitches)
+        if self._turn_candidate != turn_left:
+            self._turn_candidate = turn_left
+            self._turn_candidate_frames = 0
+            # Stash the previous turn's board BEFORE this new-turn frame updates it
+            self._pending_prev_board = (
+                self.last_clean_board.copy() if self._clean_seen_this_turn else None
+            )
+        self._turn_candidate_frames += 1
+        if self._turn_candidate_frames < 3:
+            return
+        self.prev_turn_board = self._pending_prev_board
+        self._pending_prev_board = None
+        self._my_special_used_prev_turn = self._special_seen_this_turn
+        self._special_seen_this_turn = bool(special_active)
+        self._clean_seen_this_turn = False
+        self._new_my_latched_this_turn = 0
+        self._new_en_latched_this_turn = 0
+        self._cur_turn = turn_left
+        self._turn_candidate = None
+        self._turn_candidate_frames = 0
 
     def sample_board_lab(self, frame_bgr: np.ndarray) -> np.ndarray:
         """Vectorized tight patch (default 5x5) mean BGR -> CIE Lab for 6-class tile classification."""
@@ -180,6 +254,7 @@ class BoardDetector:
         turn_left: int,
         allow_clean_latch: bool = True,
         latch_special_clean: bool = False,
+        special_active: int = 0,
     ) -> BoardDetectionResult:
         """Process one frame: classify board, maintain persistent_special, and latch clean_board."""
         # Rule 1 (V2-02 §4.2): Force-clear persistent_special on match start / end / turn 12
@@ -188,6 +263,10 @@ class BoardDetector:
             self._my_sp_confirm_counts.fill(0)
             self._en_sp_confirm_counts.fill(0)
             self._wall_confirm_counts.fill(0)
+        self._track_turn(phase, turn_left, special_active)
+        # Turn 12 only shows the starting special tiles (nothing can be lit yet) and rule 1
+        # clears the latch every frame -> pass raw specials straight through on turn 12.
+        self._hide_unlatched_specials = turn_left != 12
 
         board_lab = self.sample_board_lab(frame_bgr)
         raw_board = self.classify_raw(board_lab, frame_bgr=frame_bgr)
@@ -200,6 +279,7 @@ class BoardDetector:
                 self.clean_board_lab = preview_lab.copy()
                 self.clean_special_board_lab = None
                 self.last_clean_board = final_board.copy()
+                self._clean_seen_this_turn = True
             else:
                 if latch_special_clean:
                     # Capture dimmed clean board for Special Attack TURN_BOARD preview diffing
@@ -228,23 +308,120 @@ class BoardDetector:
             persistent_special=self.persistent_special.copy(),
         )
 
-    def _apply_persistent_special(self, raw_board: np.ndarray) -> np.ndarray:
-        """Apply V2-02 §4.2 rules 2 & 3 on a clean board frame with N-frame latch debounce."""
-        board = raw_board.copy()
-        latch_frames = max(1, int(self.cfg.special_latch_frames))
-        wall_clear_frames = max(1, int(self.cfg.wall_clear_frames))
+    def _special_below_mask(self, raw_board: np.ndarray) -> np.ndarray:
+        """(27, 27) bool: True where the cell directly below (r + 1, c) is a special tile.
 
-        is_my_sp = raw_board == int(BoardCell.MY_SPECIAL)
-        is_enemy_sp = raw_board == int(BoardCell.ENEMY_SPECIAL)
+        Lit special tiles emit flames that rise into the tile above, periodically painting
+        it orange (MY flame) / cyan-white (ENEMY flame) / white (flame peak).
+        """
+        sp = (
+            np.isin(raw_board, (int(BoardCell.MY_SPECIAL), int(BoardCell.ENEMY_SPECIAL)))
+            | (self.persistent_special != 0)
+        )
+        below = np.zeros_like(sp)
+        below[:-1, :] = sp[1:, :]
+        return below
+
+    def _mass_guard_limit(self, team_mask: np.ndarray) -> int:
+        """Max simultaneous NEW special readings per frame before treating the frame as a glitch.
+
+        With a previous-turn reference (normal play) at most 1 new special per side per turn
+        can appear, so >= 6 is always a dimming glitch. When bootstrapping mid-match (no
+        reference), many real specials are legitimately unlatched at once: only reject frames
+        where at least half of that team's tiles suddenly read as special (board dimming).
+        """
+        if self.prev_turn_board is not None:
+            return 6
+        return max(6, int(np.count_nonzero(team_mask) * 0.5))
+
+    def _select_new_latches(
+        self, cand: np.ndarray, counts: np.ndarray, quota: Optional[int]
+    ) -> np.ndarray:
+        """B: keep at most `quota` candidates, preferring the bottom-most (flames only rise up)."""
+        if quota is None or not np.any(cand):
+            return cand
+        out = np.zeros_like(cand)
+        if quota <= 0:
+            return out
+        rr, cc = np.nonzero(cand)
+        # Sort by row descending (bottom-most first), then by confirm count descending
+        order = np.lexsort((-counts[rr, cc].astype(np.int32), -rr))
+        sel = order[:quota]
+        out[rr[sel], cc[sel]] = True
+        return out
+
+    def _apply_persistent_special(self, raw_board: np.ndarray) -> np.ndarray:
+        """Apply V2-02 §4.2 rules 2 & 3 on a clean board frame with N-frame latch debounce.
+
+        Flame spill-over protection (cell directly above a lit special tile):
+          A. Newly-painted gating: a NEW special can only appear on a cell that was EMPTY in the
+             previous turn (or already the same special), or on a normal cell overwritten by a
+             Special Attack. Pre-existing tiles flickering orange under flames are rejected.
+          B. Per-turn quota: each side plays 1 card = at most 1 new special cell per turn;
+             if several candidates compete, the bottom-most wins.
+          C. Vertical suppression: cells above a special need a much longer leaky-integrator
+             confirmation, never latch from enemy normal tiles, and unlatched special /
+             white-peak WALL readings are displayed as the held (last stable) value.
+        """
+        my_sp_v = int(BoardCell.MY_SPECIAL)
+        en_sp_v = int(BoardCell.ENEMY_SPECIAL)
+        my_n_v = int(BoardCell.MY_NORMAL)
+        en_n_v = int(BoardCell.ENEMY_NORMAL)
+        empty_v = int(BoardCell.EMPTY)
+        wall_v = int(BoardCell.WALL)
+
+        latch_frames = max(1, int(self.cfg.special_latch_frames))
+        latch_above = max(latch_frames, int(self.cfg.special_latch_frames_above_special))
+        wall_clear_frames = max(1, int(self.cfg.wall_clear_frames))
+        last = self.last_clean_board
+        last_is_team = np.isin(last, (my_n_v, my_sp_v, en_n_v, en_sp_v))
+
+        below_sp = self._special_below_mask(raw_board)
+
+        # C. White-peak flame over a previously coloured tile above a special: hold last value
+        raw_eff = raw_board.copy()
+        flame_wall = (raw_board == wall_v) & (~self.wall_mask) & below_sp & last_is_team
+        raw_eff[flame_wall] = last[flame_wall]
+
+        is_my_sp = raw_eff == my_sp_v
+        is_enemy_sp = raw_eff == en_sp_v
+        is_my_team = np.isin(raw_eff, _MY_TEAM_CELLS)
+        is_en_team = np.isin(raw_eff, _ENEMY_TEAM_CELLS)
+
+        thr = np.where(below_sp, latch_above, latch_frames)
+
+        # A. Game-rule gating against the previous turn's stable board
+        prev = self.prev_turn_board
+        if prev is not None:
+            prev_normal = np.isin(prev, (my_n_v, en_n_v))
+            allow_my = (
+                (prev == empty_v)
+                | (prev == my_sp_v)
+                | (prev_normal & self._my_special_used_prev_turn)
+            )
+            # Enemy Special Attack is not observable: allow normal-overwrite only when no
+            # flame can reach the cell (C), since cyan flames can tint the tile above.
+            allow_en = (prev == empty_v) | (prev == en_sp_v) | (prev_normal & (~below_sp))
+            known_my = prev == my_sp_v
+            known_en = prev == en_sp_v
+            quota_total = max(0, int(self.cfg.max_new_specials_per_turn))
+            my_quota: Optional[int] = quota_total - self._new_my_latched_this_turn
+            en_quota: Optional[int] = quota_total - self._new_en_latched_this_turn
+        else:
+            allow_my = np.ones_like(below_sp)
+            allow_en = np.ones_like(below_sp)
+            known_my = np.zeros_like(below_sp)
+            known_en = np.zeros_like(below_sp)
+            my_quota = None
+            en_quota = None
+        # C. A flame from below can never turn a tile that was blue last turn into MY_SPECIAL
+        # (and vice versa) unless a Special Attack overwrote it -> handled by allow_* above.
 
         # Dimmed-frame mass-glitch guard: in Tableturf each card adds at most 1 special cell
         # per turn. If >= 6 unlatched cells suddenly classify as MY_SPECIAL in one frame
         # (e.g., transient board dimming), skip latching so MY_NORMAL tiles can never be poisoned.
-        is_my_team = np.isin(raw_board, _MY_TEAM_CELLS)
-        is_en_team = np.isin(raw_board, _ENEMY_TEAM_CELLS)
-
-        new_my_sp_cnt = int(np.count_nonzero(is_my_sp & (self.persistent_special != int(BoardCell.MY_SPECIAL))))
-        if new_my_sp_cnt < 6:
+        new_my_sp_cnt = int(np.count_nonzero(is_my_sp & (self.persistent_special != my_sp_v)))
+        if new_my_sp_cnt < self._mass_guard_limit(is_my_team):
             # Leaky-integrator debounce (+1 on MY_SPECIAL, -1 on MY_NORMAL, 0 on leaving team):
             # latches true special tiles in 3 frames while preventing rare 1-frame glitches
             # from accumulating over thousands of frames into a permanent false latch.
@@ -258,14 +435,21 @@ class BoardDetector:
                 0,
             )
             self._my_sp_confirm_counts[~is_my_team] = 0
-            self.persistent_special[self._my_sp_confirm_counts >= latch_frames] = int(
-                BoardCell.MY_SPECIAL
+            cand = (
+                (self._my_sp_confirm_counts >= thr)
+                & (self.persistent_special != my_sp_v)
+                & (~self.wall_mask)
+                & allow_my
             )
+            relatch = cand & known_my
+            new = self._select_new_latches(cand & (~known_my), self._my_sp_confirm_counts, my_quota)
+            self.persistent_special[relatch | new] = my_sp_v
+            self._new_my_latched_this_turn += int(np.count_nonzero(new))
         else:
             self._my_sp_confirm_counts.fill(0)
 
-        new_en_sp_cnt = int(np.count_nonzero(is_enemy_sp & (self.persistent_special != int(BoardCell.ENEMY_SPECIAL))))
-        if new_en_sp_cnt < 6:
+        new_en_sp_cnt = int(np.count_nonzero(is_enemy_sp & (self.persistent_special != en_sp_v)))
+        if new_en_sp_cnt < self._mass_guard_limit(is_en_team):
             # Leaky-integrator debounce (+1 on ENEMY_SPECIAL, -1 on ENEMY_NORMAL, 0 on leaving team)
             self._en_sp_confirm_counts[is_enemy_sp] = np.minimum(
                 self._en_sp_confirm_counts[is_enemy_sp] + 1, 255
@@ -277,15 +461,24 @@ class BoardDetector:
                 0,
             )
             self._en_sp_confirm_counts[~is_en_team] = 0
-            self.persistent_special[self._en_sp_confirm_counts >= latch_frames] = int(
-                BoardCell.ENEMY_SPECIAL
+            cand = (
+                (self._en_sp_confirm_counts >= thr)
+                & (self.persistent_special != en_sp_v)
+                & (~self.wall_mask)
+                & allow_en
             )
+            relatch = cand & known_en
+            new = self._select_new_latches(cand & (~known_en), self._en_sp_confirm_counts, en_quota)
+            self.persistent_special[relatch | new] = en_sp_v
+            self._new_en_latched_this_turn += int(np.count_nonzero(new))
         else:
             self._en_sp_confirm_counts.fill(0)
 
         # Static wall cells can never be persistent special
         self.persistent_special[self.wall_mask] = 0
 
+        board = raw_eff.copy()
+        keep_mask = np.zeros_like(below_sp)
         # Check existing latched special cells
         latched_mask = self.persistent_special != 0
         if np.any(latched_mask):
@@ -293,8 +486,8 @@ class BoardDetector:
             # ENEMY_SPECIAL only holds on ENEMY_* tiles. Otherwise (collision WALL, EMPTY,
             # or overwritten by opposite team) increment clear counter -> clear after N frames.
             still_consistent = (
-                ((self.persistent_special == int(BoardCell.MY_SPECIAL)) & is_my_team)
-                | ((self.persistent_special == int(BoardCell.ENEMY_SPECIAL)) & is_en_team)
+                ((self.persistent_special == my_sp_v) & is_my_team)
+                | ((self.persistent_special == en_sp_v) & is_en_team)
             )
             invalidated = latched_mask & (~still_consistent)
             self._wall_confirm_counts[invalidated] = np.minimum(
@@ -309,5 +502,14 @@ class BoardDetector:
             # Rule 3: Preserve latched special type while same-team chromatic (immune to pulse)
             keep_mask = (self.persistent_special != 0) & still_consistent
             board[keep_mask] = self.persistent_special[keep_mask]
+
+        # C. Display hold: an unlatched special reading (flame flicker / not yet confirmed) is
+        # shown as the last stable normal tile, or as the same-team normal tile otherwise.
+        if self._hide_unlatched_specials:
+            unl = np.isin(board, (my_sp_v, en_sp_v)) & (~keep_mask)
+            if np.any(unl):
+                team_normal = np.where(board == my_sp_v, my_n_v, en_n_v).astype(np.uint8)
+                hold = np.where(np.isin(last, (my_n_v, en_n_v)), last, team_normal)
+                board[unl] = hold[unl]
 
         return board
