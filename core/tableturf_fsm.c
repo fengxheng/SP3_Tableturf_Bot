@@ -59,6 +59,57 @@ static void tt_push_dpad_steps(
     }
 }
 
+static void tt_card_rotated_center(
+    const HandCardInfo_t *card,
+    uint8_t rotation,
+    int32_t *out_mid_r,
+    int32_t *out_mid_c
+) {
+    int32_t min_r = TT_CARD_GRID_SIZE;
+    int32_t max_r = -1;
+    int32_t min_c = TT_CARD_GRID_SIZE;
+    int32_t max_c = -1;
+    int32_t r, c;
+
+    if (card == NULL || !card->valid) {
+        *out_mid_r = 0;
+        *out_mid_c = 0;
+        return;
+    }
+
+    for (r = 0; r < TT_CARD_GRID_SIZE; ++r) {
+        for (c = 0; c < TT_CARD_GRID_SIZE; ++c) {
+            int32_t rr = r;
+            int32_t cc = c;
+            if (card->grid[r][c] == (uint8_t)CARD_CELL_EMPTY) {
+                continue;
+            }
+            if (rotation == 1u) {
+                rr = c;
+                cc = (TT_CARD_GRID_SIZE - 1) - r;
+            } else if (rotation == 2u) {
+                rr = (TT_CARD_GRID_SIZE - 1) - r;
+                cc = (TT_CARD_GRID_SIZE - 1) - c;
+            } else if (rotation == 3u) {
+                rr = (TT_CARD_GRID_SIZE - 1) - c;
+                cc = r;
+            }
+            if (rr < min_r) min_r = rr;
+            if (rr > max_r) max_r = rr;
+            if (cc < min_c) min_c = cc;
+            if (cc > max_c) max_c = cc;
+        }
+    }
+
+    if (max_r < min_r) {
+        *out_mid_r = 0;
+        *out_mid_c = 0;
+    } else {
+        *out_mid_r = (min_r + max_r) / 2;
+        *out_mid_c = (min_c + max_c) / 2;
+    }
+}
+
 static void tt_push_placement_macro(
     Tableturf_FSM_t *fsm,
     const TableturfStatePacket_t *state,
@@ -67,6 +118,8 @@ static void tt_push_placement_macro(
     const AI_Decision_t *dec = &fsm->active_decision;
     uint16_t hold = fsm->timing.btn_hold_ms;
     uint16_t rel = fsm->timing.btn_release_ms;
+    int32_t mid_r = 0;
+    int32_t mid_c = 0;
     int32_t init_dr, init_dc;
 
     /* 1. Navigate from current cursor_slot to target card_slot */
@@ -85,9 +138,13 @@ static void tt_push_placement_macro(
         fsm->hal.push_btn(TT_BTN_Y, TT_HAT_NEUTRAL, hold, rel);
     }
 
-    /* 4. Open-loop initial move from estimated board_center to target anchor */
-    init_dr = (int32_t)dec->anchor_row - (int32_t)state->board_center_row;
-    init_dc = (int32_t)dec->anchor_col - (int32_t)state->board_center_col;
+    /* 4. Open-loop move aligning the rotated card's visual center from board_center to target.
+     *    Using (anchor + card_mid) instead of raw anchor prevents the 3-cell UP/LEFT wall-slam! */
+    if (dec->card_slot < TT_HAND_CARD_COUNT) {
+        tt_card_rotated_center(&state->hand[dec->card_slot], dec->rotation, &mid_r, &mid_c);
+    }
+    init_dr = ((int32_t)dec->anchor_row + mid_r) - (int32_t)state->board_center_row;
+    init_dc = ((int32_t)dec->anchor_col + mid_c) - (int32_t)state->board_center_col;
     tt_push_dpad_steps(&fsm->hal, init_dr, init_dc, hold, rel);
 }
 

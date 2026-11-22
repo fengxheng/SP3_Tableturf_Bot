@@ -510,6 +510,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         last_ai_turn = -1
         last_ai_phase = None
         last_ai_sp = -1
+        last_ai_special_sig: Optional[bytes] = None
         hand_settle_frames = 0
         mulligan_settle_frames = 0
 
@@ -575,9 +576,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if ai_bridge is not None:
                     cur_turn = res.packet.turn_left
                     cur_sp = res.packet.my_sp
+                    cur_special_sig = res.board_result.persistent_special.tobytes()
 
                     # Compute and lock AI decision ONCE per turn (after hand latch + 5 settle frames)
-                    # or when turn_left / my_sp changes, preventing UI flicker from flame animations.
+                    # or when turn_left / my_sp / latched persistent_special changes (e.g. a stacked
+                    # Enemy Special Attack finishes its 15-frame latch confirmation!).
                     need_recompute = False
                     if cur_phase == GamePhase.MULLIGAN and last_ai_phase != GamePhase.MULLIGAN:
                         need_recompute = True
@@ -587,18 +590,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                             or last_ai_phase != GamePhase.TURN_HAND
                             or cur_turn != last_ai_turn
                             or cur_sp != last_ai_sp
+                            or cur_special_sig != last_ai_special_sig
                             or hand_settle_frames == 5
                         ):
                             need_recompute = True
                     elif cur_phase not in (GamePhase.TURN_HAND, GamePhase.TURN_BOARD, GamePhase.MULLIGAN):
                         cached_ai_moves = None
                         last_ai_phase = cur_phase
+                        last_ai_special_sig = None
 
                     if need_recompute:
                         cached_ai_moves = _compute_ai_moves(res.packet)
                         last_ai_phase = cur_phase
                         last_ai_turn = cur_turn
                         last_ai_sp = cur_sp
+                        last_ai_special_sig = cur_special_sig
 
                 # Advance C99 visual closed-loop FSM -> STM32 HORI HID when autopilot is ON
                 fsm_hud = None
@@ -609,9 +615,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                         can_step = True
                         if cur_fsm_state == CtrlState.IDLE:
                             if cur_phase == GamePhase.TURN_HAND:
+                                # Wait briefly (up to 22 frames ~0.7s) if a stacked new special tile
+                                # is actively confirming so FSM never targets an unlatched ENEMY_SPECIAL!
+                                waiting_special = (
+                                    res.board_result.pending_special_latch
+                                    and hand_settle_frames < 22
+                                )
                                 can_step = (
                                     res.hand_result.latched
                                     and hand_settle_frames >= 5
+                                    and (not waiting_special)
                                     and (not res.map_switched)
                                     and res.packet.cursor_slot != CURSOR_UNKNOWN
                                 )

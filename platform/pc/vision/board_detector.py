@@ -28,6 +28,7 @@ class BoardDetectionResult:
     clean_board_lab: Optional[np.ndarray]          # (27, 27, 3) float32 latched normal clean board Lab
     clean_special_board_lab: Optional[np.ndarray]  # (27, 27, 3) float32 latched dimmed Special clean board Lab
     persistent_special: np.ndarray  # (27, 27) uint8 (0, MY_SPECIAL=3, or ENEMY_SPECIAL=5)
+    pending_special_latch: bool = False  # True while an eligible unlatched special is still confirming
 
 
 class BoardDetector:
@@ -100,6 +101,7 @@ class BoardDetector:
         self._recent_sp_ttl: np.ndarray = np.zeros(
             (BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=np.uint8
         )
+        self._pending_special_latch: bool = False
 
     def _reset_turn_tracking(self) -> None:
         self.prev_turn_board = None
@@ -115,6 +117,7 @@ class BoardDetector:
         self._obs_board.fill(int(BoardCell.EMPTY))
         self._flame_wall_counts.fill(0)
         self._recent_sp_ttl.fill(0)
+        self._pending_special_latch = False
 
     def reset_match_state(self) -> None:
         """Force-clear persistent_special and clean board snapshot (V2-02 §4.2 rule 1)."""
@@ -351,6 +354,7 @@ class BoardDetector:
             clean_board_lab=self.clean_board_lab,
             clean_special_board_lab=self.clean_special_board_lab,
             persistent_special=self.persistent_special.copy(),
+            pending_special_latch=self._pending_special_latch,
         )
 
     def _special_below_mask(self, raw_board: np.ndarray) -> np.ndarray:
@@ -473,9 +477,13 @@ class BoardDetector:
                 | (prev == my_sp_v)
                 | (prev_normal & self._my_special_used_prev_turn)
             )
-            # Enemy Special Attack is not observable: allow normal-overwrite only when no
-            # flame can reach the cell (C), since cyan flames can tint the tile above.
-            allow_en = (prev == empty_v) | (prev == en_sp_v) | (prev_normal & (~below_sp))
+            # Enemy Special Attack is not observable from our UI and MUST be placed 8-adjacent
+            # to an existing ENEMY_SPECIAL (frequently directly above one, where below_sp==True,
+            # e.g. snap_20261122_213938 (12,16) overwriting MY_NORMAL above (13,16)!).
+            # Allowing prev_normal here lets real stacked Enemy Special Attacks latch cleanly
+            # after the 15-frame leaky-integrator window `latch_above`, while 2..4 frame flame
+            # bursts still decay to 0 and never latch.
+            allow_en = (prev == empty_v) | (prev == en_sp_v) | prev_normal
             known_my = prev == my_sp_v
             known_en = prev == en_sp_v
             quota_total = max(0, int(self.cfg.max_new_specials_per_turn))
@@ -610,6 +618,36 @@ class BoardDetector:
                 board[unl] = hold[unl]
         else:
             unl = np.zeros_like(below_sp)
+
+        # Track whether any eligible unlatched special is actively confirming (so AutoPilot
+        # waits up to latch_above frames instead of firing onto a newly-placed stacked special).
+        my_can_latch = (my_quota is None) or (my_quota > 0)
+        en_can_latch = (en_quota is None) or (en_quota > 0)
+        pending_my = (
+            my_can_latch
+            and bool(
+                np.any(
+                    is_my_sp
+                    & (self.persistent_special != my_sp_v)
+                    & (~self.wall_mask)
+                    & allow_my
+                    & (self._my_sp_confirm_counts > 0)
+                )
+            )
+        )
+        pending_en = (
+            en_can_latch
+            and bool(
+                np.any(
+                    is_enemy_sp
+                    & (self.persistent_special != en_sp_v)
+                    & (~self.wall_mask)
+                    & allow_en
+                    & (self._en_sp_confirm_counts > 0)
+                )
+            )
+        )
+        self._pending_special_latch = pending_my or pending_en
 
         # Record directly-observed values only (held cells keep their previous observation)
         observed = ~unl & ~flame_wall

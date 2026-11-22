@@ -838,6 +838,48 @@ def test_enemy_special_above_my_lit_special_survives_flame_bursts() -> None:
     assert res_wf.board[10, 12] == int(BoardCell.WALL)
     assert det2.persistent_special[10, 12] == 0
 
+    # Live regression (snap_20261122_213938): Turn 2 has MY_NORMAL at (12, 16) directly above
+    # ENEMY_SPECIAL at (13, 16). On Turn 1, an Enemy Special Attack overwrites (12, 16) with a
+    # real ENEMY_SPECIAL! It MUST latch cleanly as ENEMY_SPECIAL after latch_above frames (and
+    # report pending_special_latch=True while confirming) instead of sticking as MY_NORMAL forever.
+    det3 = BoardDetector(cfg)
+    my_n = int(BoardCell.MY_NORMAL)
+    t2_board = np.full((27, 27), int(BoardCell.EMPTY), dtype=np.uint8)
+    t2_board[wall] = int(BoardCell.WALL)
+    t2_board[13, 16] = en_sp
+    t2_board[12, 16] = my_n
+    f_t2 = _frame(t2_board)
+    for _ in range(5):
+        det3.update(f_t2, phase=GamePhase.TURN_HAND, turn_left=2)
+    assert det3.persistent_special[13, 16] == en_sp
+    assert det3.last_clean_board[12, 16] == my_n
+
+    # Turn 1: first test transient 3-frame cyan flame flicker over (12, 16) -> must NOT latch!
+    t1_sp = t2_board.copy()
+    t1_sp[12, 16] = en_sp
+    f_t1_sp = _frame(t1_sp)
+    for _ in range(3):
+        det3.update(f_t2, phase=GamePhase.TURN_HAND, turn_left=1)  # turn 2->1 confirmed
+    for _ in range(3):
+        det3.update(f_t1_sp, phase=GamePhase.TURN_HAND, turn_left=1)
+    for _ in range(10):
+        r_norm = det3.update(f_t2, phase=GamePhase.TURN_HAND, turn_left=1)
+        assert r_norm.board[12, 16] == my_n
+    assert det3.persistent_special[12, 16] == 0
+
+    # Now Enemy Special Attack genuinely overwrites (12, 16) with ENEMY_SPECIAL continuously:
+    # pending_special_latch is True while confirming, then latches cleanly to ENEMY_SPECIAL!
+    saw_pending = False
+    res_fin = None
+    for _ in range(int(cfg.board.special_latch_frames_above_special) + 2):
+        res_fin = det3.update(f_t1_sp, phase=GamePhase.TURN_HAND, turn_left=1)
+        if res_fin.pending_special_latch:
+            saw_pending = True
+    assert saw_pending
+    assert det3.persistent_special[12, 16] == en_sp
+    assert res_fin is not None and res_fin.board[12, 16] == en_sp
+    assert not res_fin.pending_special_latch
+
 
 # ---------------------------------------------------------------------------
 # 6. Preview Tracker IoU Tests (V2-02 §5)
@@ -905,6 +947,135 @@ def test_build_diff_map_suppresses_special_pulse_noise() -> None:
     )
     assert diff[10, 10] == 0  # suppressed!
     assert diff[12, 12] == 1  # detected!
+
+
+def test_preview_tracker_handles_wall_overhang_ui_exclusion_and_offgrid() -> None:
+    """Regression for snap_20261122_211656: cards overhanging onto wall_mask or off-grid must track cleanly."""
+    cfg = MapConfig.load(
+        Path(__file__).resolve().parent.parent
+        / "platform"
+        / "pc"
+        / "configs"
+        / "map_config_auto_18x17_246c_fe56a7.json"
+    )
+    wall_mask = cfg.wall_mask_array()
+    tracker = PreviewTracker(cfg.board, wall_mask)
+
+    # Exact 9-cell Zapfish (电池鲶鱼) shape from snap_20261122_211656:
+    # Placed at anchor (r0=17, c0=2) -> cells at:
+    #   playable (~wall_mask): (19,7), (20,5), (20,6), (21,5), (21,6=S), (21,7)
+    #   wall_mask overhang:    (22,4), (22,6), (22,7)
+    zapfish = HandCardInfo(valid=1, sp_cost=4, cell_count=9)
+    for dr, dc, val in (
+        (2, 5, CardCell.NORMAL),
+        (3, 3, CardCell.NORMAL),
+        (3, 4, CardCell.NORMAL),
+        (4, 3, CardCell.NORMAL),
+        (4, 4, CardCell.SPECIAL),
+        (4, 5, CardCell.NORMAL),
+        (5, 2, CardCell.NORMAL),
+        (5, 4, CardCell.NORMAL),
+        (5, 5, CardCell.NORMAL),
+    ):
+        zapfish.grid[dr, dc] = int(val)
+    hand = [zapfish, HandCardInfo(), HandCardInfo(), HandCardInfo()]
+
+    # Case 1: Full Lab pipeline (clean_lab -> cur_lab with 9 striped cells + fake right-side card art change!)
+    clean_lab = np.full((27, 27, 3), [56.0, 148.0, 96.0], dtype=np.float32)
+    clean_lab[~wall_mask] = [7.0, 128.0, 128.0]
+    cur_lab = clean_lab.copy()
+    for r, c in ((19, 7), (20, 5), (20, 6), (21, 5), (21, 6), (21, 7), (22, 4), (22, 6), (22, 7)):
+        cur_lab[r, c] = [128.0, 137.0, 110.0]  # bright white/black preview stripes
+    # Simulate right-side selected-card artwork changing in TURN_BOARD (cols 24..26, gx >= 1590)
+    cur_lab[12:24, 24:27] = [210.0, 180.0, 170.0]
+
+    res_full = tracker.track(cur_lab, clean_lab, hand, target_slot=0, target_rotation=0)
+    assert res_full.preview_row == 17
+    assert res_full.preview_col == 2
+    assert res_full.best_iou == pytest.approx(1.0)
+    assert res_full.diff_count == 9  # right-side card art change strictly ignored!
+
+    # Case 2: Even if ONLY the 6 playable cells were visible (e.g., overhanging past UI boundary),
+    # visible-masked IoU still locks onto exact anchor (17, 2) with IoU = 1.0!
+    diff_play_only = np.zeros((27, 27), dtype=np.uint8)
+    for r, c in ((19, 7), (20, 5), (20, 6), (21, 5), (21, 6), (21, 7)):
+        diff_play_only[r, c] = 1
+    res_clipped = tracker.track_from_diff_map(
+        diff_play_only, hand, target_slot=0, target_rotation=0, visible_mask=~wall_mask
+    )
+    assert res_clipped.preview_row == 17
+    assert res_clipped.preview_col == 2
+    assert res_clipped.best_iou == pytest.approx(1.0)
+
+    # Case 3: Off-grid overhang above row 0 (card cells at rows -1, 0, 1 -> anchor r0 = -3)
+    bar3 = HandCardInfo(valid=1, sp_cost=2, cell_count=6)
+    bar3.grid[2:5, 3:5] = int(CardCell.NORMAL)  # 3x2 vertical block
+    diff_off = np.zeros((27, 27), dtype=np.uint8)
+    diff_off[0:2, 10:12] = 1  # bottom 2 rows visible inside [0..26], top row overhangs at r = -1
+    tr_open = PreviewTracker(create_default_config().board, np.zeros((27, 27), dtype=bool))
+    res_off = tr_open.track_from_diff_map(diff_off, [bar3, HandCardInfo(), HandCardInfo(), HandCardInfo()])
+    assert res_off.preview_row == -3
+    assert res_off.preview_col == 7
+    assert res_off.best_iou == pytest.approx(1.0)
+
+    # Case 4: Regression for snap_20261122_212930 (Special Attack banner at row 24 cols 18..21
+    # + 4 burning blue enemy specials pulsing +70 Lab at rows 3..5 while 3-cell SplatBomb sits at top row 0..1)
+    ms_cfg = MapConfig.load(
+        Path(__file__).resolve().parent.parent
+        / "platform"
+        / "pc"
+        / "configs"
+        / "map_config_main_street.json"
+    )
+    ms_wm = ms_cfg.wall_mask_array()
+    ms_tr = PreviewTracker(ms_cfg.board, ms_wm)
+    splat_bomb = HandCardInfo(valid=1, sp_cost=1, cell_count=3)
+    # R0: (3,4)=NORMAL, (4,3)=NORMAL, (4,4)=SPECIAL -> R1 (CW 90): (4,4)=NORMAL, (3,3)=NORMAL, (4,3)=SPECIAL
+    # Wait: match exact R1 L-shape at (0,13), (1,13), (1,14):
+    splat_bomb.grid[2, 4] = int(CardCell.NORMAL)
+    splat_bomb.grid[3, 3] = int(CardCell.NORMAL)
+    splat_bomb.grid[3, 4] = int(CardCell.SPECIAL)
+    # R1 of (2,4),(3,3),(3,4) -> (4,5),(3,4),(4,4) => at anchor (-3, 9) occupies (0,13),(1,13),(1,14)!
+    ms_clean = np.full((27, 27, 3), [55.0, 148.0, 96.0], dtype=np.float32)
+    ms_clean[~ms_wm] = [5.0, 130.0, 124.0]
+    ms_cur = ms_clean.copy()
+    for r, c in ((0, 13), (1, 13), (1, 14)):
+        ms_cur[r, c] = [105.0, 130.0, 124.0]
+    # Simulate 4 burning blue enemy specials pulsing +70 Lab (suppressed by 78.0 threshold)
+    ms_cells = np.full((27, 27), int(BoardCell.EMPTY), dtype=np.uint8)
+    ms_cells[ms_wm] = int(BoardCell.WALL)
+    for r, c in ((3, 12), (3, 14), (5, 13), (5, 14)):
+        ms_cells[r, c] = int(BoardCell.ENEMY_SPECIAL)
+        ms_cur[r, c] = ms_clean[r, c] + np.array([70.0, 0.0, 0.0], dtype=np.float32)
+    # Simulate Special Attack bottom-right banner ("在与 [SP] 相连的位置发动!") at row 24 cols 18..21
+    ms_cur[24, 18:22] = [208.0, 130.0, 180.0]
+
+    res_sp = ms_tr.track(
+        ms_cur, ms_clean,
+        [splat_bomb, HandCardInfo(), HandCardInfo(), HandCardInfo()],
+        clean_board_cells=ms_cells,
+        target_slot=0,
+        target_rotation=1,
+    )
+    assert res_sp.preview_row == -3
+    assert res_sp.preview_col == 9
+    assert res_sp.best_iou == pytest.approx(1.0)
+    assert res_sp.diff_count == 3  # both banner AND 70-Lab flame pulses completely suppressed!
+
+    # Even if an extreme +95 Lab stray flame flicker breaks through elsewhere on the board,
+    # connected-component cluster fallback STILL isolates the clean 3-cell preview with IoU=1.0!
+    ms_cur[10, 11] = ms_clean[10, 11] + np.array([95.0, 0.0, 0.0], dtype=np.float32)
+    ms_cur[10, 12] = ms_clean[10, 12] + np.array([95.0, 0.0, 0.0], dtype=np.float32)
+    res_cluster = ms_tr.track(
+        ms_cur, ms_clean,
+        [splat_bomb, HandCardInfo(), HandCardInfo(), HandCardInfo()],
+        clean_board_cells=ms_cells,
+        target_slot=0,
+        target_rotation=1,
+    )
+    assert res_cluster.preview_row == -3
+    assert res_cluster.preview_col == 9
+    assert res_cluster.best_iou == pytest.approx(1.0)
 
 
 # ---------------------------------------------------------------------------
