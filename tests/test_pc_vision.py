@@ -1312,3 +1312,103 @@ def test_unseen_map_online_extraction_and_auto_export(tmp_path: Path) -> None:
     assert hit is not None and hit.map_name == extracted.map_name
     assert det2.last_exported_path is None
     assert len(list(tmp_path.glob("map_config_auto_*.json"))) == 1
+
+
+def test_match_auto_recorder_save_hotkey_and_next_match_cache_clear(tmp_path: Path) -> None:
+    """Verify per-match structured data cache (no video), hotkey save, and auto-clear on next match."""
+    import json
+    from vision.match_recorder import MatchAutoRecorder, RecorderState
+
+    save_root = tmp_path / "matches"
+    cache_dir = tmp_path / ".match_cache"
+    raw_img = np.full((1080, 1920, 3), 40, dtype=np.uint8)
+    ov_img = np.full((1080, 1920, 3), 90, dtype=np.uint8)
+
+    def _pkt(seq: int, phase: GamePhase, turn: int) -> TableturfStatePacket:
+        return TableturfStatePacket(seq_num=seq, game_phase=phase, turn_left=turn, my_sp=2)
+
+    rec = MatchAutoRecorder(
+        save_root=save_root,
+        cache_dir=cache_dir,
+        post_result_sec=1.0,
+    )
+    try:
+        # 1. STANDBY on IDLE before first match
+        rec.on_frame(_pkt(1, GamePhase.IDLE_OR_LOADING, 0), "main_street", now=1.0)
+        assert rec.state == RecorderState.STANDBY
+        assert rec.save_current_match() is None
+
+        # 2. Match 1 starts at MULLIGAN -> Mulligan redraw IDLE -> TURN_HAND 12 must stay in SAME match!
+        rec.on_frame(_pkt(2, GamePhase.MULLIGAN, 12), "main_street", raw_img, ov_img, now=2.0)
+        assert rec.state == RecorderState.RECORDING
+        rec.on_frame(_pkt(3, GamePhase.IDLE_OR_LOADING, 0), "main_street", raw_img, ov_img, now=2.2)
+        rec.on_frame(_pkt(4, GamePhase.TURN_HAND, 12), "main_street", raw_img, ov_img, hand_settled=True, now=2.4)
+        rec.on_frame(_pkt(5, GamePhase.TURN_HAND, 11), "main_street", raw_img, ov_img, hand_settled=True, now=2.6)
+        assert rec.matches_cleared == 0
+        assert rec.packets_recorded == 4
+
+        # Match 1 finishes without pressing 's' -> enters POST_MATCH holding cache
+        rec.on_frame(_pkt(6, GamePhase.RESULT_SKIP, 0), "main_street", raw_img, ov_img, now=3.0)
+        rec.on_frame(_pkt(7, GamePhase.IDLE_OR_LOADING, 0), "main_street", raw_img, ov_img, now=3.5)
+        assert rec.state == RecorderState.POST_MATCH
+        assert not save_root.exists()
+
+        # 3. Match 2 starts (MULLIGAN) -> Match 1 was NOT saved, so previous cache MUST auto-clear!
+        notice = rec.on_frame(_pkt(8, GamePhase.MULLIGAN, 12), "thunder_point", raw_img, ov_img, now=5.0)
+        assert notice is not None and "auto-cleared" in notice
+        assert rec.matches_cleared == 1
+        assert rec.state == RecorderState.RECORDING
+        assert rec.packets_recorded == 1
+        assert not save_root.exists()
+
+        # Play Match 2 turns + trigger an FSM anomaly log -> keyframes + packets + events captured (no mp4)
+        rec.on_frame(
+            _pkt(9, GamePhase.TURN_HAND, 12), "thunder_point", raw_img, ov_img,
+            hand_settled=True, ai_summary="AI#PLACE S0 R0 NM (10,10)", now=5.2,
+        )
+        rec.on_frame(
+            _pkt(10, GamePhase.TURN_BOARD, 12), "thunder_point", raw_img, ov_img,
+            fsm_log="FSM: PREVIEW_NONE timeout -> B cancel to hand", now=5.4,
+        )
+        rec.on_frame(
+            _pkt(11, GamePhase.TURN_HAND, 11), "thunder_point", raw_img, ov_img,
+            hand_settled=True, now=5.6,
+        )
+
+        # User presses 's' mid-match -> saves packets.bin + events.log + meta.json + keyframes (no mp4!)
+        saved_dir = rec.save_current_match()
+        assert saved_dir is not None and saved_dir.is_dir()
+        assert not list(saved_dir.glob("*.mp4"))
+        assert (saved_dir / "packets.bin").is_file()
+        assert (saved_dir / "events.log").is_file()
+        assert (saved_dir / "meta.json").is_file()
+        kfs = list((saved_dir / "keyframes").glob("*.png"))
+        assert len(kfs) >= 4  # turn_12 raw+overlay, turn_11 raw+overlay, anom_01 raw+overlay
+
+        # Verify packets.bin unpacks cleanly for offline replay
+        raw_pkts = (saved_dir / "packets.bin").read_bytes()
+        assert len(raw_pkts) == 4 * PACKET_SIZE
+        first_pkt = TableturfStatePacket.unpack(raw_pkts[:PACKET_SIZE])
+        assert first_pkt.seq_num == 8
+
+        # HUD overlay renders the SAVED badge cleanly
+        cfg = create_default_config("hud_rec")
+        vis_hud = render_debug_overlay(raw_img, cfg, first_pkt, rec_status=rec.get_hud_status(now=6.0))
+        assert vis_hud.shape == (1080, 1920, 3)
+
+        # Play 1 more turn after saving, then start Match 3 via 3-frame TURN_HAND 12 -> tail synced!
+        rec.on_frame(_pkt(12, GamePhase.TURN_HAND, 10), "thunder_point", raw_img, ov_img, now=6.0)
+        for k in range(3):
+            rec.on_frame(_pkt(13 + k, GamePhase.TURN_HAND, 12), "main_street", raw_img, ov_img, now=7.0 + 0.1 * k)
+        assert rec.matches_saved == 1
+        assert rec.matches_cleared == 1  # Match 2 was saved, NOT cleared!
+        synced_pkts = (saved_dir / "packets.bin").read_bytes()
+        assert len(synced_pkts) == 5 * PACKET_SIZE  # exact 5 packets of Match 2, zero Match 3 bleed!
+        meta = json.loads((saved_dir / "meta.json").read_text(encoding="utf-8"))
+        assert meta["map_name"] == "thunder_point"
+    finally:
+        rec.close()
+
+    # On close, temporary cache_dir is completely wiped while saved_dir remains intact!
+    assert not cache_dir.exists()
+    assert len(list(save_root.glob("match_*_thunder_point"))) == 1

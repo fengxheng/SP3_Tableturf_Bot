@@ -36,6 +36,7 @@ from vision.config import MapConfig, create_default_config
 from vision.debug_overlay import render_debug_overlay
 from vision.hand_detector import HandDetectionResult, HandDetector
 from vision.map_detector import MapAutoDetector, discover_map_configs
+from vision.match_recorder import MatchAutoRecorder
 from vision.phase_detector import PhaseDetector
 from vision.preview_tracker import PreviewTracker, PreviewTrackResult
 from vision.transport import (
@@ -280,6 +281,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--serial", default="", help="Serial port (e.g. COM3 or /dev/ttyUSB0)")
     parser.add_argument("--baud", type=int, default=921600, help="Serial baudrate (default: 921600)")
     parser.add_argument("--record", default="", help="Optional binary output file to record 1016B packets")
+    parser.add_argument(
+        "--no-auto-record",
+        action="store_true",
+        help="Disable automatic per-match rolling cache recording (hotkey 's' to save, auto-clear on next match)",
+    )
+    parser.add_argument(
+        "--match-dir",
+        default="",
+        help="Directory to save matches when pressing 's' (default: debug_output/matches)",
+    )
     parser.add_argument("--debug", action="store_true", help="Show 1080p OpenCV debug overlay window")
     parser.add_argument("--ai", action="store_true", help="Run C99 core engine live and overlay Top-4 moves")
     parser.add_argument("--weights", default="", help="Optional JSON weights file for --ai (press 'r' to hot-reload)")
@@ -503,6 +514,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
             cv2.resizeWindow(win_name, 1280, 720)
 
+        match_recorder: Optional[MatchAutoRecorder] = None
+        if not args.no_auto_record:
+            match_save_root = (
+                Path(args.match_dir)
+                if args.match_dir
+                else (_PC_DIR.parent.parent / "debug_output" / "matches")
+            )
+            match_recorder = MatchAutoRecorder(save_root=match_save_root)
+            print(
+                f"[REC] Per-match data auto-cache READY (press [s] to save -> {match_save_root}; "
+                "unsaved cache auto-clears on next match)"
+            )
+
         min_period = 1.0 / args.fps_limit if args.fps_limit > 0 else 0.0
         ema_fps = 0.0
         prev_t = time.perf_counter()
@@ -653,7 +677,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "queue": hid_adapter.last_queue_count,
                         "sent": hid_adapter.total_pushed,
                         "target": tgt_str,
-                        "last_log": auto_fsm.last_log or "[SPACE]=auto [l]=L+R+A [a/b/x/y/Enter]=btn [c]=clear",
+                        "last_log": auto_fsm.last_log or "[SPACE]=auto [l]=L+R+A [a/b/x/y]=btn [s]=save [c]=clear",
                     }
 
                 dt = t0 - prev_t
@@ -662,6 +686,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                     inst_fps = 1.0 / dt
                     ema_fps = inst_fps if ema_fps == 0.0 else 0.9 * ema_fps + 0.1 * inst_fps
 
+                ai_summary_str = ""
+                if cached_ai_moves:
+                    m0 = cached_ai_moves[0]
+                    ai_summary_str = (
+                        f"AI#{m0.action_type.name} S{m0.card_slot} R{m0.rotation} "
+                        f"{'SP' if m0.use_sp else 'NM'} ({m0.anchor_row},{m0.anchor_col}) TOT={m0.total_score}"
+                    )
+
+                rec_hud = match_recorder.get_hud_status() if match_recorder is not None else None
+                vis = None
                 if args.debug:
                     vis = render_debug_overlay(
                         frame,
@@ -671,7 +705,23 @@ def main(argv: Optional[List[str]] = None) -> int:
                         fps=ema_fps,
                         ai_moves=cached_ai_moves,
                         fsm_status=fsm_hud,
+                        rec_status=rec_hud,
                     )
+
+                if match_recorder is not None:
+                    rec_notice = match_recorder.on_frame(
+                        packet=res.packet,
+                        map_name=config.map_name,
+                        raw_frame=frame,
+                        overlay_frame=vis,
+                        fsm_log=(auto_fsm.last_log if auto_fsm is not None else ""),
+                        ai_summary=ai_summary_str,
+                        hand_settled=(hand_settle_frames >= 5),
+                    )
+                    if rec_notice:
+                        print(rec_notice)
+
+                if args.debug and vis is not None:
                     cv2.imshow(win_name, vis)
                     raw_key = cv2.waitKeyEx(1)
                     key = raw_key & 0xFF if raw_key >= 0 else -1
@@ -712,6 +762,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                     elif key == ord("c") and auto_fsm is not None:
                         auto_fsm.reset()
                         print("[AUTO] Emergency cleared STM32 queue & reset FSM -> IDLE")
+                    elif key == ord("s") and match_recorder is not None:
+                        saved_path = match_recorder.save_current_match()
+                        if saved_path is not None:
+                            print(
+                                f"[REC] Saved current match -> {saved_path} "
+                                f"(packets={match_recorder.packets_recorded}, "
+                                f"keyframes={match_recorder.keyframes_recorded})"
+                            )
+                        else:
+                            print("[REC] No match recorded yet (still in STANDBY)")
                     elif key == ord("p"):
                         snap_dir = _PC_DIR.parent.parent / "debug_output"
                         snap_dir.mkdir(parents=True, exist_ok=True)
@@ -751,6 +811,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         except KeyboardInterrupt:
             print("\nInterrupted by user; stopping safely.")
         finally:
+            if match_recorder is not None:
+                match_recorder.close()
             if auto_fsm is not None:
                 auto_fsm.reset()
             if hid_gamepad is not None:

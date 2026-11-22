@@ -43,6 +43,7 @@ def render_debug_overlay(
     fps: float = 0.0,
     ai_moves: Optional[Sequence[Any]] = None,
     fsm_status: Optional[dict[str, Any]] = None,
+    rec_status: Optional[dict[str, Any]] = None,
 ) -> np.ndarray:
     """Return a copy of frame_bgr annotated with board, hand, cursor, preview, optional AI Top-4, and HUD."""
     vis = frame_bgr.copy()
@@ -323,4 +324,42 @@ def render_debug_overlay(
         2,
         cv2.LINE_AA,
     )
+
+    # 6. Top-right per-match auto-recorder status pill
+    if rec_status is not None:
+        r_state = str(rec_status.get("state", "STANDBY"))
+        r_saved = bool(rec_status.get("saved", False))
+        dur_s = int(float(rec_status.get("duration_sec", 0.0)))
+        mm, ss = divmod(dur_s, 60)
+        if r_saved:
+            pill_bg = (25, 110, 40)
+            dot_col = (80, 255, 120)
+            pill_txt = f"MATCH SAVED {mm:02d}:{ss:02d} [s=upd]"
+        elif r_state == "RECORDING":
+            pill_bg = (35, 35, 115)
+            dot_col = (60, 60, 255)
+            pill_txt = f"REC {mm:02d}:{ss:02d} [s=save]"
+        elif r_state == "POST_MATCH":
+            pill_bg = (25, 85, 125)
+            dot_col = (0, 210, 255)
+            pill_txt = f"LAST {mm:02d}:{ss:02d} [s=save]"
+        else:
+            pill_bg = (45, 45, 50)
+            dot_col = (140, 140, 140)
+            pill_txt = "REC STANDBY [s=save]"
+
+        px0, py0, px1, py1 = vis.shape[1] - 320, 4, vis.shape[1] - 10, 36
+        cv2.rectangle(vis, (px0, py0), (px1, py1), pill_bg, -1)
+        cv2.rectangle(vis, (px0, py0), (px1, py1), dot_col, 1)
+        cv2.circle(vis, (px0 + 14, (py0 + py1) // 2), 5, dot_col, -1)
+        cv2.putText(
+            vis,
+            pill_txt,
+            (px0 + 26, 26),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (245, 245, 245),
+            1,
+            cv2.LINE_AA,
+        )
     return vis
