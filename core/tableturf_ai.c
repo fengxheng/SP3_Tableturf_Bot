@@ -1,14 +1,17 @@
 /**
  * @file tableturf_ai.c
- * @brief Pure C99, zero-malloc, fixed-point int32 Tableturf Battle AI engine (V2.1 Grandmaster).
+ * @brief Pure C99, zero-malloc, fixed-point int32 Tableturf Battle AI engine (V2.2 Tactical Core).
  *
- * V2.1 Tactical Upgrades over V2.0:
- *  - Anti-enemy-SP feeding: tracks enemy unactivated specials and penalizes charging them
- *  - Frontline reach extension (w_frontier): rushes center/chokepoints on turns 12..9
- *  - Dual-source BFS territory control (w_territory): scores exclusive sealed backyards & Voronoi lead
- *  - Forward SP anchor placement (w_sp_anchor): puts orange special tiles near enemy strike zones
- *  - Dynamic SP surplus scaling & Turn-1 endgame rules (never wastes banked SP or passes Turn 1)
- *  - Slot- & SP-diverse Top-K beam search with 2-Ply + 2-move wall-sealing BFS awareness
+ * V2.2 Tactical Upgrades over V2.1:
+ *  - Special Attack cleanliness: disables fake orthogonal w_block inflation on overwritten cells
+ *    and strips advance/frontier/big-card credit from self-overwritten MY_NORMAL tiles
+ *  - Mode-diverse Stage 2 2-Ply beam (tt_promote_diverse_beam): guarantees Normal + SP-gaining
+ *    Normal + SP candidates enter 2-Ply so Turn-2 NM -> Turn-1 SP sequences are never pruned
+ *  - Turn-2 SP timing & 95% Turn-1 exactness: prefers saving single SP nukes for un-overwritable
+ *    Turn 1 while auto-discounting Turn-2 surplus SP (>=6 SP double-nuke)
+ *  - Simultaneous collision priority for oversized cards (>=11 cells reduce de==1 clash greed)
+ *  - Dead-hole-blocked near_sp immunity (never rewards trapping 6/7-filled SP in 1-cell dead holes)
+ *  - Normal-move SP-threshold unlock bonus & stronger anti-enemy-SP near-activation penalty
  */
 
 #include "tableturf_ai.h"
@@ -97,7 +100,7 @@ static const int8_t s_dr4[4] = { -1,  1,  0,  0 };
 static const int8_t s_dc4[4] = {  0,  0, -1,  1 };
 
 /* -------------------------------------------------------------------------- */
-/* Flash-Resident Default Weights (V2.1 Grandmaster Trained Baseline)         */
+/* Flash-Resident Default Weights (V2.2 Tactical Core Trained Baseline)       */
 /* -------------------------------------------------------------------------- */
 
 const AI_WeightsConfig_t g_default_ai_weights = {
@@ -114,20 +117,20 @@ const AI_WeightsConfig_t g_default_ai_weights = {
             .p_dead_hole_2     = 120,
             .pass_threshold    = -220,
             .w_frontier        = 60,
-            .w_territory       = 70,
+            .w_territory       = 85,
             .p_enemy_sp        = 800,
             .w_sp_anchor       = 20,
             .w_enemy_overwrite = 40,
             .w_big_card        = 125
         },
-        /* Stage 1: Mid game (turns 8..3) — finish wall, farm safe SP, spend SP on high-value breaches */
+        /* Stage 1: Mid game (turns 8..3) — finish wall, farm safe SP, clean high-value SP breaches */
         {
             .w_area            = 195,
-            .w_sp_gain         = 680,
+            .w_sp_gain         = 760,
             .w_near_sp         = 90,
             .w_advance         = 20,
             .w_block           = 50,
-            .p_sp_unit         = 600,
+            .p_sp_unit         = 480,
             .p_dead_hole_1     = 360,
             .p_dead_hole_2     = 180,
             .pass_threshold    = -120,
@@ -138,14 +141,14 @@ const AI_WeightsConfig_t g_default_ai_weights = {
             .w_enemy_overwrite = 70,
             .w_big_card        = 65
         },
-        /* Stage 2: Late game (turns 2..1) — unleash SP nukes on enemy ink, cash in every cell */
+        /* Stage 2: Late game (turns 2..1) — save single nuke for Turn 1 (p_sp=240 on T2, 0 on T1) */
         {
             .w_area            = 260,
             .w_sp_gain         = 120,
             .w_near_sp         = 10,
             .w_advance         = 5,
             .w_block           = 25,
-            .p_sp_unit         = 50,
+            .p_sp_unit         = 240,
             .p_dead_hole_1     = 140,
             .p_dead_hole_2     = 70,
             .pass_threshold    = -450,
@@ -673,6 +676,42 @@ static int32_t tt_near_sp_bonus(uint8_t filled) {
     return 0;
 }
 
+/* Returns true if at least one empty 8-neighbor of (sr, sc) is NOT an isolated 1-cell dead hole.
+ * Prevents rewarding 6/8->7/8 SP charging when the final empty neighbor can never be filled normally. */
+static bool tt_sp_has_viable_empty_nb(const uint8_t *board, int32_t sr, int32_t sc) {
+    int32_t k;
+    for (k = 0; k < 8; ++k) {
+        int32_t er = sr + s_dr8[k];
+        int32_t ec = sc + s_dc8[k];
+        int32_t j;
+        if (!tt_in_bounds(er, ec) || board[TT_B_IDX(er, ec)] != (uint8_t)CELL_EMPTY) {
+            continue;
+        }
+        for (j = 0; j < 8; ++j) {
+            int32_t nr = er + s_dr8[j];
+            int32_t nc = ec + s_dc8[j];
+            if (tt_in_bounds(nr, nc) && board[TT_B_IDX(nr, nc)] == (uint8_t)CELL_EMPTY) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static int32_t tt_effective_near_sp_bonus(
+    const uint8_t *board,
+    int32_t sr,
+    int32_t sc,
+    uint8_t filled,
+    bool can_fill_1cell
+) {
+    int32_t b = tt_near_sp_bonus(filled);
+    if (b > 0 && !can_fill_1cell && filled >= 6u && !tt_sp_has_viable_empty_nb(board, sr, sc)) {
+        return 0;
+    }
+    return b;
+}
+
 /* Populate s_base_dist_my / s_base_dist_en once per turn and return raw base territory metric */
 static int32_t tt_populate_base_bfs(const uint8_t *board, BoardSummary_t *sum) {
     int32_t idx;
@@ -758,6 +797,10 @@ static int32_t tt_effective_sp_unit_penalty(
     if (turn_left == 1u) {
         return 0; /* Final turn: unspent SP is worth 0 */
     }
+    if (turn_left == 2u && available_sp >= 6u) {
+        /* Surplus SP on Turn 2: enough to double-nuke Turn 2 and Turn 1 */
+        return p / 4;
+    }
     if (turn_left > 1u) {
         int32_t max_usable = (int32_t)turn_left * 4;
         if ((int32_t)available_sp >= max_usable + 2) {
@@ -777,6 +820,7 @@ static int32_t tt_evaluate_move_inplace(
     uint8_t sp_cost,
     uint8_t turn_left,
     uint8_t available_sp,
+    uint32_t hand_big_sp_mask,
     int32_t r0,
     int32_t c0,
     bool use_sp,
@@ -788,6 +832,7 @@ static int32_t tt_evaluate_move_inplace(
     uint8_t saved[TT_MAX_CARD_CELLS];
     uint8_t i;
     int32_t net_area = 0;
+    int32_t effective_cells = 0;
     int32_t enemy_overwritten = 0;
     int32_t adv_sum = 0;
     int32_t cand_min_dist = 99;
@@ -816,44 +861,56 @@ static int32_t tt_evaluate_move_inplace(
 
         if (prev == (uint8_t)CELL_EMPTY) {
             net_area += 1;
+            effective_cells += 1;
         } else if (prev == (uint8_t)CELL_ENEMY_NORMAL) {
             net_area += 2;
+            effective_cells += 1;
             enemy_overwritten += 1;
         }
 
-        mdist = tt_abs_i32(r - sum->enemy_cr) + tt_abs_i32(c - sum->enemy_cc);
-        prox = 32 - mdist;
-        if (prox > 0) {
-            adv_sum += prox;
-        }
-        if (sum->has_enemy_tile) {
-            if (mdist < cand_min_dist) {
-                cand_min_dist = mdist;
+        /* Do not reward advance/frontier for cells that merely overwrite our OWN tiles */
+        if (prev != (uint8_t)CELL_MY_NORMAL) {
+            mdist = tt_abs_i32(r - sum->enemy_cr) + tt_abs_i32(c - sum->enemy_cc);
+            prox = 32 - mdist;
+            if (prox > 0) {
+                adv_sum += prox;
             }
-            if (mdist < sum->my_best_enemy_dist) {
-                forward_cells++;
-            }
-            if (sum->has_bfs_maps) {
-                uint8_t de = s_base_dist_en[idx];
-                uint8_t dm = s_base_dist_my[idx];
-                if (prev == (uint8_t)CELL_EMPTY) {
-                    if ((int32_t)de < cand_min_en_bfs) {
-                        cand_min_en_bfs = (int32_t)de;
+            if (sum->has_enemy_tile) {
+                if (mdist < cand_min_dist) {
+                    cand_min_dist = mdist;
+                }
+                if (mdist < sum->my_best_enemy_dist) {
+                    forward_cells++;
+                }
+                if (sum->has_bfs_maps) {
+                    uint8_t de = s_base_dist_en[idx];
+                    uint8_t dm = s_base_dist_my[idx];
+                    if (prev == (uint8_t)CELL_EMPTY) {
+                        if ((int32_t)de < cand_min_en_bfs) {
+                            cand_min_en_bfs = (int32_t)de;
+                        }
+                        if (de == 1u) {
+                            /* Smaller cards win simultaneous collisions; giant cards (>=12) lose them! */
+                            if (!use_sp && list->count >= 12u) {
+                                contest_units += 1;
+                            } else if (!use_sp && list->count == 11u) {
+                                contest_units += 2;
+                            } else {
+                                contest_units += 4;
+                            }
+                        } else if (de == 2u) {
+                            contest_units += 3; /* Frontline clash zone */
+                        } else if (de != 0xFFu && (dm == 0xFFu || de < dm)) {
+                            contest_units += 2; /* Invading enemy Voronoi half */
+                        } else if (de != 0xFFu && de == dm) {
+                            contest_units += 1; /* Contested midline */
+                        } else if (de == 0xFFu && sum->has_contested_empty && turn_left >= 5u) {
+                            contest_units -= 2; /* Save already-sealed backyard for later turns */
+                        }
+                    } else if (prev == (uint8_t)CELL_ENEMY_NORMAL) {
+                        cand_min_en_bfs = 0;
+                        contest_units += 3;
                     }
-                    if (de == 1u) {
-                        contest_units += 4; /* Directly steal/block enemy's next-turn frontier */
-                    } else if (de == 2u) {
-                        contest_units += 3; /* Frontline clash zone */
-                    } else if (de != 0xFFu && (dm == 0xFFu || de < dm)) {
-                        contest_units += 2; /* Invading enemy Voronoi half */
-                    } else if (de != 0xFFu && de == dm) {
-                        contest_units += 1; /* Contested midline */
-                    } else if (de == 0xFFu && sum->has_contested_empty && turn_left >= 5u) {
-                        contest_units -= 2; /* Save already-sealed backyard for later turns */
-                    }
-                } else if (prev == (uint8_t)CELL_ENEMY_NORMAL) {
-                    cand_min_en_bfs = 0;
-                    contest_units += 3;
                 }
             }
         }
@@ -870,8 +927,10 @@ static int32_t tt_evaluate_move_inplace(
             if (filled_after == 8u) {
                 sp_gained += 1;
             } else if (filled_after > sum->unact_sp[i].filled_before) {
-                near_sp_delta += (tt_near_sp_bonus(filled_after) -
-                                  tt_near_sp_bonus(sum->unact_sp[i].filled_before));
+                int32_t b_after = tt_effective_near_sp_bonus(
+                    board, sum->unact_sp[i].r, sum->unact_sp[i].c, filled_after, can_fill_1cell
+                );
+                near_sp_delta += (b_after - tt_near_sp_bonus(sum->unact_sp[i].filled_before));
             }
         }
 
@@ -887,7 +946,7 @@ static int32_t tt_evaluate_move_inplace(
                     } else {
                         int32_t near_d = tt_near_sp_bonus(filled_after) - tt_near_sp_bonus(filled_before);
                         if (near_d > 0) {
-                            enemy_sp_pen += (near_d * w->p_enemy_sp) / 8;
+                            enemy_sp_pen += (near_d * w->p_enemy_sp) / 6;
                         }
                     }
                 }
@@ -908,7 +967,7 @@ static int32_t tt_evaluate_move_inplace(
                 if (filled == 8u) {
                     sp_gained += 1;
                 } else {
-                    near_sp_delta += tt_near_sp_bonus(filled);
+                    near_sp_delta += tt_effective_near_sp_bonus(board, r, c, filled, can_fill_1cell);
                 }
                 if (w->w_sp_anchor > 0) {
                     sp_anchor_val += tt_eval_sp_anchor_value(
@@ -920,14 +979,18 @@ static int32_t tt_evaluate_move_inplace(
                 }
             }
 
-            /* Orthogonal wall/enemy-normal sealing (NEVER reward touching CELL_ENEMY_SPECIAL!) */
-            for (d = 0; d < 4; ++d) {
-                int32_t nr = r + s_dr4[d];
-                int32_t nc = c + s_dc4[d];
-                if (!tt_in_bounds(nr, nc) || board[TT_B_IDX(nr, nc)] == (uint8_t)CELL_WALL) {
-                    block_hits += 1;
-                } else if (board[TT_B_IDX(nr, nc)] == (uint8_t)CELL_ENEMY_NORMAL) {
-                    block_hits += 2;
+            /* Orthogonal wall/enemy-normal sealing: ONLY count for newly claimed EMPTY cells!
+             * In Special Attacks, overwritten enemy/own cells sitting inside enemy ink are NOT
+             * sealing empty space and must not receive inflated +100/edge block bonuses. */
+            if (saved[i] == (uint8_t)CELL_EMPTY) {
+                for (d = 0; d < 4; ++d) {
+                    int32_t nr = r + s_dr4[d];
+                    int32_t nc = c + s_dc4[d];
+                    if (!tt_in_bounds(nr, nc) || board[TT_B_IDX(nr, nc)] == (uint8_t)CELL_WALL) {
+                        block_hits += 1;
+                    } else if (board[TT_B_IDX(nr, nc)] == (uint8_t)CELL_ENEMY_NORMAL) {
+                        block_hits += 2;
+                    }
                 }
             }
 
@@ -997,9 +1060,10 @@ static int32_t tt_evaluate_move_inplace(
 
     /* 5. Compute fixed-point int32 score */
     {
-        int32_t avg_adv = (list->count > 0u) ? (adv_sum / (int32_t)list->count) : 0;
+        int32_t avg_adv = (effective_cells > 0) ? (adv_sum / effective_cells) : 0;
         int32_t frontier_units;
         int32_t eff_p_sp = tt_effective_sp_unit_penalty(w, turn_left, available_sp);
+        int32_t sp_unlock_bonus = 0;
 
         if (sum->has_bfs_maps && sum->my_best_en_bfs_dist != 0xFFu) {
             int32_t bfs_reach = (cand_min_en_bfs < (int32_t)sum->my_best_en_bfs_dist)
@@ -1013,9 +1077,21 @@ static int32_t tt_evaluate_move_inplace(
             frontier_units = (reach_gain * 3) + forward_cells;
         }
 
+        /* Normal move SP-threshold unlock bonus (e.g. reaching 4 SP to unlock a 10c/4sp card) */
+        if (!use_sp && !is_last_turn && sp_gained > 0 && hand_big_sp_mask != 0u) {
+            uint8_t k;
+            for (k = 1u; k <= (uint8_t)sp_gained; ++k) {
+                uint32_t sp_lvl = (uint32_t)available_sp + (uint32_t)k;
+                if (sp_lvl <= 30u && ((hand_big_sp_mask & (1u << sp_lvl)) != 0u)) {
+                    sp_unlock_bonus = w->w_sp_gain / 4;
+                    break;
+                }
+            }
+        }
+
         int32_t area_s = (net_area * w->w_area) + (enemy_overwritten * w->w_enemy_overwrite);
-        int32_t big_s = (int32_t)list->count * w->w_big_card;
-        int32_t sp_s = sp_gained * w->w_sp_gain;
+        int32_t big_s = effective_cells * w->w_big_card;
+        int32_t sp_s = sp_gained * w->w_sp_gain + sp_unlock_bonus;
         int32_t near_s = near_sp_delta * w->w_near_sp;
         int32_t adv_s = avg_adv * w->w_advance;
         int32_t blk_s = block_hits * w->w_block;
@@ -1230,6 +1306,8 @@ static void tt_search_ply(
     for (slot = 0; slot < TT_HAND_CARD_COUNT; ++slot) {
         bool can_fill_1 = false;
         bool can_fill_2 = false;
+        uint32_t hand_big_sp_mask = 0u;
+        int32_t other_s;
         int32_t sp_mode;
 
         if (slot == excluded_slot || !state->hand[slot].valid) {
@@ -1237,6 +1315,16 @@ static void tt_search_ply(
         }
 
         tt_check_micro_exemption(state, slot, &can_fill_1, &can_fill_2);
+        for (other_s = 0; other_s < TT_HAND_CARD_COUNT; ++other_s) {
+            if (other_s == slot || other_s == excluded_slot || !state->hand[other_s].valid) {
+                continue;
+            }
+            if (state->hand[other_s].cell_count >= 8u &&
+                state->hand[other_s].sp_cost >= 1u &&
+                state->hand[other_s].sp_cost <= 30u) {
+                hand_big_sp_mask |= (1u << state->hand[other_s].sp_cost);
+            }
+        }
 
         for (sp_mode = 0; sp_mode <= 1; ++sp_mode) {
             bool use_sp = (sp_mode == 1);
@@ -1295,6 +1383,7 @@ static void tt_search_ply(
                             state->hand[slot].sp_cost,
                             turn_left,
                             available_sp,
+                            hand_big_sp_mask,
                             r0,
                             c0,
                             use_sp,
@@ -1373,13 +1462,104 @@ static int32_t tt_effective_ply2_discount(const AI_WeightsConfig_t *w, uint8_t t
     if (d <= 0) {
         return 0;
     }
-    if (turn_left == 2u && d < 85) {
-        return 85; /* Final 2 turns: Turn 2 and Turn 1 points are nearly equal value */
+    if (turn_left == 2u && d < 95) {
+        return 95; /* Final 2 turns: Turn 1 points are nearly 1:1 with Turn 2, and SP fires last */
     }
-    if (turn_left == 3u && d < 65) {
-        return 65;
+    if (turn_left == 3u && d < 70) {
+        return 70;
     }
     return d;
+}
+
+/* Guarantee mode diversity (Normal + SP-gaining Normal + SP) inside the Stage 2 2-Ply beam
+ * so high-Ply1 SP moves never crowd out Normal->SP endgame sequences (e.g. Turn 2 NM -> Turn 1 SP). */
+static void tt_promote_diverse_beam(
+    AI_Decision_t *pool,
+    int32_t pool_count,
+    int32_t eval_n
+) {
+    bool keep[TT_MAX_DIVERSE_POOL];
+    int32_t kept = 0;
+    int32_t norm_kept = 0;
+    int32_t sp_kept = 0;
+    int32_t norm_target = (eval_n >= 6) ? 3 : 2;
+    int32_t sp_target = (eval_n >= 5) ? 2 : 1;
+    int32_t i, write_i;
+
+    if (pool_count <= eval_n || eval_n <= 1) {
+        return;
+    }
+    memset(keep, 0, sizeof(keep));
+
+    /* 1. Always keep #1 overall */
+    keep[0] = true;
+    kept = 1;
+    if (pool[0].use_sp) {
+        sp_kept++;
+    } else {
+        norm_kept++;
+    }
+
+    /* 2. Guarantee at least 1 Normal move and 1 SP move if present */
+    for (i = 1; i < pool_count && kept < eval_n && norm_kept < 1; ++i) {
+        if (!pool[i].use_sp && !keep[i]) {
+            keep[i] = true;
+            kept++;
+            norm_kept++;
+        }
+    }
+    for (i = 1; i < pool_count && kept < eval_n && sp_kept < 1; ++i) {
+        if (pool[i].use_sp && !keep[i]) {
+            keep[i] = true;
+            kept++;
+            sp_kept++;
+        }
+    }
+
+    /* 3. Guarantee best SP-gaining Normal move (e.g. Turn 5/3/2 normal charging an SP finisher) */
+    for (i = 1; i < pool_count && kept < eval_n; ++i) {
+        if (!pool[i].use_sp && pool[i].breakdown.sp_gain_score > 0 && !keep[i]) {
+            keep[i] = true;
+            kept++;
+            norm_kept++;
+            break;
+        }
+    }
+
+    /* 4. Top up Normal and SP diversity quotas */
+    for (i = 1; i < pool_count && kept < eval_n && norm_kept < norm_target; ++i) {
+        if (!pool[i].use_sp && !keep[i]) {
+            keep[i] = true;
+            kept++;
+            norm_kept++;
+        }
+    }
+    for (i = 1; i < pool_count && kept < eval_n && sp_kept < sp_target; ++i) {
+        if (pool[i].use_sp && !keep[i]) {
+            keep[i] = true;
+            kept++;
+            sp_kept++;
+        }
+    }
+
+    /* 5. Fill remaining beam slots in strict descending 1-Ply order */
+    for (i = 0; i < pool_count && kept < eval_n; ++i) {
+        if (!keep[i]) {
+            keep[i] = true;
+            kept++;
+        }
+    }
+
+    /* 6. Compact kept candidates in-place into pool[0..eval_n-1] */
+    write_i = 0;
+    for (i = 0; i < pool_count; ++i) {
+        if (keep[i]) {
+            if (write_i != i) {
+                pool[write_i] = pool[i];
+            }
+            write_i++;
+        }
+    }
 }
 
 /* Unified Stage 1 (diverse 1-Ply) -> Stage 1.5 (BFS Territory) -> Stage 2 (2-Ply Beam Search) */
@@ -1458,13 +1638,15 @@ static int32_t tt_compute_ranked_moves(
         tt_sort_desc(s_diverse_pool, pool_count);
     }
 
-    /* Stage 2: 2-Ply Beam Search on Top beam_w candidates (with adaptive endgame exactness & 2-move wall BFS) */
+    /* Stage 2: 2-Ply Beam Search on mode-diverse Top beam_w candidates */
     if (state->turn_left != 1u && w->ply2_discount_pct > 0) {
         uint8_t next_turn = (state->turn_left > 1u) ? (uint8_t)(state->turn_left - 1u) : 1u;
         const AI_StageWeights_t *stage2_w = tt_select_stage_weights(w, next_turn);
         int32_t eff_discount = tt_effective_ply2_discount(w, state->turn_left);
-        int32_t ply2_k = (state->turn_left <= 3u) ? 4 : 2;
+        int32_t ply2_k = (state->turn_left <= 3u) ? 6 : 2;
         int32_t eval_n = tt_min_i32(pool_count, beam_w);
+
+        tt_promote_diverse_beam(s_diverse_pool, pool_count, eval_n);
 
         for (i = 0; i < eval_n; ++i) {
             AI_Decision_t *cand = &s_diverse_pool[i];
@@ -1473,7 +1655,7 @@ static int32_t tt_compute_ranked_moves(
             uint8_t sp_after = state->my_sp;
             uint8_t sp_gained_ply1 = 0u;
             uint8_t ci;
-            AI_Decision_t best_ply2_arr[4];
+            AI_Decision_t best_ply2_arr[6];
             int32_t ply2_found = 0;
             int32_t pass_ply2_base;
             int32_t best_ply2_score;

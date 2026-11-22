@@ -749,6 +749,102 @@ static void test_v21_anti_enemy_sp_chokepoint_wall_and_endgame(void) {
     ASSERT_EQ(dec.card_slot, 0); /* Must discard weak 1x1 slot 0 and KEEP 5-SP finisher slot 1! */
 }
 
+/* -------------------------------------------------------------------------- */
+/* Test 11: V2.2 SP Cleanliness, Mode-Diverse 2-Ply Beam, Turn-2 Timing, SP  */
+/* -------------------------------------------------------------------------- */
+
+static void test_v22_sp_cleanliness_diverse_beam_and_near_sp(void) {
+    AI_WeightsConfig_t w = *Tableturf_AI_GetDefaultWeights();
+    AI_Decision_t dec;
+    int r, c;
+
+    /* 1. SP Attack block_score cleanliness: overwriting enemy tiles inside enemy ink must NOT
+     * accumulate fake orthogonal w_block bonuses (block_score == 0 when no EMPTY cells claimed). */
+    init_empty_packet(&g_pkt);
+    fill_playable_rect(&g_pkt, 3, 9, 3, 9);
+    for (r = 3; r <= 9; ++r) {
+        for (c = 3; c <= 9; ++c) {
+            g_pkt.board[r][c] = (uint8_t)CELL_ENEMY_NORMAL;
+        }
+    }
+    g_pkt.board[6][6] = (uint8_t)CELL_MY_SPECIAL;
+    g_pkt.turn_left = 1u;
+    g_pkt.my_sp = 3u;
+    set_card_rect(&g_pkt.hand[0], 0, 0, 2, 2, 3u);
+    dec = Tableturf_AI_ComputeBestMove(&g_pkt, &w);
+    ASSERT_EQ(dec.action_type, AI_ACTION_PLACE);
+    ASSERT_EQ(dec.use_sp, 1);
+    ASSERT_EQ(dec.breakdown.block_score, 0);
+
+    /* 2. Mode-Diverse 2-Ply Beam (Turn 2 Normal -> Turn 1 SP):
+     * A 6x6 enemy field surrounds MY_SPECIAL at (8,8), creating dozens of high-Ply1 SP moves
+     * (which in V2.1 filled all 8 beam slots and pruned every Normal move before 2-Ply!).
+     * Meanwhile, a clean 2x3 empty pocket sits next to MY_NORMAL at row 15.
+     * With 3 SP and two 2x3 (6-cell, 3-SP) cards, AI MUST play Normal on Turn 2 and save 3 SP
+     * for an un-overwritable Turn 1 Special Attack! */
+    init_empty_packet(&g_pkt);
+    fill_playable_rect(&g_pkt, 4, 16, 4, 12);
+    for (r = 4; r <= 12; ++r) {
+        for (c = 4; c <= 12; ++c) {
+            g_pkt.board[r][c] = (uint8_t)CELL_ENEMY_NORMAL;
+        }
+    }
+    g_pkt.board[8][8] = (uint8_t)CELL_MY_SPECIAL;
+    /* Separate clean 2x3 empty pocket at rows 15..16, cols 6..8 anchored by MY_NORMAL at (14,6..8) */
+    for (c = 4; c <= 12; ++c) {
+        g_pkt.board[13][c] = (uint8_t)CELL_WALL;
+        g_pkt.board[14][c] = (uint8_t)CELL_MY_NORMAL;
+    }
+    for (r = 15; r <= 16; ++r) {
+        for (c = 4; c <= 12; ++c) {
+            g_pkt.board[r][c] = (c >= 6 && c <= 8) ? (uint8_t)CELL_EMPTY : (uint8_t)CELL_WALL;
+        }
+    }
+    g_pkt.turn_left = 2u;
+    g_pkt.my_sp = 3u;
+    set_card_rect(&g_pkt.hand[0], 0, 0, 2, 3, 3u);
+    set_card_rect(&g_pkt.hand[1], 0, 0, 2, 3, 3u);
+
+    dec = Tableturf_AI_ComputeBestMove(&g_pkt, &w);
+    ASSERT_EQ(dec.action_type, AI_ACTION_PLACE);
+    ASSERT_EQ(dec.use_sp, 0); /* Must play Normal on Turn 2 and save 3 SP for Turn 1! */
+    ASSERT_TRUE(dec.breakdown.ply2_score > 3000); /* Sees huge Turn-1 SP follow-up! */
+
+    /* 3. Turn-2 Surplus Double-Nuke (my_sp == 6): with 6 SP and two 3-SP cards, AI CAN fire SP
+     * on BOTH Turn 2 and Turn 1, so Turn-2 SP penalty is quartered and Turn 2 fires SP! */
+    g_pkt.my_sp = 6u;
+    dec = Tableturf_AI_ComputeBestMove(&g_pkt, &w);
+    ASSERT_EQ(dec.action_type, AI_ACTION_PLACE);
+    ASSERT_EQ(dec.use_sp, 1);
+    ASSERT_EQ(dec.breakdown.sp_cost_penalty, 3 * (w.stages[2].p_sp_unit / 4));
+
+    /* 4. Dead-hole-blocked near_sp immunity: MY_SPECIAL at (5,5) has 6/8 filled neighbors
+     * with (4,5) and (4,6) empty. Placing a 1x1 normal card at (4,6) makes (5,5) 7/8 filled
+     * but traps (4,5) as an isolated 1-cell dead hole (unfillable without a 1-cell card).
+     * near_sp_score MUST be <= 0 (never rewarded)! */
+    init_empty_packet(&g_pkt);
+    g_pkt.turn_left = 8u;
+    g_pkt.deck_info.has_1cell_card = 0u;
+    g_pkt.deck_info.has_2cell_card = 0u;
+    /* Surround (5,5) with WALL/MY_NORMAL except (4,5) and (4,6) */
+    g_pkt.board[5][5] = (uint8_t)CELL_MY_SPECIAL;
+    g_pkt.board[4][4] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.board[4][5] = (uint8_t)CELL_EMPTY;
+    g_pkt.board[4][6] = (uint8_t)CELL_EMPTY;
+    g_pkt.board[5][4] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.board[5][6] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.board[6][4] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.board[6][5] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.board[6][6] = (uint8_t)CELL_MY_NORMAL;
+    /* Put a 1x1 card in slot 0 (which is played, leaving NO 1-cell card in hand/deck!) */
+    set_card_1x1(&g_pkt.hand[0], 0, 0, 1u, false);
+    w.ply2_discount_pct = 0;
+    w.stages[1].pass_threshold = -10000;
+    dec = Tableturf_AI_ComputeBestMove(&g_pkt, &w);
+    ASSERT_EQ(dec.action_type, AI_ACTION_PLACE);
+    ASSERT_TRUE(dec.breakdown.near_sp_score <= 0);
+}
+
 int main(void) {
     printf("Running Tableturf C99 Core Unit Tests...\n");
     RUN_TEST(test_protocol_layout_and_crc16);
@@ -761,6 +857,7 @@ int main(void) {
     RUN_TEST(test_fsm_closed_loop_lifecycle);
     RUN_TEST(test_fsm_special_and_pass_flows);
     RUN_TEST(test_v21_anti_enemy_sp_chokepoint_wall_and_endgame);
+    RUN_TEST(test_v22_sp_cleanliness_diverse_beam_and_near_sp);
 
     printf("\nSummary: %d/%d tests passed.\n", g_tests_run - g_tests_failed, g_tests_run);
     return (g_tests_failed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
