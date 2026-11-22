@@ -220,12 +220,34 @@ def render_debug_overlay(
         cv2.putText(vis, line2, (fx0 + 10, fy0 + 74), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (180, 245, 210), 1, cv2.LINE_AA)
         cv2.putText(vis, line3, (fx0 + 10, fy0 + 98), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (170, 185, 200), 1, cv2.LINE_AA)
 
-    # 2. Draw preview diff cells and IoU anchor crosshair
-    if preview_result is not None and preview_result.diff_map is not None:
-        nz_r, nz_c = np.nonzero(preview_result.diff_map)
-        half_x = max(4, int(sx * 0.42))
-        half_y = max(4, int(sy * 0.42))
-        for r, c in zip(nz_r, nz_c):
+    # 2. Draw preview diff cells (constrained to matched card footprint when locked) and IoU anchor
+    half_x = max(4, int(sx * 0.42))
+    half_y = max(4, int(sy * 0.42))
+    has_matched_preview = (
+        packet.preview_row != PREVIEW_NONE
+        and packet.preview_col != PREVIEW_NONE
+        and preview_result is not None
+        and preview_result.matched_mask is not None
+    )
+    if has_matched_preview:
+        # Draw any extra stray diff cells outside the matched card shape in thin amber
+        if preview_result.diff_map is not None:
+            stray_r, stray_c = np.nonzero(
+                (preview_result.diff_map != 0) & (preview_result.matched_mask == 0)
+            )
+            for r, c in zip(stray_r, stray_c):
+                cx = int(round(ox + c * sx))
+                cy = int(round(oy + r * sy))
+                cv2.rectangle(
+                    vis,
+                    (cx - half_x + 2, cy - half_y + 2),
+                    (cx + half_x - 2, cy + half_y - 2),
+                    (0, 180, 255),
+                    1,
+                )
+        # Draw exact matched card footprint cells in crisp green
+        m_r, m_c = np.nonzero(preview_result.matched_mask)
+        for r, c in zip(m_r, m_c):
             cx = int(round(ox + c * sx))
             cy = int(round(oy + r * sy))
             cv2.rectangle(
@@ -233,6 +255,19 @@ def render_debug_overlay(
                 (cx - half_x, cy - half_y),
                 (cx + half_x, cy + half_y),
                 (0, 255, 0),
+                2,
+            )
+    elif preview_result is not None and preview_result.diff_map is not None:
+        nz_r, nz_c = np.nonzero(preview_result.diff_map)
+        box_col = (0, 100, 255) if preview_result.diff_anomalous else (0, 255, 0)
+        for r, c in zip(nz_r, nz_c):
+            cx = int(round(ox + c * sx))
+            cy = int(round(oy + r * sy))
+            cv2.rectangle(
+                vis,
+                (cx - half_x, cy - half_y),
+                (cx + half_x, cy + half_y),
+                box_col,
                 2,
             )
 
@@ -246,9 +281,18 @@ def render_debug_overlay(
             else ""
         )
         iou_str = f"IoU={preview_result.best_iou:.2f}" if preview_result else ""
+        rec_tag = ""
+        if preview_result and preview_result.recovery_mode:
+            short_mode = {
+                "dim_adapted": "dim",
+                "texture_shape": "tex",
+                "full_recall": "fit",
+                "flame_occluded": "occ",
+            }.get(preview_result.recovery_mode, preview_result.recovery_mode)
+            rec_tag = f" [{short_mode}]"
         cv2.putText(
             vis,
-            f"PRV({packet.preview_row},{packet.preview_col}) {slot_str}{iou_str}",
+            f"PRV({packet.preview_row},{packet.preview_col}) {slot_str}{iou_str}{rec_tag}",
             (px + 10, max(25, py - 10)),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.6,
@@ -309,11 +353,13 @@ def render_debug_overlay(
 
     # 5. Top status bar
     cv2.rectangle(vis, (0, 0), (vis.shape[1], 40), (20, 20, 20), -1)
-    prv_str = (
-        "NONE"
-        if packet.preview_row == PREVIEW_NONE
-        else f"({packet.preview_row},{packet.preview_col})"
-    )
+    if packet.preview_row == PREVIEW_NONE:
+        if preview_result is not None and preview_result.diff_anomalous:
+            prv_str = f"NONE(ANOM {preview_result.diff_count}/{preview_result.expected_cells})"
+        else:
+            prv_str = "NONE"
+    else:
+        prv_str = f"({packet.preview_row},{packet.preview_col})"
     status_text = (
         f"SEQ:{packet.seq_num} | MAP:{config.map_name} | PHASE:{packet.game_phase.name} | "
         f"TURN:{packet.turn_left} | SP:{packet.my_sp} | SP_ACT:{packet.special_active} | "

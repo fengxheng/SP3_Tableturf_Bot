@@ -181,9 +181,37 @@ class BoardDetector:
         self._clean_seen_this_turn = False
         self._new_my_latched_this_turn = 0
         self._new_en_latched_this_turn = 0
+        self.clean_special_board_lab = None
+        self.clean_special_board_std = None
         self._cur_turn = turn_left
         self._turn_candidate = None
         self._turn_candidate_frames = 0
+
+    def _is_dimmed_relative_to_clean(self, preview_lab: np.ndarray) -> bool:
+        """Return True if normal tiles uniformly dimmed vs this turn's un-dimmed clean_board_lab.
+
+        Guards against a single Special-dimmed transition frame (where special_active flickers
+        to 0 before raw_phase leaves TURN_HAND) overwriting clean_board_lab or poisoning
+        persistent_special. Checks both the drop delta and that the tiles remain dimmed colored
+        tiles (not cleared to black EMPTY L~6).
+        """
+        if self.clean_board_lab is None or not self._clean_seen_this_turn:
+            return False
+        for cls_val, min_drop, cur_l_lo, cur_l_hi in (
+            (int(BoardCell.MY_NORMAL), 30.0, 100.0, 195.0),
+            (int(BoardCell.ENEMY_NORMAL), 25.0, 35.0, 95.0),
+        ):
+            mask = (self.last_clean_board == cls_val) & (~self.wall_mask)
+            if int(np.count_nonzero(mask)) < 3:
+                continue
+            cur_l = preview_lab[mask, 0]
+            dl = cur_l - self.clean_board_lab[mask, 0]
+            med_cur_l = float(np.median(cur_l))
+            med_dl = float(np.median(dl))
+            mad_dl = float(np.median(np.abs(dl - med_dl)))
+            if (cur_l_lo <= med_cur_l <= cur_l_hi) and (med_dl <= -min_drop) and (mad_dl <= 10.0):
+                return True
+        return False
 
     def sample_board_lab(self, frame_bgr: np.ndarray) -> np.ndarray:
         """Vectorized tight patch (default 5x5) mean BGR -> CIE Lab for 6-class tile classification."""
@@ -332,6 +360,9 @@ class BoardDetector:
             self._my_sp_confirm_counts.fill(0)
             self._en_sp_confirm_counts.fill(0)
             self._wall_confirm_counts.fill(0)
+            if phase in (GamePhase.MULLIGAN, GamePhase.RESULT_SKIP):
+                self.clean_special_board_lab = None
+                self.clean_special_board_std = None
         self._track_turn(phase, turn_left, special_active)
         # Turn 12 only shows the starting special tiles (nothing can be lit yet) and rule 1
         # clears the latch every frame -> pass raw specials straight through on turn 12.
@@ -342,17 +373,16 @@ class BoardDetector:
         preview_lab, preview_std = self.sample_preview_lab_and_std(frame_bgr)
 
         if phase == GamePhase.TURN_HAND:
-            if allow_clean_latch:
-                # Update persistent_special & normal clean_board only from un-dimmed clean frames
+            if allow_clean_latch and not self._is_dimmed_relative_to_clean(preview_lab):
+                # Update persistent_special & normal clean_board only from un-dimmed clean frames.
+                # Keep any clean_special_board_lab latched earlier this turn until the turn changes.
                 final_board = self._apply_persistent_special(raw_board)
                 self.clean_board_lab = preview_lab.copy()
                 self.clean_board_std = preview_std.copy()
-                self.clean_special_board_lab = None
-                self.clean_special_board_std = None
                 self.last_clean_board = final_board.copy()
                 self._clean_seen_this_turn = True
             else:
-                if latch_special_clean:
+                if latch_special_clean or (allow_clean_latch and self._is_dimmed_relative_to_clean(preview_lab)):
                     # Capture dimmed clean board for Special Attack TURN_BOARD preview diffing
                     # without touching persistent_special or last_clean_board!
                     self.clean_special_board_lab = preview_lab.copy()

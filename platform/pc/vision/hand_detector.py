@@ -263,6 +263,37 @@ class HandDetector:
             return 1
         return 0
 
+    def detect_turn_board_special_banner(self, frame_bgr: np.ndarray) -> bool:
+        """Detect the bottom-right Special Attack instruction banner visible during TURN_BOARD.
+
+        In Splatoon 3 Tableturf, entering TURN_BOARD with Special Attack active dims the left
+        Special button below its TURN_HAND glow threshold, while displaying a bright bottom-right
+        banner containing an orange Special-tile icon + white instruction text across
+        x=[1350..1880], y=[968..1008] (1080p).
+        """
+        fh, fw = frame_bgr.shape[:2]
+        sx = fw / 1920.0
+        sy = fh / 1080.0
+        x0 = max(0, min(fw - 1, int(round(1350 * sx))))
+        x1 = max(x0 + 1, min(fw, int(round(1880 * sx))))
+        y0 = max(0, min(fh - 1, int(round(968 * sy))))
+        y1 = max(y0 + 1, min(fh, int(round(1008 * sy))))
+        strip = frame_bgr[y0:y1, x0:x1]
+        if strip.size == 0:
+            return False
+        hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
+        orange_mask = (
+            (hsv[:, :, 0] >= 8)
+            & (hsv[:, :, 0] <= 26)
+            & (hsv[:, :, 1] >= 160)
+            & (hsv[:, :, 2] >= 160)
+        )
+        white_mask = (hsv[:, :, 1] < 40) & (hsv[:, :, 2] > 190)
+        min_orange_px = max(50, int(round(200.0 * sx * sy)))
+        return (int(np.count_nonzero(orange_mask)) >= min_orange_px) and (
+            float(np.mean(white_mask)) >= 0.08
+        )
+
     def update(
         self,
         frame_bgr: np.ndarray,
@@ -282,6 +313,9 @@ class HandDetector:
         cursor_slot = self.detect_cursor_slot(frame_bgr)
         my_sp = self.detect_my_sp(frame_bgr)
         special_active = self.detect_special_active(frame_bgr)
+        if phase == GamePhase.TURN_BOARD and special_active == 0:
+            if self.detect_turn_board_special_banner(frame_bgr):
+                special_active = 1
 
         if phase == GamePhase.TURN_HAND:
             if not self._is_latched:

@@ -43,7 +43,12 @@ from vision.map_detector import (
     extract_unseen_map_config,
 )
 from vision.phase_detector import PhaseDetector
-from vision.preview_tracker import PreviewTracker, build_diff_map
+from vision.preview_tracker import (
+    PreviewTracker,
+    adapt_dimmed_reference,
+    build_diff_map,
+    select_best_clean_reference,
+)
 from vision.transport import FileRecorderSender, NullSender
 from vision.turn_ocr import TurnOCR
 from vision_extractor import VisionExtractor
@@ -1224,6 +1229,217 @@ def test_preview_tracker_same_color_sp_texture_diff_score_ui_and_selected_card_l
     assert res_e2e.preview_result.matched_slot == 3
     assert (res_e2e.packet.preview_row, res_e2e.packet.preview_col) == (19, 2)
     assert res_e2e.preview_result.best_iou == pytest.approx(1.0)
+
+
+def test_preview_card_count_shape_guards_dimming_selection_and_recovery() -> None:
+    """Regression for snap_20261122_222747 (Turn 8 Thunder Point, 65% EMPTY board, Special Attack):
+    1) select_best_clean_reference must pick dimmed clean_special_board_lab even when >65% of
+       playable cells are EMPTY black tiles (where median over all playable cells coin-flips).
+    2) Card cell-count anomaly guard blocks false connected-component matches on polluted boards.
+    3) Automatic dimming adaptation (dim_adapted) recovers exact anchor when clean_special_board_lab
+       is missing, and high-texture card-shape recovery (texture_shape) recovers even under total
+       Lab reference corruption.
+    4) Unique full-recall shape fit recovers 1..3 touching stray cells for asymmetric cards while
+       strictly rejecting ambiguous placements for symmetric cards.
+    5) BoardDetector preserves clean_special_board_lab within a turn, guards clean_board_lab from
+       dimmed transition frames, and HandDetector detects TURN_BOARD Special banner (SP_ACT=1).
+    """
+    configs_dir = Path(__file__).resolve().parent.parent / "platform" / "pc" / "configs"
+    tp_cfg = MapConfig.load(configs_dir / "map_config_thunder_point.json")
+    tp_wm = tp_cfg.wall_mask_array()
+    tr = PreviewTracker(tp_cfg.board, tp_wm)
+
+    # Exact Slot 1 (Chum / 鲑鱼, 5 cells) from snap_20261122_222747:
+    # Base: (2,3), (3,2)=SP, (3,3), (4,3), (4,4)
+    # R1 (CW 90) at anchor (3, 15) -> (5,19)=SP, (6,18), (6,19), (6,20), (7,18)
+    chum = HandCardInfo(valid=1, sp_cost=2, cell_count=5)
+    for dr, dc, val in (
+        (2, 3, CardCell.NORMAL),
+        (3, 2, CardCell.SPECIAL),
+        (3, 3, CardCell.NORMAL),
+        (4, 3, CardCell.NORMAL),
+        (4, 4, CardCell.NORMAL),
+    ):
+        chum.grid[dr, dc] = int(val)
+    sq2x2 = HandCardInfo(valid=1, sp_cost=1, cell_count=4)
+    sq2x2.grid[3:5, 3:5] = int(CardCell.NORMAL)
+    hand = [sq2x2, chum, HandCardInfo(), HandCardInfo()]
+
+    # Build a >65% EMPTY Turn 8 Thunder Point board (30 MY_NORMAL + 28 ENEMY_NORMAL + ~180 EMPTY)
+    clean_cells = np.full((27, 27), int(BoardCell.EMPTY), dtype=np.uint8)
+    clean_cells[tp_wm] = int(BoardCell.WALL)
+    my_coords = [(r, c) for r in range(13, 19) for c in range(8, 13) if not tp_wm[r, c]]
+    en_coords = [(r, c) for r in range(6, 12) for c in range(14, 19) if not tp_wm[r, c]]
+    for r, c in my_coords:
+        clean_cells[r, c] = int(BoardCell.MY_NORMAL)
+    for r, c in en_coords:
+        clean_cells[r, c] = int(BoardCell.ENEMY_NORMAL)
+    clean_cells[6, 18] = int(BoardCell.ENEMY_NORMAL)
+    assert int(np.count_nonzero(clean_cells == int(BoardCell.EMPTY))) > int(np.count_nonzero(~tp_wm)) // 2
+
+    undim_lab = np.full((27, 27, 3), [55.0, 148.0, 96.0], dtype=np.float32)
+    undim_lab[~tp_wm] = [6.0, 134.0, 115.0]
+    undim_lab[clean_cells == int(BoardCell.MY_NORMAL)] = [244.0, 99.0, 221.0]
+    undim_lab[clean_cells == int(BoardCell.ENEMY_NORMAL)] = [116.0, 177.0, 45.0]
+    clean_std = np.full((27, 27), 3.8, dtype=np.float32)
+
+    dim_lab = undim_lab.copy()
+    dim_lab[clean_cells == int(BoardCell.MY_NORMAL)] = [153.5, 106.0, 191.0]
+    dim_lab[clean_cells == int(BoardCell.ENEMY_NORMAL)] = [63.0, 160.0, 73.0]
+
+    # Current Special TURN_BOARD frame: dimmed normal tiles + 5-cell Chum preview at (3, 15) R1
+    cur_lab = dim_lab.copy()
+    cur_std = clean_std.copy()
+    prv_cells = ((5, 19), (6, 18), (6, 19), (6, 20), (7, 18))
+    for r, c in prv_cells:
+        cur_lab[r, c] = [112.0, 130.0, 124.0]
+        cur_std[r, c] = 125.0
+
+    # 1. Adversarial EMPTY-tile jitter (+1.0L on dim_lab EMPTY tiles would fool np.median!)
+    dim_lab_jitter = dim_lab.copy()
+    empty_m = (clean_cells == int(BoardCell.EMPTY)) & (~tp_wm)
+    dim_lab_jitter[empty_m, 0] += 1.0
+    chosen_lab, _ = select_best_clean_reference(
+        cur_lab, undim_lab, dim_lab_jitter, tp_wm, clean_cells, None,
+        diff_threshold=tp_cfg.board.diff_threshold,
+        clean_board_std=clean_std, clean_special_board_std=clean_std,
+    )
+    assert chosen_lab is dim_lab_jitter
+
+    # Reverse check: when current frame is UN-dimmed, must pick undim_lab even if dim_lab exists
+    cur_undim = undim_lab.copy()
+    for r, c in prv_cells:
+        cur_undim[r, c] = [112.0, 130.0, 124.0]
+    chosen_norm, _ = select_best_clean_reference(
+        cur_undim, undim_lab, dim_lab, tp_wm, clean_cells, None,
+        diff_threshold=tp_cfg.board.diff_threshold,
+        clean_board_std=clean_std, clean_special_board_std=clean_std,
+    )
+    assert chosen_norm is undim_lab
+
+    # 2. Card cell-count anomaly guard: polluted 35-cell diff_map containing a coincidental
+    #    5-cell island matching Chum's exact shape must NOT false-match via connected components!
+    polluted = np.zeros((27, 27), dtype=np.uint8)
+    polluted[14:20, 8:13] = 1  # 30-cell blob of dimmed tiles
+    for r, c in prv_cells:
+        polluted[r, c] = 1  # separate 5-cell island (total 35 > max_healthy_diff(5)=18)
+    res_polluted = tr.track_from_diff_map(polluted, hand, target_slot=1, visible_mask=tr.track_mask)
+    assert res_polluted.diff_anomalous is True
+    assert res_polluted.expected_cells == 5
+    assert res_polluted.preview_row == PREVIEW_NONE
+
+    # 3a. Stage 2 (dim_adapted): missing clean_special_board_lab -> adapts MY/ENEMY_NORMAL cleanly!
+    res_dim = tr.track(
+        cur_lab, undim_lab, hand,
+        clean_board_cells=clean_cells, target_slot=1,
+        current_board_std=cur_std, clean_board_std=clean_std,
+    )
+    assert (res_dim.preview_row, res_dim.preview_col) == (3, 15)
+    assert res_dim.matched_slot == 1 and res_dim.matched_rotation == 1
+    assert res_dim.best_iou == pytest.approx(1.0)
+    assert res_dim.recovery_mode == "dim_adapted"
+    assert res_dim.matched_mask is not None and int(res_dim.matched_mask.sum()) == 5
+
+    # 3b. Stage 3 (texture_shape): even with clean_board_cells=None (Stage 2 disabled) and total
+    #     Lab mismatch across 60+ tiles, high-texture card-shape constraint recovers exact (3, 15)!
+    res_tex = tr.track(
+        cur_lab, undim_lab, hand,
+        clean_board_cells=None, target_slot=1,
+        current_board_std=cur_std, clean_board_std=clean_std,
+    )
+    assert (res_tex.preview_row, res_tex.preview_col) == (3, 15)
+    assert res_tex.matched_slot == 1 and res_tex.matched_rotation == 1
+    assert res_tex.best_iou == pytest.approx(1.0)
+    assert res_tex.recovery_mode == "texture_shape"
+    assert res_tex.matched_mask is not None and int(res_tex.matched_mask.sum()) == 5
+
+    # 4. Stage 4 (full_recall): 2 touching stray cells on asymmetric 5-cell Chum (IoU=5/7=0.714<0.75)
+    #    recovers uniquely when only 1 fit exists, while genuinely ambiguous multi-fit blobs
+    #    (both R1+R3 dual-fit on Chum and 2x2 inside 2x3) are strictly rejected!
+    stray_lab = dim_lab.copy()
+    for r, c in prv_cells + ((5, 20), (8, 18)):
+        stray_lab[r, c] = [120.0, 130.0, 124.0]
+    res_fit = tr.track(stray_lab, dim_lab, hand, clean_board_cells=clean_cells, target_slot=1)
+    assert (res_fit.preview_row, res_fit.preview_col) == (3, 15)
+    assert res_fit.matched_slot == 1 and res_fit.matched_rotation == 1
+    assert res_fit.recovery_mode == "full_recall"
+    assert res_fit.matched_mask is not None and int(res_fit.matched_mask.sum()) == 5
+
+    # Dual-fit ambiguity (both R1 and R3 of Chum fit cleanly inside these 7 cells) -> rejected!
+    dual_lab = dim_lab.copy()
+    for r, c in prv_cells + ((6, 17), (7, 17)):
+        dual_lab[r, c] = [120.0, 130.0, 124.0]
+    res_dual = tr.track(dual_lab, dim_lab, hand, clean_board_cells=clean_cells, target_slot=1)
+    assert res_dual.preview_row == PREVIEW_NONE
+
+    ambig_lab = dim_lab.copy()
+    ambig_lab[10:12, 10:13] = [120.0, 130.0, 124.0]  # 2x3 blob -> two 2x2 placements fit!
+    res_ambig = tr.track(ambig_lab, dim_lab, hand, clean_board_cells=clean_cells, target_slot=0)
+    assert res_ambig.preview_row == PREVIEW_NONE
+
+    # 5. End-to-end VisionExtractor: BoardDetector dimmed-transition guard + preserved special clean
+    #    + TURN_BOARD Special banner (SP_ACT=1) + debug overlay constrained to exact 5 card cells!
+    ext = VisionExtractor(tp_cfg)
+    f_hand_norm = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    _draw_synthetic_board(f_hand_norm, tp_cfg, clean_cells)
+    _draw_synthetic_hand(f_hand_norm, tp_cfg, hand, cursor_slot=1, my_sp=2, special_active=False)
+    for _ in range(3):
+        ext.process_frame(f_hand_norm, phase_override=GamePhase.TURN_HAND)
+    assert ext.board_detector.clean_board_lab is not None
+
+    # Create a dimmed board frame (simulating Special Attack ~0.58x RGB dimming on normal tiles)
+    f_hand_spec = f_hand_norm.copy()
+    ox, oy = tp_cfg.board.origin_xy
+    sx, sy = tp_cfg.board.cell_step_xy
+    hx, hy = max(6, int(sx * 0.42)), max(6, int(sy * 0.42))
+    dim_my_bgr = _lab_to_bgr_tuple([153.5, 106.0, 191.0])
+    dim_en_bgr = _lab_to_bgr_tuple([63.0, 160.0, 73.0])
+    for r, c in my_coords:
+        cx_i, cy_i = int(round(ox + c * sx)), int(round(oy + r * sy))
+        cv2.rectangle(f_hand_spec, (cx_i - hx, cy_i - hy), (cx_i + hx, cy_i + hy), dim_my_bgr, -1)
+    for r, c in en_coords:
+        cx_i, cy_i = int(round(ox + c * sx)), int(round(oy + r * sy))
+        cv2.rectangle(f_hand_spec, (cx_i - hx, cy_i - hy), (cx_i + hx, cy_i + hy), dim_en_bgr, -1)
+    _draw_synthetic_hand(f_hand_spec, tp_cfg, hand, cursor_slot=1, my_sp=2, special_active=True)
+
+    # Even if a dimmed transition frame arrives with special_active=0 (before leaving TURN_HAND),
+    # BoardDetector must NOT corrupt clean_board_lab and must stash clean_special_board_lab!
+    f_hand_flicker = f_hand_spec.copy()
+    _draw_synthetic_hand(f_hand_flicker, tp_cfg, hand, cursor_slot=1, my_sp=2, special_active=False)
+    orig_clean_l = float(np.median(ext.board_detector.clean_board_lab[clean_cells == int(BoardCell.MY_NORMAL), 0]))
+    ext.process_frame(f_hand_flicker, phase_override=GamePhase.TURN_HAND)
+    after_clean_l = float(np.median(ext.board_detector.clean_board_lab[clean_cells == int(BoardCell.MY_NORMAL), 0]))
+    assert abs(after_clean_l - orig_clean_l) < 1.0
+    assert ext.board_detector.clean_special_board_lab is not None
+
+    # Now enter Special TURN_BOARD with white ribbon above Slot 1, bottom-right Special banner,
+    # and high-contrast striped preview on the 5 cells of Chum at (3, 15) R1!
+    f_brd = f_hand_flicker.copy()
+    for r, c in prv_cells:
+        cx_i, cy_i = int(round(ox + c * sx)), int(round(oy + r * sy))
+        for dy_i in range(-12, 13):
+            for dx_i in range(-12, 13):
+                col = (235, 235, 235) if ((dx_i + dy_i) // 3 % 2 == 0) else (20, 20, 20)
+                f_brd[cy_i + dy_i, cx_i + dx_i] = col
+    # White ribbon above Slot 1
+    s1_cfg = tp_cfg.hand.slots[1]
+    rcx = int(round(s1_cfg.grid_origin_xy[0] + 3.5 * s1_cfg.grid_step_xy[0]))
+    rcy = int(round(s1_cfg.grid_origin_xy[1] - 2.3 * s1_cfg.grid_step_xy[1]))
+    cv2.rectangle(f_brd, (rcx - 50, rcy - 12), (rcx + 50, rcy + 12), (210, 210, 210), -1)
+    # Bottom-right Special Attack instruction banner (orange SP icon + white text)
+    cv2.rectangle(f_brd, (1412, 974), (1440, 1002), (10, 140, 250), -1)
+    cv2.rectangle(f_brd, (1450, 978), (1660, 998), (240, 240, 240), -1)
+
+    res_tb = ext.process_frame(f_brd, phase_override=GamePhase.TURN_BOARD)
+    assert res_tb.packet.special_active == 1
+    assert (res_tb.packet.preview_row, res_tb.packet.preview_col) == (3, 15)
+    assert res_tb.preview_result.matched_slot == 1
+    assert res_tb.preview_result.matched_rotation == 1
+    assert res_tb.preview_result.best_iou == pytest.approx(1.0)
+    assert res_tb.preview_result.matched_mask is not None
+    assert int(res_tb.preview_result.matched_mask.sum()) == 5
+    vis = render_debug_overlay(f_brd, tp_cfg, res_tb.packet, res_tb.preview_result, fps=30.0)
+    assert vis.shape == (1080, 1920, 3)
 
 
 # ---------------------------------------------------------------------------

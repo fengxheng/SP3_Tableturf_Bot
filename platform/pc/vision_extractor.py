@@ -38,7 +38,11 @@ from vision.hand_detector import HandDetectionResult, HandDetector
 from vision.map_detector import MapAutoDetector, discover_map_configs
 from vision.match_recorder import MatchAutoRecorder
 from vision.phase_detector import PhaseDetector
-from vision.preview_tracker import PreviewTracker, PreviewTrackResult
+from vision.preview_tracker import (
+    PreviewTracker,
+    PreviewTrackResult,
+    select_best_clean_reference,
+)
 from vision.transport import (
     FileRecorderSender,
     MultiSender,
@@ -179,30 +183,20 @@ class VisionExtractor:
 
         # 4. Preview anchor tracking (only active in TURN_BOARD)
         if phase == GamePhase.TURN_BOARD:
-            # Auto-pick between normal clean_board and dimmed clean_special_board
-            # by choosing whichever reference has smaller median Lab distance on playable cells.
-            ref_lab = board_res.clean_board_lab
-            ref_std = board_res.clean_board_std
-            if board_res.clean_special_board_lab is not None:
-                if ref_lab is None:
-                    ref_lab = board_res.clean_special_board_lab
-                    ref_std = board_res.clean_special_board_std
-                else:
-                    play = ~self.board_detector.wall_mask
-                    d_norm = float(
-                        np.median(np.linalg.norm(board_res.raw_lab[play] - ref_lab[play], axis=-1))
-                    )
-                    d_spec = float(
-                        np.median(
-                            np.linalg.norm(
-                                board_res.raw_lab[play] - board_res.clean_special_board_lab[play],
-                                axis=-1,
-                            )
-                        )
-                    )
-                    if d_spec < d_norm:
-                        ref_lab = board_res.clean_special_board_lab
-                        ref_std = board_res.clean_special_board_std
+            # Auto-pick between normal clean_board and dimmed clean_special_board by excess
+            # diff count + clipped Lab sum across non-flame playable cells (immune to >50%
+            # EMPTY early/mid-game boards where median lands in identical black EMPTY tiles).
+            ref_lab, ref_std = select_best_clean_reference(
+                current_board_lab=board_res.raw_lab,
+                clean_board_lab=board_res.clean_board_lab,
+                clean_special_board_lab=board_res.clean_special_board_lab,
+                wall_mask=self.board_detector.wall_mask,
+                clean_board_cells=board_res.board,
+                persistent_special=board_res.persistent_special,
+                diff_threshold=self.config.board.diff_threshold,
+                clean_board_std=board_res.clean_board_std,
+                clean_special_board_std=board_res.clean_special_board_std,
+            )
 
             # Restrict PreviewTracker to the exact fixed pattern of the selected card slot:
             # Priority 1: explicit target_slot (from C99 AutoPilot FSM during PLACE macro)

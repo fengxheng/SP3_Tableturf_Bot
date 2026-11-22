@@ -60,6 +60,46 @@ class PreviewTrackResult:
     best_iou: float = 0.0
     diff_count: int = 0
     diff_map: Optional[np.ndarray] = None
+    matched_mask: Optional[np.ndarray] = None
+    expected_cells: int = 0
+    diff_anomalous: bool = False
+    recovery_mode: str = ""
+
+
+def max_healthy_diff_cells(card_cells: int) -> int:
+    """Maximum plausible diff_map cell count for a known selected card with `card_cells` cells.
+
+    Normal frames have diff_count ~= card_cells (plus at most a few stray flame/edge cells).
+    Counts far above this threshold indicate a global reference/dimming mismatch (e.g. 68
+    dimmed tiles lighting up for a 5-cell card in snap_20261122_222747).
+    """
+    return max(2 * int(card_cells) + 6, 18)
+
+
+def _selected_card_cell_count(hand: List[HandCardInfo], target_slot: Optional[int]) -> int:
+    if target_slot is None or target_slot < 0 or target_slot >= len(hand):
+        return 0
+    card = hand[target_slot]
+    if not card.valid:
+        return 0
+    return int(np.count_nonzero(card.grid != int(CardCell.EMPTY)))
+
+
+def _build_matched_footprint_mask(
+    hand: List[HandCardInfo], slot_idx: int, rot: int, r0: int, c0: int
+) -> Optional[np.ndarray]:
+    """Return (27, 27) uint8 mask of in-bounds board cells occupied by the matched card."""
+    if slot_idx < 0 or slot_idx >= len(hand) or not hand[slot_idx].valid:
+        return None
+    rot_mask = np.rot90(hand[slot_idx].grid != int(CardCell.EMPTY), k=-int(rot))
+    nz_r, nz_c = np.nonzero(rot_mask)
+    mask = np.zeros((BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=np.uint8)
+    for dr, dc in zip(nz_r, nz_c):
+        br = int(r0) + int(dr)
+        bc = int(c0) + int(dc)
+        if 0 <= br < BOARD_MAX_SIZE and 0 <= bc < BOARD_MAX_SIZE:
+            mask[br, bc] = 1
+    return mask
 
 
 def build_track_mask(board_cfg: BoardConfig, wall_mask: np.ndarray, halo_radius: int = 4) -> np.ndarray:
@@ -157,6 +197,145 @@ def build_diff_map(
         diff_map |= (delta_std >= texture_std_threshold) & tex_eligible
 
     return diff_map.astype(np.uint8)
+
+
+def select_best_clean_reference(
+    current_board_lab: np.ndarray,
+    clean_board_lab: Optional[np.ndarray],
+    clean_special_board_lab: Optional[np.ndarray],
+    wall_mask: np.ndarray,
+    clean_board_cells: Optional[np.ndarray] = None,
+    persistent_special: Optional[np.ndarray] = None,
+    diff_threshold: float = 22.0,
+    clean_board_std: Optional[np.ndarray] = None,
+    clean_special_board_std: Optional[np.ndarray] = None,
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    """Choose between normal clean_board and dimmed clean_special_board without median bias.
+
+    Unlike median over all playable cells (which fails whenever >50% of the board is EMPTY
+    black tiles whose Lab is identical in normal and dimmed modes, e.g. Turn 8 Thunder Point
+    snap_20261122_222747), scoring by (excess_diff_count, clipped_lab_sum) across non-flame
+    playable cells deterministically picks the matching lighting reference on Turns 1..12.
+    """
+    if clean_special_board_lab is None:
+        return clean_board_lab, clean_board_std
+    if clean_board_lab is None:
+        return clean_special_board_lab, clean_special_board_std
+
+    flame_suppressed = _build_flame_suppressed_mask(clean_board_cells, persistent_special)
+    eval_mask = (~wall_mask) & (~flame_suppressed)
+    if not np.any(eval_mask):
+        eval_mask = ~wall_mask
+
+    def _ref_cost(cand_lab: np.ndarray) -> Tuple[int, float]:
+        d = lab_distance(current_board_lab, cand_lab)[eval_mask]
+        return (int(np.count_nonzero(d >= diff_threshold)), float(np.sum(np.minimum(d, 60.0))))
+
+    if _ref_cost(clean_special_board_lab) < _ref_cost(clean_board_lab):
+        return clean_special_board_lab, clean_special_board_std
+    return clean_board_lab, clean_board_std
+
+
+def adapt_dimmed_reference(
+    current_board_lab: np.ndarray,
+    clean_board_lab: np.ndarray,
+    clean_board_cells: np.ndarray,
+    wall_mask: np.ndarray,
+    persistent_special: Optional[np.ndarray] = None,
+    current_board_std: Optional[np.ndarray] = None,
+    clean_board_std: Optional[np.ndarray] = None,
+    texture_std_threshold: float = _DEFAULT_TEXTURE_STD_THRESHOLD,
+    min_shift_l: float = 20.0,
+    max_mad_l: float = 10.0,
+) -> Optional[np.ndarray]:
+    """Synthesize a brightness-adapted reference when normal tiles shifted uniformly (e.g. Special dim).
+
+    In Splatoon 3 Tableturf, Special Attack dims only overwritable normal tiles (MY_NORMAL by ~-91L,
+    ENEMY_NORMAL by ~-53L) while leaving EMPTY, WALL, and SPECIAL tiles unchanged. If the latched
+    clean_special_board_lab was missing or captured mid-fade, this estimates each normal class's
+    uniform Lab shift from low-texture non-flame tiles so preview cells remain sharply isolated.
+    """
+    flame_suppressed = _build_flame_suppressed_mask(clean_board_cells, persistent_special)
+    play_nf = (~wall_mask) & (~flame_suppressed)
+
+    low_tex = np.ones((BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=bool)
+    if current_board_std is not None and clean_board_std is not None:
+        delta_std = current_board_std - clean_board_std
+        low_tex = (delta_std < texture_std_threshold) & (
+            (clean_board_std >= 15.0) | (current_board_std < 25.0)
+        )
+    elif current_board_std is not None:
+        low_tex = current_board_std < 25.0
+
+    adapted = clean_board_lab.copy()
+    shifted_classes: List[Tuple[int, float]] = []
+    normal_classes = (int(BoardCell.MY_NORMAL), int(BoardCell.ENEMY_NORMAL))
+
+    # Pass 1: detect classes with >= 3 low-texture non-flame cells shifting uniformly by >= min_shift_l
+    class_deltas: dict[int, Tuple[np.ndarray, float, int, np.ndarray]] = {}
+    for cls_val in normal_classes:
+        cls_mask_all = (clean_board_cells == cls_val) & (~wall_mask)
+        sample_mask = cls_mask_all & play_nf & low_tex
+        n_samp = int(np.count_nonzero(sample_mask))
+        if n_samp < 2:
+            continue
+        deltas = current_board_lab[sample_mask] - clean_board_lab[sample_mask]
+        med_delta = np.median(deltas, axis=0).astype(np.float32)
+        mad_l = float(np.median(np.abs(deltas[:, 0] - med_delta[0])))
+        class_deltas[cls_val] = (med_delta, mad_l, n_samp, cls_mask_all)
+        if n_samp >= 3 and abs(float(med_delta[0])) >= min_shift_l and mad_l <= max_mad_l:
+            adapted[cls_mask_all] = np.clip(clean_board_lab[cls_mask_all] + med_delta, 0.0, 255.0)
+            shifted_classes.append((cls_val, float(med_delta[0])))
+
+    if not shifted_classes:
+        return None
+
+    # Pass 2: if one normal team confirmed dimming, allow the other team with >= 2 same-sign cells
+    ref_sign = 1.0 if shifted_classes[0][1] > 0.0 else -1.0
+    shifted_set = {c for c, _ in shifted_classes}
+    for cls_val in normal_classes:
+        if cls_val in shifted_set or cls_val not in class_deltas:
+            continue
+        med_delta, mad_l, n_samp, cls_mask_all = class_deltas[cls_val]
+        if n_samp >= 2 and (float(med_delta[0]) * ref_sign >= min_shift_l) and mad_l <= max_mad_l:
+            adapted[cls_mask_all] = np.clip(clean_board_lab[cls_mask_all] + med_delta, 0.0, 255.0)
+
+    return adapted
+
+
+def build_texture_diff_map(
+    current_board_std: np.ndarray,
+    clean_board_std: Optional[np.ndarray],
+    wall_mask: np.ndarray,
+    track_mask: Optional[np.ndarray] = None,
+    clean_board_cells: Optional[np.ndarray] = None,
+    persistent_special: Optional[np.ndarray] = None,
+    playable_delta_threshold: float = 18.0,
+    playable_min_std: float = 28.0,
+    wall_delta_threshold: float = 22.0,
+    wall_min_std: float = 40.0,
+) -> np.ndarray:
+    """Build binary (27, 27) uint8 high-texture preview mask from 13x13 BGR std-dev.
+
+    Every live Tableturf preview cell (valid yellow stripes, valid orange dots, invalid white/black
+    stripes or dots, on-board or wall-overhang) exhibits strong high-frequency texture (std >= 34..155),
+    whereas flat board tiles (even globally dimmed MY_NORMAL / ENEMY_NORMAL) stay low-texture (std <= 7).
+    """
+    flame_suppressed = _build_flame_suppressed_mask(clean_board_cells, persistent_special)
+    active_mask = track_mask if track_mask is not None else (~wall_mask)
+    eligible = active_mask & (~flame_suppressed)
+    play_el = eligible & (~wall_mask)
+    wall_el = eligible & wall_mask
+
+    if clean_board_std is not None:
+        delta_std = current_board_std - clean_board_std
+        play_hit = play_el & (delta_std >= playable_delta_threshold) & (current_board_std >= playable_min_std)
+        wall_hit = wall_el & (delta_std >= wall_delta_threshold) & (current_board_std >= wall_min_std)
+    else:
+        play_hit = play_el & (current_board_std >= playable_min_std)
+        wall_hit = wall_el & (current_board_std >= wall_min_std)
+
+    return (play_hit | wall_hit).astype(np.uint8)
 
 
 class PreviewTracker:
@@ -338,18 +517,21 @@ class PreviewTracker:
 
         Uses visible-masked IoU against visible_mask so cards overhanging past wall_mask,
         UI margins, or the 27x27 grid boundary still resolve to their exact (r0, c0) anchor.
-        If distant flame/UI flickers lower global IoU below threshold, automatically isolates
-        spatially coherent clusters (3x3-dilated 8-connected components) so unrelated noise
-        elsewhere on the board can never blind preview tracking.
+        When the selected card is known (`target_slot`), enforces cell-count sanity gating:
+        if diff_count massively exceeds the selected card's cell count (e.g. a dimmed-board
+        mismatch lighting up 68 cells for a 5-cell card), skips raw connected-component
+        fallback to prevent false matches on coincidental tile islands and marks `diff_anomalous`.
         """
         diff_u8 = (diff_map != 0).astype(np.uint8)
         n_diff = int(diff_u8.sum())
+        selected_cells = _selected_card_cell_count(hand, target_slot)
         if n_diff == 0:
             return PreviewTrackResult(
                 preview_row=PREVIEW_NONE,
                 preview_col=PREVIEW_NONE,
                 diff_count=0,
                 diff_map=diff_u8,
+                expected_cells=selected_cells,
             )
 
         if visible_mask is None:
@@ -359,6 +541,8 @@ class PreviewTracker:
                 vis_mask = ~self.wall_mask
         else:
             vis_mask = visible_mask.astype(bool)
+
+        diff_anomalous = (selected_cells > 0) and (n_diff > max_healthy_diff_cells(selected_cells))
 
         # Fast path: global visible-masked IoU over the entire diff_map
         best_rank, best_iou, best_r0, best_c0, best_slot, best_rot, best_inter = (
@@ -382,12 +566,41 @@ class PreviewTracker:
                 best_iou=best_iou,
                 diff_count=n_diff,
                 diff_map=diff_u8,
+                matched_mask=_build_matched_footprint_mask(
+                    hand, best_slot, best_rot, int(best_r0), int(best_c0)
+                ),
+                expected_cells=selected_cells,
+                diff_anomalous=diff_anomalous,
+            )
+
+        # Card cell-count anomaly guard: if diff_map exploded far beyond the selected card's
+        # cell count (e.g. 68 dimmed board tiles for a 5-cell card), never search raw connected
+        # components — an accidental K-cell island of dimmed tiles could produce a false IoU=1.0!
+        if diff_anomalous:
+            return PreviewTrackResult(
+                preview_row=PREVIEW_NONE,
+                preview_col=PREVIEW_NONE,
+                matched_slot=best_slot,
+                matched_rotation=best_rot,
+                best_iou=best_iou,
+                diff_count=n_diff,
+                diff_map=diff_u8,
+                expected_cells=selected_cells,
+                diff_anomalous=True,
             )
 
         # Fallback: isolate spatially coherent clusters so distant burning-special flickers
         # or edge UI changes never corrupt IoU of a clean card preview elsewhere on the board.
         # Try exact 8-connected components first (avoids bridging 2-row gaps to nearby flame
         # spillover), then 3x3-dilated components for sparse cards with 1-cell internal gaps.
+        max_cluster_cells = (
+            max_healthy_diff_cells(selected_cells) if selected_cells > 0 else BOARD_MAX_SIZE * BOARD_MAX_SIZE
+        )
+        min_cluster_cells = (
+            max(min_inter_cells, int(np.ceil(min_vis_ratio * selected_cells * self.cfg.preview_iou_threshold)))
+            if selected_cells > 0
+            else min_inter_cells
+        )
         for use_dilate in (False, True):
             comp_src = (
                 cv2.dilate(diff_u8, np.ones((3, 3), dtype=np.uint8)) if use_dilate else diff_u8
@@ -405,7 +618,8 @@ class PreviewTracker:
 
             for lbl in range(1, n_labels):
                 cluster = ((labels == lbl) & (diff_u8 != 0)).astype(np.uint8)
-                if not np.any(cluster):
+                c_size = int(cluster.sum())
+                if c_size < min_cluster_cells or c_size > max_cluster_cells:
                     continue
                 rk, iou, r0, c0, sl, rt, inter = self._match_single_diff_map(
                     cluster,
@@ -436,6 +650,11 @@ class PreviewTracker:
                     best_iou=c_best_iou,
                     diff_count=n_diff,
                     diff_map=diff_u8,
+                    matched_mask=_build_matched_footprint_mask(
+                        hand, c_best_slot, c_best_rot, int(c_best_r0), int(c_best_c0)
+                    ),
+                    expected_cells=selected_cells,
+                    diff_anomalous=False,
                 )
 
         return PreviewTrackResult(
@@ -446,6 +665,100 @@ class PreviewTracker:
             best_iou=best_iou,
             diff_count=n_diff,
             diff_map=diff_u8,
+            expected_cells=selected_cells,
+            diff_anomalous=False,
+        )
+
+    def _match_unique_full_recall(
+        self,
+        diff_u8: np.ndarray,
+        vis_mask: np.ndarray,
+        hand: List[HandCardInfo],
+        target_slot: int,
+        target_rotation: Optional[int] = None,
+    ) -> Optional[PreviewTrackResult]:
+        """Exact-shape full-recall recovery when 1..3 stray cells touch a known >=3-cell card.
+
+        If a few stray flame/edge cells touch the selected card's preview (dropping binary IoU
+        slightly below 0.75, e.g. 5/7 = 0.714), checks whether the selected card's exact shape
+        fits inside `diff_u8` with 100% recall of all visible card cells AND a strictly unique
+        board footprint (rejects immediately if >=2 distinct placements fit).
+        """
+        if target_slot < 0 or target_slot >= len(hand) or not hand[target_slot].valid:
+            return None
+        card = hand[target_slot]
+        base_mask = (card.grid != int(CardCell.EMPTY)).astype(np.uint8)
+        card_cells = int(base_mask.sum())
+        n_diff = int(diff_u8.sum())
+        max_extra = min(3, card_cells - 1)
+        if card_cells < 3 or n_diff < card_cells - 1 or n_diff > card_cells + max_extra:
+            return None
+
+        padded = np.zeros((_PADDED_SIZE, _PADDED_SIZE), dtype=np.float32)
+        padded[_PAD : _PAD + BOARD_MAX_SIZE, _PAD : _PAD + BOARD_MAX_SIZE] = diff_u8
+        padded_vis = np.zeros((_PADDED_SIZE, _PADDED_SIZE), dtype=np.float32)
+        padded_vis[_PAD : _PAD + BOARD_MAX_SIZE, _PAD : _PAD + BOARD_MAX_SIZE] = vis_mask.astype(
+            np.float32
+        )
+
+        min_vis = max(3.0, float(int(np.ceil(0.80 * card_cells))), float(card_cells - 1))
+        rots_to_check = [target_rotation] if target_rotation is not None else range(4)
+        footprints: dict[frozenset[Tuple[int, int]], Tuple[int, int, int, float]] = {}
+
+        for rot in rots_to_check:
+            rot_mask = np.rot90(base_mask, k=-rot)
+            nz_r, nz_c = np.nonzero(rot_mask)
+            min_r, max_r = int(nz_r.min()), int(nz_r.max())
+            min_c, max_c = int(nz_c.min()), int(nz_c.max())
+
+            iy_min = max(-_PAD, -max_r) + _PAD
+            iy_max = min(BOARD_MAX_SIZE - 1, BOARD_MAX_SIZE - 1 - min_r) + _PAD
+            ix_min = max(-_PAD, -max_c) + _PAD
+            ix_max = min(BOARD_MAX_SIZE - 1, BOARD_MAX_SIZE - 1 - min_c) + _PAD
+
+            tmpl = rot_mask.astype(np.float32)
+            corr = cv2.matchTemplate(padded, tmpl, cv2.TM_CCORR)[iy_min : iy_max + 1, ix_min : ix_max + 1]
+            vis_corr = cv2.matchTemplate(padded_vis, tmpl, cv2.TM_CCORR)[
+                iy_min : iy_max + 1, ix_min : ix_max + 1
+            ]
+            if corr.size == 0:
+                continue
+
+            full_hit = (vis_corr >= min_vis - 1e-4) & (corr >= vis_corr - 1e-4)
+            if not np.any(full_hit):
+                continue
+
+            ty, tx = np.nonzero(full_hit)
+            for r_off, c_off in zip(ty, tx):
+                cand_r0 = (iy_min + int(r_off)) - _PAD
+                cand_c0 = (ix_min + int(c_off)) - _PAD
+                fp = frozenset(
+                    (cand_r0 + int(dr), cand_c0 + int(dc)) for dr, dc in zip(nz_r, nz_c)
+                )
+                inter_val = float(corr[r_off, c_off])
+                vis_val = float(vis_corr[r_off, c_off])
+                iou_val = inter_val / max(1.0, vis_val + float(n_diff) - inter_val)
+                if fp not in footprints:
+                    footprints[fp] = (cand_r0, cand_c0, int(rot), iou_val)
+                    if len(footprints) > 1:
+                        return None
+
+        if len(footprints) != 1:
+            return None
+
+        r0, c0, rot, iou_val = next(iter(footprints.values()))
+        return PreviewTrackResult(
+            preview_row=int(r0),
+            preview_col=int(c0),
+            matched_slot=int(target_slot),
+            matched_rotation=int(rot),
+            best_iou=float(iou_val),
+            diff_count=n_diff,
+            diff_map=diff_u8,
+            matched_mask=_build_matched_footprint_mask(hand, int(target_slot), int(rot), int(r0), int(c0)),
+            expected_cells=card_cells,
+            diff_anomalous=False,
+            recovery_mode="full_recall",
         )
 
     def track(
@@ -461,10 +774,31 @@ class PreviewTracker:
         clean_board_std: Optional[np.ndarray] = None,
         texture_std_threshold: float = _DEFAULT_TEXTURE_STD_THRESHOLD,
     ) -> PreviewTrackResult:
-        """Compute diff_map from Lab + texture std boards (including UI-safe wall halo) and locate anchor."""
-        if clean_board_lab is None:
-            return PreviewTrackResult(preview_row=PREVIEW_NONE, preview_col=PREVIEW_NONE)
+        """Compute diff_map and locate preview anchor with selected-card count & shape guards.
 
+        Pipeline:
+          1. Standard Lab + texture diff_map -> matchTemplate + IoU (with selected-card cell-count
+             anomaly guard that blocks raw connected-component false matches on polluted boards).
+          2. Dimming-adapted reference recovery: if diff_count is anomalous/excessive and normal
+             tiles uniformly shifted (missing or mid-fade clean_special_board_lab), adapt MY_NORMAL
+             & ENEMY_NORMAL references per class and re-track.
+          3. High-texture card-shape recovery: for a known selected card, extract high-texture
+             striped/dotted preview cells (`build_texture_diff_map`), verify cell count, and
+             resolve uniquely against the selected card's fixed shape.
+          4. Unique full-recall exact-shape fit when 1..3 stray cells touch a known >=3-cell card.
+          5. Selected-card flame-occlusion unique-anchor recovery over burning special tiles.
+        """
+        selected_cells = _selected_card_cell_count(hand, target_slot)
+        if clean_board_lab is None:
+            return PreviewTrackResult(
+                preview_row=PREVIEW_NONE,
+                preview_col=PREVIEW_NONE,
+                expected_cells=selected_cells,
+            )
+
+        spec_thresh = max(self.cfg.special_diff_threshold, _MIN_LIVE_SPECIAL_DIFF_THRESHOLD)
+
+        # Stage 1: Standard Lab + texture diff
         diff_map = build_diff_map(
             current_board_lab=current_board_lab,
             clean_board_lab=clean_board_lab,
@@ -472,9 +806,7 @@ class PreviewTracker:
             clean_board_cells=clean_board_cells,
             persistent_special=persistent_special,
             diff_threshold=self.cfg.diff_threshold,
-            special_diff_threshold=max(
-                self.cfg.special_diff_threshold, _MIN_LIVE_SPECIAL_DIFF_THRESHOLD
-            ),
+            special_diff_threshold=spec_thresh,
             track_mask=self.track_mask,
             current_board_std=current_board_std,
             clean_board_std=clean_board_std,
@@ -490,25 +822,148 @@ class PreviewTracker:
         if res.preview_row != PREVIEW_NONE:
             return res
 
-        # Selected-card flame-occlusion fallback: when the selected card is known and part of
-        # its fixed footprint sits on a burning-special suppressed tile (special_mask | above_special),
-        # treat unlit flame-suppressed cells as occluded and resolve uniquely if >= 60% of the
-        # selected card (>= 2 cells for multi-cell cards) matches cleanly elsewhere.
+        active_diff_map = diff_map
+        active_res = res
+
+        # Stage 2: Automatic dimming-adapted reference recovery (handles missing or mid-fade
+        # clean_special_board_lab when MY_NORMAL / ENEMY_NORMAL tiles uniformly dim by -50..-90L)
+        if clean_board_cells is not None and (
+            active_res.diff_anomalous
+            or active_res.diff_count > max(selected_cells + 4, 10)
+        ):
+            adapted_lab = adapt_dimmed_reference(
+                current_board_lab=current_board_lab,
+                clean_board_lab=clean_board_lab,
+                clean_board_cells=clean_board_cells,
+                wall_mask=self.wall_mask,
+                persistent_special=persistent_special,
+                current_board_std=current_board_std,
+                clean_board_std=clean_board_std,
+                texture_std_threshold=texture_std_threshold,
+            )
+            if adapted_lab is not None:
+                diff_adapt = build_diff_map(
+                    current_board_lab=current_board_lab,
+                    clean_board_lab=adapted_lab,
+                    wall_mask=self.wall_mask,
+                    clean_board_cells=clean_board_cells,
+                    persistent_special=persistent_special,
+                    diff_threshold=self.cfg.diff_threshold,
+                    special_diff_threshold=spec_thresh,
+                    track_mask=self.track_mask,
+                    current_board_std=current_board_std,
+                    clean_board_std=clean_board_std,
+                    texture_std_threshold=texture_std_threshold,
+                )
+                if int(diff_adapt.sum()) < active_res.diff_count:
+                    res_adapt = self.track_from_diff_map(
+                        diff_map=diff_adapt,
+                        hand=hand,
+                        target_slot=target_slot,
+                        target_rotation=target_rotation,
+                        visible_mask=self.track_mask,
+                    )
+                    if res_adapt.preview_row != PREVIEW_NONE:
+                        res_adapt.recovery_mode = "dim_adapted"
+                        return res_adapt
+                    active_diff_map = diff_adapt
+                    active_res = res_adapt
+
+        # Stage 3: High-texture card-shape constrained recovery (immune to any global color/Lab
+        # reference drift, since every live preview cell is striped/dotted while board tiles are flat)
         if (
             target_slot is not None
-            and 0 <= target_slot < len(hand)
-            and hand[target_slot].valid
+            and selected_cells > 0
+            and current_board_std is not None
+        ):
+            tex_diff = build_texture_diff_map(
+                current_board_std=current_board_std,
+                clean_board_std=clean_board_std,
+                wall_mask=self.wall_mask,
+                track_mask=self.track_mask,
+                clean_board_cells=clean_board_cells,
+                persistent_special=persistent_special,
+            )
+            tex_cnt = int(tex_diff.sum())
+            if 0 < tex_cnt <= max_healthy_diff_cells(selected_cells):
+                res_tex = self.track_from_diff_map(
+                    diff_map=tex_diff,
+                    hand=hand,
+                    target_slot=target_slot,
+                    target_rotation=target_rotation,
+                    visible_mask=self.track_mask,
+                    require_unique_footprint=True,
+                )
+                if res_tex.preview_row != PREVIEW_NONE:
+                    res_tex.recovery_mode = "texture_shape"
+                    return res_tex
+
+                if selected_cells >= 3:
+                    res_tex_fit = self._match_unique_full_recall(
+                        diff_u8=tex_diff,
+                        vis_mask=self.track_mask,
+                        hand=hand,
+                        target_slot=target_slot,
+                        target_rotation=target_rotation,
+                    )
+                    if res_tex_fit is not None and res_tex_fit.preview_row != PREVIEW_NONE:
+                        res_tex_fit.recovery_mode = "texture_shape"
+                        return res_tex_fit
+
+                if clean_board_cells is not None or persistent_special is not None:
+                    flame_suppressed = _build_flame_suppressed_mask(
+                        clean_board_cells, persistent_special
+                    ) & (~self.wall_mask)
+                    tex_flame_occ = flame_suppressed & (tex_diff == 0)
+                    if np.any(tex_flame_occ):
+                        min_inter = 2 if selected_cells >= 2 else 1
+                        res_tex_occ = self.track_from_diff_map(
+                            diff_map=tex_diff,
+                            hand=hand,
+                            target_slot=target_slot,
+                            target_rotation=target_rotation,
+                            visible_mask=self.track_mask & (~tex_flame_occ),
+                            min_vis_ratio=0.60,
+                            min_inter_cells=min_inter,
+                            require_unique_footprint=True,
+                        )
+                        if res_tex_occ.preview_row != PREVIEW_NONE:
+                            res_tex_occ.recovery_mode = "texture_shape"
+                            return res_tex_occ
+
+        # Stage 4: Exact-shape unique full-recall fit when 1..3 stray cells touch a known >=3-cell card
+        if (
+            target_slot is not None
+            and selected_cells >= 3
+            and not active_res.diff_anomalous
+        ):
+            res_fit = self._match_unique_full_recall(
+                diff_u8=active_diff_map,
+                vis_mask=self.track_mask,
+                hand=hand,
+                target_slot=target_slot,
+                target_rotation=target_rotation,
+            )
+            if res_fit is not None and res_fit.preview_row != PREVIEW_NONE:
+                return res_fit
+
+        # Stage 5: Selected-card flame-occlusion fallback: when the selected card is known and
+        # part of its fixed footprint sits on a burning-special suppressed tile, treat unlit
+        # flame-suppressed cells as occluded and resolve uniquely if >= 60% matches cleanly.
+        if (
+            target_slot is not None
+            and selected_cells > 0
+            and not active_res.diff_anomalous
             and (clean_board_cells is not None or persistent_special is not None)
         ):
             flame_suppressed = _build_flame_suppressed_mask(
                 clean_board_cells, persistent_special
             ) & (~self.wall_mask)
-            flame_occluded = flame_suppressed & (diff_map == 0)
+            flame_occluded = flame_suppressed & (active_diff_map == 0)
             if np.any(flame_occluded):
-                card_cells = int(np.count_nonzero(hand[target_slot].grid != int(CardCell.EMPTY)))
-                min_inter = 2 if card_cells >= 2 else 1
+                min_inter = 2 if selected_cells >= 2 else 1
                 res_occ = self.track_from_diff_map(
-                    diff_map=diff_map,
+                    diff_map=active_diff_map,
                     hand=hand,
                     target_slot=target_slot,
                     target_rotation=target_rotation,
@@ -518,6 +973,7 @@ class PreviewTracker:
                     require_unique_footprint=True,
                 )
                 if res_occ.preview_row != PREVIEW_NONE:
+                    res_occ.recovery_mode = "flame_occluded"
                     return res_occ
 
-        return res
+        return active_res
