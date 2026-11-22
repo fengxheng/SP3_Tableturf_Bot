@@ -136,6 +136,9 @@ class BoardConfig:
     special_latch_frames_above_special: int = 15
     # Max NEW persistent_special latches per team per turn (1 card = 1 special cell)
     max_new_specials_per_turn: int = 1
+    # Inconsistent-frame streak needed to clear a special that survived a turn boundary or sits
+    # above a lit special (specials can never be overwritten; flame bursts last 2~4 frames)
+    persistent_special_clear_frames: int = 45
     # Preview diff thresholds (Lab Euclidean distance against clean_board)
     diff_threshold: float = 22.0
     special_diff_threshold: float = 42.0
@@ -205,6 +208,7 @@ class MapConfig:
                 b_raw.get("special_latch_frames_above_special", 15)
             ),
             max_new_specials_per_turn=int(b_raw.get("max_new_specials_per_turn", 1)),
+            persistent_special_clear_frames=int(b_raw.get("persistent_special_clear_frames", 45)),
             diff_threshold=float(b_raw.get("diff_threshold", 22.0)),
             special_diff_threshold=float(b_raw.get("special_diff_threshold", 42.0)),
             preview_iou_threshold=float(b_raw.get("preview_iou_threshold", 0.75)),

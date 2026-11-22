@@ -384,6 +384,63 @@ def test_hand_detector_latch_cursor_sp_and_special() -> None:
     assert det.detect_cursor_slot(blank) == CURSOR_UNKNOWN
 
 
+def test_hand_detector_dimmed_unplayable_cards() -> None:
+    """Dimmed hand cards (~0.53x brightness when unplayable normally) must preserve exact
+    normal/special cell geometry and SP cost instead of dropping the orange special cell
+    (snap_20261122_155713 regression)."""
+    cfg = create_default_config()
+    det = HandDetector(cfg)
+
+    cards = [HandCardInfo() for _ in range(4)]
+    # Slot 0: normal 8-cell T-bar (7 normal + 1 protruding special, sp_cost=3)
+    cards[0].valid = 1
+    cards[0].sp_cost = 3
+    cards[0].grid[3, 0:7] = int(CardCell.NORMAL)
+    cards[0].grid[4, 2] = int(CardCell.SPECIAL)
+    cards[0].cell_count = 8
+    # Slot 1: bright playable card (control)
+    cards[1].valid = 1
+    cards[1].sp_cost = 2
+    cards[1].grid[2, 2:5] = int(CardCell.NORMAL)
+    cards[1].grid[3, 2] = int(CardCell.SPECIAL)
+    cards[1].cell_count = 4
+    # Slot 2: 1-cell all-special dimmed card (edge case: no yellow cells at all)
+    cards[2].valid = 1
+    cards[2].sp_cost = 1
+    cards[2].grid[3, 3] = int(CardCell.SPECIAL)
+    cards[2].cell_count = 1
+    # Slot 3: larger dimmed card (14 cells, sp_cost=5)
+    cards[3].valid = 1
+    cards[3].sp_cost = 5
+    cards[3].grid[2:5, 1:5] = int(CardCell.NORMAL)
+    cards[3].grid[5, 1:3] = int(CardCell.NORMAL)
+    cards[3].grid[2, 2] = int(CardCell.SPECIAL)
+    cards[3].cell_count = 14
+
+    frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    _draw_synthetic_hand(frame, cfg, cards, cursor_slot=0, my_sp=2, special_active=False)
+
+    # Dim slots 0, 2, 3 by 0.53x (simulating Splatoon 3's unplayable-card dimming overlay)
+    for idx in (0, 2, 3):
+        slot = cfg.hand.slots[idx]
+        ox, oy = slot.grid_origin_xy
+        sx, sy = slot.grid_step_xy
+        x0 = max(0, int(ox - sx))
+        y0 = max(0, int(oy - sy))
+        x1 = min(1920, int(ox + 8 * sx + sx))
+        y1 = min(1080, int(slot.sp_origin_xy[1] + 15))
+        frame[y0:y1, x0:x1] = np.clip(
+            np.rint(frame[y0:y1, x0:x1].astype(np.float32) * 0.53), 0, 255
+        ).astype(np.uint8)
+
+    sampled = det.sample_all_hand_cards(frame)
+    for i in range(4):
+        assert sampled[i].valid == 1
+        assert sampled[i].cell_count == cards[i].cell_count
+        assert sampled[i].sp_cost == cards[i].sp_cost
+        assert np.array_equal(sampled[i].grid, cards[i].grid)
+
+
 # ---------------------------------------------------------------------------
 # 5. Board persistent_special Lifecycle Tests (V2-02 §4.2)
 # ---------------------------------------------------------------------------
@@ -418,20 +475,43 @@ def test_persistent_special_lifecycle_rules() -> None:
     # Rule 3 (Pulse immunity): (10, 12) flickers to MY_NORMAL color -> must stay MY_SPECIAL
     b_pulse = b1.copy()
     b_pulse[10, 12] = int(BoardCell.MY_NORMAL)
-    res_pulse = det.update(_make_board_frame(b_pulse), phase=GamePhase.TURN_HAND, turn_left=9)
+    res_pulse = det.update(_make_board_frame(b_pulse), phase=GamePhase.TURN_HAND, turn_left=10)
     assert res_pulse.board[10, 12] == int(BoardCell.MY_SPECIAL)
 
-    # Rule 2 (Collision-to-wall clear): (15, 12) turns dark gray CELL_WALL for 3 consecutive frames
+    # Rule 2 (Collision-to-wall clear, same turn the special was latched): (15, 12) turns
+    # dark gray CELL_WALL for 3 consecutive frames
     b_wall = b1.copy()
     b_wall[15, 12] = int(BoardCell.WALL)
     f_wall = _make_board_frame(b_wall)
-    det.update(f_wall, phase=GamePhase.TURN_HAND, turn_left=8)
+    det.update(f_wall, phase=GamePhase.TURN_HAND, turn_left=10)
     assert det.persistent_special[15, 12] == int(BoardCell.ENEMY_SPECIAL)  # 1st frame
-    det.update(f_wall, phase=GamePhase.TURN_HAND, turn_left=8)
+    det.update(f_wall, phase=GamePhase.TURN_HAND, turn_left=10)
     assert det.persistent_special[15, 12] == int(BoardCell.ENEMY_SPECIAL)  # 2nd frame
-    res_clr = det.update(f_wall, phase=GamePhase.TURN_HAND, turn_left=8)
+    res_clr = det.update(f_wall, phase=GamePhase.TURN_HAND, turn_left=10)
     assert det.persistent_special[15, 12] == 0                             # 3rd frame -> cleared!
     assert res_clr.board[15, 12] == int(BoardCell.WALL)
+
+    # Established special (survived a turn boundary) can never be overwritten: short
+    # inconsistent bursts (flame peaks) never clear it, only a long uninterrupted streak does.
+    b_wall10 = b1.copy()
+    b_wall10[15, 12] = int(BoardCell.WALL)
+    for _ in range(3):
+        det.update(_make_board_frame(b_wall10), phase=GamePhase.TURN_HAND, turn_left=9)
+    assert det.prev_turn_board is not None
+    assert det.prev_turn_board[10, 12] == int(BoardCell.MY_SPECIAL)
+    b_burst = b_wall10.copy()
+    b_burst[10, 12] = int(BoardCell.ENEMY_NORMAL)
+    f_burst = _make_board_frame(b_burst)
+    f_ok = _make_board_frame(b_wall10)
+    for _ in range(5):
+        for _ in range(4):
+            res_b = det.update(f_burst, phase=GamePhase.TURN_HAND, turn_left=9)
+            assert res_b.board[10, 12] == int(BoardCell.MY_SPECIAL)
+        det.update(f_ok, phase=GamePhase.TURN_HAND, turn_left=9)
+    assert det.persistent_special[10, 12] == int(BoardCell.MY_SPECIAL)
+    for _ in range(int(cfg.board.persistent_special_clear_frames)):
+        det.update(f_burst, phase=GamePhase.TURN_HAND, turn_left=9)
+    assert det.persistent_special[10, 12] == 0
 
     # Rule 1 (Match boundary clear): PHASE_MULLIGAN or turn_left == 12 clears remaining latch
     det.update(_make_board_frame(base), phase=GamePhase.MULLIGAN, turn_left=0)
@@ -453,7 +533,8 @@ def test_persistent_special_lifecycle_rules() -> None:
         det.update(f_dim, phase=GamePhase.TURN_HAND, turn_left=5)
     assert np.all(det.persistent_special == 0)
 
-    # Same-team consistency: MY_SPECIAL overwritten by ENEMY_NORMAL clears after 3 frames
+    # Same-team consistency (same turn the special was latched, i.e. a false latch):
+    # MY_SPECIAL read as ENEMY_NORMAL clears after 3 frames
     for _ in range(3):
         det.update(f_b1, phase=GamePhase.TURN_HAND, turn_left=5)
     assert det.persistent_special[10, 12] == int(BoardCell.MY_SPECIAL)
@@ -461,7 +542,7 @@ def test_persistent_special_lifecycle_rules() -> None:
     b_over[10, 12] = int(BoardCell.ENEMY_NORMAL)
     f_over = _make_board_frame(b_over)
     for _ in range(3):
-        det.update(f_over, phase=GamePhase.TURN_HAND, turn_left=4)
+        det.update(f_over, phase=GamePhase.TURN_HAND, turn_left=5)
     assert det.persistent_special[10, 12] == 0
 
     # Leaky-integrator debounce: sparse 1-frame glitches separated by normal frames never latch
@@ -522,12 +603,31 @@ def test_flame_immune_top_edge_and_bevel_rim_classification() -> None:
     cx, cy = int(round(det.grid_xs[15, 14])), int(round(det.grid_ys[15, 14]))
     cv2.rectangle(frame, (cx - int(0.4 * sx), cy - 2), (cx + int(0.4 * sx), cy + int(0.4 * sy)), (240, 240, 240), -1)
 
+    # 5) Narrow center orange flame tongue hitting T(0, -0.35) of a silver collision wall (8, 13)
+    #    while its side rims ML & MR remain WALL (snap_20261122_161528 regression)
+    cx, cy = int(round(det.grid_xs[8, 13])), int(round(det.grid_ys[8, 13]))
+    cv2.rectangle(frame, (cx - 4, cy - int(0.4 * sy)), (cx + 4, cy + 4), bgr["my_special"], -1)
+    #    Also test a yellow flame tip hitting T on another collision wall (7, 13)
+    base[7, 13] = int(BoardCell.WALL)
+    cx7, cy7 = int(round(det.grid_xs[7, 13])), int(round(det.grid_ys[7, 13]))
+    hx, hy = max(4, int(sx * 0.4)), max(4, int(sy * 0.4))
+    cv2.rectangle(frame, (cx7 - hx, cy7 - hy), (cx7 + hx, cy7 + hy), bgr["wall"], -1)
+    cv2.rectangle(frame, (cx7 - 4, cy7 - int(0.4 * sy)), (cx7 + 4, cy7 + 4), bgr["my_normal"], -1)
+
+    # 6) Narrow center cyan flame tongue hitting T(0, -0.35) of a blue tile (15, 14)
+    cx, cy = int(round(det.grid_xs[15, 14])), int(round(det.grid_ys[15, 14]))
+    cv2.rectangle(frame, (cx - 4, cy - int(0.4 * sy)), (cx + 4, cy - 2), bgr["enemy_special"], -1)
+    # Keep ML/MR blue on (15, 14)
+    cv2.rectangle(frame, (cx - hx, cy - 2), (cx - 5, cy + 4), bgr["enemy_normal"], -1)
+    cv2.rectangle(frame, (cx + 5, cy - 2), (cx + hx, cy + 4), bgr["enemy_normal"], -1)
+
     pred = det.classify_raw(det.sample_board_lab(frame), frame_bgr=frame)
     assert pred[12, 12] == int(BoardCell.MY_SPECIAL)
     assert pred[11, 12] == int(BoardCell.ENEMY_NORMAL)
     assert pred[16, 14] == int(BoardCell.ENEMY_SPECIAL)
     assert pred[15, 14] == int(BoardCell.ENEMY_NORMAL)
     assert pred[8, 13] == int(BoardCell.WALL)
+    assert pred[7, 13] == int(BoardCell.WALL)
 
 
 def test_flame_spillover_above_special_never_latches_or_displays() -> None:
@@ -622,6 +722,115 @@ def test_flame_spillover_above_special_never_latches_or_displays() -> None:
         det2.update(f_flk2, phase=GamePhase.TURN_HAND, turn_left=6)
     assert det2.persistent_special[13, 15] == my_sp
     _ = en_sp
+
+
+def test_enemy_special_above_my_lit_special_survives_flame_bursts() -> None:
+    """Live regression (snap_20261122_153436/153439): an ENEMY_SPECIAL sitting directly above
+    my lit MY_SPECIAL periodically reads W/MS/MN/MS for 4 frames every ~25 frames (my orange
+    flame + white peak). It must stay latched and displayed as ENEMY_SPECIAL in every frame."""
+    cfg = create_default_config()
+    det = BoardDetector(cfg)
+    wall = cfg.wall_mask_array()
+    my_sp, en_sp = int(BoardCell.MY_SPECIAL), int(BoardCell.ENEMY_SPECIAL)
+
+    def _frame(cells: np.ndarray) -> np.ndarray:
+        f = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        _draw_synthetic_board(f, cfg, cells)
+        return f
+
+    base = np.full((27, 27), int(BoardCell.EMPTY), dtype=np.uint8)
+    base[wall] = int(BoardCell.WALL)
+    base[12, 12] = my_sp
+    base[11, 12] = en_sp
+    f_base = _frame(base)
+    burst_vals = (int(BoardCell.WALL), my_sp, int(BoardCell.MY_NORMAL), my_sp)
+    f_burst = []
+    for v in burst_vals:
+        b = base.copy()
+        b[11, 12] = v
+        f_burst.append(_frame(b))
+
+    # Turn 6: both specials placed (unlit) -> latched
+    for _ in range(20):
+        det.update(f_base, phase=GamePhase.TURN_HAND, turn_left=6)
+    assert det.persistent_special[11, 12] == en_sp
+    assert det.persistent_special[12, 12] == my_sp
+
+    # Turns 5 & 4: both lit -> periodic 4-frame bursts over the enemy special
+    for turn in (5, 4):
+        for _ in range(4):
+            for fb in f_burst:
+                res = det.update(fb, phase=GamePhase.TURN_HAND, turn_left=turn)
+                assert res.board[11, 12] == en_sp
+            for _ in range(21):
+                res = det.update(f_base, phase=GamePhase.TURN_HAND, turn_left=turn)
+                assert res.board[11, 12] == en_sp
+                assert res.board[12, 12] == my_sp
+        assert det.persistent_special[11, 12] == en_sp
+
+    # Even if it was never latched (e.g. vision started mid-match during a synchronized 3-cell
+    # burst cycle where (10,12) ENEMY_NORMAL above (11,12) ENEMY_SPECIAL reads 3 consecutive
+    # ENEMY_SPECIAL frames while (11,12) dips to MY_NORMAL before latching), (11,12) latches
+    # cleanly and (10,12) NEVER falsely latches as ENEMY_SPECIAL.
+    en_n = int(BoardCell.ENEMY_NORMAL)
+    base3 = base.copy()
+    base3[10, 12] = en_n
+    f_base3 = _frame(base3)
+    # Synchronized burst: (11,12) = W, MS, MN, MN, MS; (10,12) = W, ES, ES, ES, W
+    sync_pairs = (
+        (int(BoardCell.WALL), int(BoardCell.WALL)),
+        (my_sp, en_sp),
+        (int(BoardCell.MY_NORMAL), en_sp),
+        (int(BoardCell.MY_NORMAL), en_sp),
+        (my_sp, int(BoardCell.WALL)),
+    )
+    f_sync = []
+    for v11, v10 in sync_pairs:
+        b = base3.copy()
+        b[11, 12] = v11
+        b[10, 12] = v10
+        f_sync.append(_frame(b))
+
+    det2 = BoardDetector(cfg)
+    seen11, seen10 = [], []
+    # Prime 5 normal frames so (11,12) is seen before the first burst (not yet latched)
+    for _ in range(5):
+        r = det2.update(f_base3, phase=GamePhase.TURN_HAND, turn_left=4)
+        seen11.append(int(r.board[11, 12]))
+        seen10.append(int(r.board[10, 12]))
+    for _ in range(6):
+        for fb in f_sync:
+            r = det2.update(fb, phase=GamePhase.TURN_HAND, turn_left=4)
+            seen11.append(int(r.board[11, 12]))
+            seen10.append(int(r.board[10, 12]))
+        for _ in range(21):
+            r = det2.update(f_base3, phase=GamePhase.TURN_HAND, turn_left=4)
+            seen11.append(int(r.board[11, 12]))
+            seen10.append(int(r.board[10, 12]))
+    assert det2.persistent_special[12, 12] == my_sp
+    assert det2.persistent_special[11, 12] == en_sp
+    assert det2.persistent_special[10, 12] == 0
+    assert all(v == en_sp for v in seen11[-60:])
+    assert all(v == en_n for v in seen10[-60:])
+
+    # A real permanent collision wall directly above a lit special breaks through flame_wall
+    # hold after >= 6 consecutive WALL frames instead of being masked forever.
+    wall_above = base3.copy()
+    wall_above[10, 12] = int(BoardCell.WALL)
+    f_wall_above = _frame(wall_above)
+    for i in range(5):
+        res_w = det2.update(f_wall_above, phase=GamePhase.TURN_HAND, turn_left=4)
+        assert res_w.board[10, 12] == en_n
+    res_w6 = det2.update(f_wall_above, phase=GamePhase.TURN_HAND, turn_left=4)
+    assert res_w6.board[10, 12] == int(BoardCell.WALL)
+
+    # Once (10,12) is observed as a collision WALL, an unlatched MY_SPECIAL flame flicker
+    # over it must display WALL (not MY_NORMAL) and never latch (snap_20261122_161528).
+    wall_flk = wall_above.copy()
+    wall_flk[10, 12] = my_sp
+    res_wf = det2.update(_frame(wall_flk), phase=GamePhase.TURN_HAND, turn_left=4)
+    assert res_wf.board[10, 12] == int(BoardCell.WALL)
+    assert det2.persistent_special[10, 12] == 0
 
 
 # ---------------------------------------------------------------------------

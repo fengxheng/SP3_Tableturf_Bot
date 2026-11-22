@@ -86,6 +86,20 @@ class BoardDetector:
         self._new_my_latched_this_turn: int = 0
         self._new_en_latched_this_turn: int = 0
         self._hide_unlatched_specials: bool = True
+        # Last directly-observed (non-held) displayed value per cell, source of the display hold
+        self._obs_board: np.ndarray = np.full(
+            (BOARD_MAX_SIZE, BOARD_MAX_SIZE), int(BoardCell.EMPTY), dtype=np.uint8
+        )
+        # Consecutive frames a non-static cell above a special reads WALL (distinguishes
+        # 1~2 frame white-peak flames from a permanent collision wall)
+        self._flame_wall_counts: np.ndarray = np.zeros(
+            (BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=np.uint8
+        )
+        # Short TTL remembering cells recently seen as special (even before latching), so a
+        # synchronized flame dip on (r+1, c) cannot briefly drop below_sp[r, c] to False.
+        self._recent_sp_ttl: np.ndarray = np.zeros(
+            (BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=np.uint8
+        )
 
     def _reset_turn_tracking(self) -> None:
         self.prev_turn_board = None
@@ -98,6 +112,9 @@ class BoardDetector:
         self._my_special_used_prev_turn = False
         self._new_my_latched_this_turn = 0
         self._new_en_latched_this_turn = 0
+        self._obs_board.fill(int(BoardCell.EMPTY))
+        self._flame_wall_counts.fill(0)
+        self._recent_sp_ttl.fill(0)
 
     def reset_match_state(self) -> None:
         """Force-clear persistent_special and clean board snapshot (V2-02 §4.2 rule 1)."""
@@ -209,6 +226,34 @@ class BoardDetector:
             c_ll = _cls_probe(-0.35, 0.25)
             c_lr = _cls_probe(0.35, 0.25)
 
+            # Reject narrow center flame tongues hitting T(0, -0.35) of a non-special tile
+            # (e.g. a collision WALL or normal tile directly above a lit special): a genuine
+            # special tile's left/right bevel rims ML & MR never both agree on a non-special class.
+            non_sp_rims = (c_ml == c_mr) & (
+                ~np.isin(c_ml, (int(BoardCell.MY_SPECIAL), int(BoardCell.ENEMY_SPECIAL)))
+            )
+            t_is_sp = np.isin(cls_ids, (int(BoardCell.MY_SPECIAL), int(BoardCell.ENEMY_SPECIAL)))
+            flame_tongue = (~self.wall_mask) & t_is_sp & non_sp_rims
+            cls_ids[flame_tongue] = c_ml[flame_tongue]
+
+            # Similarly, if a yellow flame tip hits T(0, -0.35) of a silver collision WALL,
+            # ML & MR and top corners TL & TR all preserve WALL (whereas a real MY_NORMAL tile
+            # has yellow top corners even when a cyan flame hits its side rims).
+            wall_yellow_tip = (
+                (~self.wall_mask)
+                & (cls_ids == int(BoardCell.MY_NORMAL))
+                & (c_ml == int(BoardCell.WALL))
+                & (c_mr == int(BoardCell.WALL))
+            )
+            if np.any(wall_yellow_tip):
+                c_tl = _cls_probe(-0.35, -0.35)
+                c_tr = _cls_probe(0.35, -0.35)
+                cls_ids[
+                    wall_yellow_tip
+                    & (c_tl == int(BoardCell.WALL))
+                    & (c_tr == int(BoardCell.WALL))
+                ] = int(BoardCell.WALL)
+
             ms_votes = (
                 (c_ml == int(BoardCell.MY_SPECIAL)).astype(np.uint8)
                 + (c_mr == int(BoardCell.MY_SPECIAL)).astype(np.uint8)
@@ -312,12 +357,30 @@ class BoardDetector:
         """(27, 27) bool: True where the cell directly below (r + 1, c) is a special tile.
 
         Lit special tiles emit flames that rise into the tile above, periodically painting
-        it orange (MY flame) / cyan-white (ENEMY flame) / white (flame peak).
+        it orange (MY flame) / cyan-white (ENEMY flame) / white (flame peak). Also remembers
+        recently observed unlatched specials via a short TTL so a synchronized flame dip on
+        (r + 1, c) cannot briefly lower the latch threshold of (r, c).
         """
-        sp = (
-            np.isin(raw_board, (int(BoardCell.MY_SPECIAL), int(BoardCell.ENEMY_SPECIAL)))
+        raw_my_sp = raw_board == int(BoardCell.MY_SPECIAL)
+        raw_en_sp = raw_board == int(BoardCell.ENEMY_SPECIAL)
+        my_ok = int(
+            np.count_nonzero(raw_my_sp & (self.persistent_special != int(BoardCell.MY_SPECIAL)))
+        ) < self._mass_guard_limit(np.isin(raw_board, _MY_TEAM_CELLS))
+        en_ok = int(
+            np.count_nonzero(raw_en_sp & (self.persistent_special != int(BoardCell.ENEMY_SPECIAL)))
+        ) < self._mass_guard_limit(np.isin(raw_board, _ENEMY_TEAM_CELLS))
+        is_sp_now = (
+            (raw_my_sp & my_ok)
+            | (raw_en_sp & en_ok)
             | (self.persistent_special != 0)
         )
+        ttl_reset = max(15, int(self.cfg.special_latch_frames_above_special))
+        self._recent_sp_ttl = np.where(
+            is_sp_now,
+            ttl_reset,
+            np.maximum(self._recent_sp_ttl.astype(np.int16) - 1, 0),
+        ).astype(np.uint8)
+        sp = is_sp_now | (self._recent_sp_ttl > 0)
         below = np.zeros_like(sp)
         below[:-1, :] = sp[1:, :]
         return below
@@ -373,14 +436,25 @@ class BoardDetector:
         latch_frames = max(1, int(self.cfg.special_latch_frames))
         latch_above = max(latch_frames, int(self.cfg.special_latch_frames_above_special))
         wall_clear_frames = max(1, int(self.cfg.wall_clear_frames))
-        last = self.last_clean_board
+        persist_clear_frames = max(wall_clear_frames, int(self.cfg.persistent_special_clear_frames))
+        # Last directly-observed (never hold-substituted) value per cell: prevents the display
+        # hold from feeding on its own output (e.g. a flame-tinted MY_NORMAL sticking forever)
+        last = self._obs_board
         last_is_team = np.isin(last, (my_n_v, my_sp_v, en_n_v, en_sp_v))
 
         below_sp = self._special_below_mask(raw_board)
 
         # C. White-peak flame over a previously coloured tile above a special: hold last value
+        # for brief streaks (< flame_wall_max frames), while letting a real permanent collision
+        # wall break through once it stays WALL continuously.
         raw_eff = raw_board.copy()
-        flame_wall = (raw_board == wall_v) & (~self.wall_mask) & below_sp & last_is_team
+        flame_wall_cand = (raw_board == wall_v) & (~self.wall_mask) & below_sp & last_is_team
+        self._flame_wall_counts[flame_wall_cand] = np.minimum(
+            self._flame_wall_counts[flame_wall_cand] + 1, 255
+        )
+        self._flame_wall_counts[~flame_wall_cand] = 0
+        flame_wall_max = max(wall_clear_frames * 2, 6)
+        flame_wall = flame_wall_cand & (self._flame_wall_counts < flame_wall_max)
         raw_eff[flame_wall] = last[flame_wall]
 
         is_my_sp = raw_eff == my_sp_v
@@ -434,7 +508,13 @@ class BoardDetector:
                 self._my_sp_confirm_counts[my_norm_only] - 1,
                 0,
             )
-            self._my_sp_confirm_counts[~is_my_team] = 0
+            # Leaving the team resets the counter, except above a lit special where periodic
+            # flame bursts (2~4 frames) only leak it (-2) so a real special still latches.
+            self._my_sp_confirm_counts[~is_my_team & ~below_sp] = 0
+            leak = ~is_my_team & below_sp
+            self._my_sp_confirm_counts[leak] = np.maximum(
+                self._my_sp_confirm_counts[leak].astype(np.int16) - 2, 0
+            ).astype(np.uint8)
             cand = (
                 (self._my_sp_confirm_counts >= thr)
                 & (self.persistent_special != my_sp_v)
@@ -460,7 +540,11 @@ class BoardDetector:
                 self._en_sp_confirm_counts[en_norm_only] - 1,
                 0,
             )
-            self._en_sp_confirm_counts[~is_en_team] = 0
+            self._en_sp_confirm_counts[~is_en_team & ~below_sp] = 0
+            leak = ~is_en_team & below_sp
+            self._en_sp_confirm_counts[leak] = np.maximum(
+                self._en_sp_confirm_counts[leak].astype(np.int16) - 2, 0
+            ).astype(np.uint8)
             cand = (
                 (self._en_sp_confirm_counts >= thr)
                 & (self.persistent_special != en_sp_v)
@@ -495,21 +579,39 @@ class BoardDetector:
             )
             self._wall_confirm_counts[~invalidated] = 0
 
-            cleared = invalidated & (self._wall_confirm_counts >= wall_clear_frames)
+            # Game rule: special tiles can never be overwritten (not even by Special Attacks),
+            # and collision-to-wall only happens on the turn the tile is placed. So a special
+            # that already existed at the previous turn boundary (or that sits in the flame
+            # path of a lit special below) is only cleared after a long, uninterrupted
+            # inconsistent streak -- 2~4 frame flame bursts (white peak / orange flame over an
+            # enemy special) can never un-latch it.
+            if prev is not None:
+                established = prev == self.persistent_special
+            else:
+                established = np.zeros_like(below_sp)
+            clear_thr = np.where(established | below_sp, persist_clear_frames, wall_clear_frames)
+            cleared = invalidated & (self._wall_confirm_counts >= clear_thr)
             self.persistent_special[cleared] = 0
             self._wall_confirm_counts[cleared] = 0
 
-            # Rule 3: Preserve latched special type while same-team chromatic (immune to pulse)
-            keep_mask = (self.persistent_special != 0) & still_consistent
+            # Rule 3: Display the latched special type for as long as it stays latched
+            # (immune to pulse / flame bursts while the clear counter is still running)
+            keep_mask = self.persistent_special != 0
             board[keep_mask] = self.persistent_special[keep_mask]
 
         # C. Display hold: an unlatched special reading (flame flicker / not yet confirmed) is
-        # shown as the last stable normal tile, or as the same-team normal tile otherwise.
+        # shown as the last directly-observed non-empty tile (MY_*, ENEMY_*, or collision WALL),
+        # falling back to the same-team normal tile only if the cell was previously EMPTY.
         if self._hide_unlatched_specials:
             unl = np.isin(board, (my_sp_v, en_sp_v)) & (~keep_mask)
             if np.any(unl):
                 team_normal = np.where(board == my_sp_v, my_n_v, en_n_v).astype(np.uint8)
-                hold = np.where(np.isin(last, (my_n_v, en_n_v)), last, team_normal)
+                hold = np.where(last != empty_v, last, team_normal)
                 board[unl] = hold[unl]
+        else:
+            unl = np.zeros_like(below_sp)
 
+        # Record directly-observed values only (held cells keep their previous observation)
+        observed = ~unl & ~flame_wall
+        self._obs_board[observed] = board[observed]
         return board

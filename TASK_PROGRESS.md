@@ -87,7 +87,7 @@ sp3/
   - 实现 CRC16-CCITT（查表法，`123456789 -> 0x29B1`）及 1016B `pack()` / `unpack()` 强校验
 - [x] **1.2 标定配置模型 (`platform/pc/vision/config.py`)**
   - 定义 `MapConfig` 数据结构与 `map_config_<name>.json` 读写
-  - 导出精标配置 `map_config_default.json`、`map_config_main_street.json` 与 `turn_templates.json`
+  - 导出精标配置 `map_config_default.json`、`map_config_main_street.json`、`map_config_thunder_point.json` 与 `turn_templates.json`
 - [x] **1.3 基础颜色采样与分类 (`platform/pc/vision/color_utils.py`)**
   - 向量化切片均值采样与 CIE Lab / HSV 转换
   - 6 态棋盘格与 3 态手牌格最近邻加权色差分类（手牌提高 L 权重抗立绘背景干扰）
@@ -196,3 +196,7 @@ sp3/
 | 2026-11-21 | Rules & Vision (实机打磨) | 核对 9 页官方规则并加固 `0-SP` 防护与模拟器大招优先级（`ae42d84`）；修复火焰闪烁跨帧锁存与 AI 每回合锁存防跳动（`a5a4a55`）；新增 Special 压暗双底盘预览对比消除上盘满屏绿框、校准碰撞银灰墙壁色卡 | `c687a26` |
 | 2026-11-21 | PC Vision (抗火焰分类) | 棋盘格子升级为「顶边主探针 `T(0,-0.35)` + 4 侧边倒角投票 (`ML/MR/LL/LR`)」全抗火焰多探针分类（根除火焰向上溢出污染上方黄/蓝格以及白焰峰值误判墙壁）+ 漏桶计数防抖（19/19 pytest + 9/9 CTest 全过，实机全帧 0 误报） | `ecdef53` → `0f090aa` |
 | 2026-11-21 | PC Vision (火焰上溢门控) | 修复燃烧 SP 格正上方格子周期性闪烁成 SP：A 上回合新涂色门控 + B 每回合每方 ≤1 个新 SP（取最靠下）+ C 下方为 SP 时 15 帧长窗口确认与未锁存读数显示保持；中途接入对局时放宽批量熔断（20/20 pytest，实机 2 段 15s/12s 采集输出棋盘 0 次火焰闪烁） | `ab352e4` |
+| 2026-11-22 | PC Vision (上下相邻燃烧SP) | 修复敌我燃烧 SP 格上下相邻时（`153436`/`153439`）上方 SP 格周期性掉锁并被显示保持回灌成黄格、以及同步火焰导致再上方普通格阈值瞬降误锁：提高已跨回合/火焰路径特殊格清除阈值至 `persistent_special_clear_frames` (45)、隔离直接观测缓冲 `_obs_board`、为 `below_sp` 增加短 TTL（抗批量熔断）与白焰墙连帧上限（21/21 pytest，实机 0 闪烁 18/18 精确锁存） | 待提交 |
+| 2026-11-22 | PC Vision (压暗手牌归一化) | 修复不可常规落子手牌被游戏压暗至 ~0.53× 亮度时（`155713`）橙色 SP 格漏检为空、黄格全判为 SP 且 `sp_cost=0`，导致牌型缩水触发虚假合法落子并阻碍大招评估：`HandDetector.sample_card_slot` 增加单槽位按高饱和黄/橙格 `250/V_max` 亮度归一化（同步还原 SP 点数）；67 帧历史实机截图 135/136 槽位全精确，`155713` 正确决策 `PASS (discard S0)`（22/22 pytest + CTest 全过） | 待提交 |
+| 2026-11-22 | PC Vision (燃烧SP上方墙格) | 修复燃烧 SP 格正上方碰撞银灰墙（`161527`/`161528` `(9,12)`）被中央火舌击中顶边探针并被显示保持错替成黄格：`classify_raw` 增加 `T` 火舌 vs `ML==MR` 非特殊类一致性驳回（含黄焰尖+`TL/TR` 复核），同时 `_apply_persistent_special` 显示保持纳入非空 `WALL` 观测值（`161527`/`161528` 单帧 0 差异，22/22 pytest + CTest 全过） | 待提交 |
+| 2026-11-22 | PC Vision (新地图标定) | 基于 `163214` 1080p 实机帧完成新地图 **闪电角 (Thunder Point, 22×16 / 240 格 Z 字形对称棋盘)** 亚像素网格拟合与 `wall_mask` 标定，生成 `platform/pc/configs/map_config_thunder_point.json`（复现验证 240 格全对齐、双方初始 SP `(20,8)`/`(5,17)` 与 4 张手牌精确识别、C99 AI Top-4 正常出招） | 待提交 |

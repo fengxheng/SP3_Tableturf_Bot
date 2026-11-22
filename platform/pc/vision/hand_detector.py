@@ -75,7 +75,25 @@ class HandDetector:
         means_bgr = sample_points_mean_bgr(
             frame_bgr, xs, ys, radius=self.hand_cfg.sample_radius
         )
-        means_lab = bgr_to_lab(means_bgr)
+        # In Splatoon 3 Tableturf, hand cards that have no legal normal placement are dimmed
+        # (~0.53x linear RGB scaling, ink V ~120..140 instead of ~250). Without normalizing
+        # brightness first, dimmed yellow normal tiles classify as SPECIAL, dimmed orange
+        # special tiles drop to EMPTY (shrinking the card shape and creating fake legal moves!),
+        # and dimmed SP pips fall below the V threshold (reading sp_cost=0).
+        means_hsv = bgr_to_hsv(means_bgr)
+        ink_like = (
+            (means_hsv[:, :, 0] >= 10.0)
+            & (means_hsv[:, :, 0] <= 42.0)
+            & (means_hsv[:, :, 1] >= 160.0)
+            & (means_hsv[:, :, 2] >= 90.0)
+        )
+        dim_scale = 1.0
+        if np.any(ink_like):
+            ink_vmax = float(means_hsv[ink_like, 2].max())
+            if 90.0 <= ink_vmax <= 190.0:
+                dim_scale = 250.0 / ink_vmax
+        norm_bgr = np.clip(means_bgr * dim_scale, 0.0, 255.0) if dim_scale != 1.0 else means_bgr
+        means_lab = bgr_to_lab(norm_bgr)
         grid_cls, _ = classify_lab_nearest(
             means_lab, self._card_palette_lab, weights=(1.0, 1.0, 1.0)
         )
@@ -84,7 +102,7 @@ class HandDetector:
         cell_count = int(np.count_nonzero(grid != int(CardCell.EMPTY)))
         valid = 1 if cell_count > 0 else 0
 
-        # Sample SP cost pips horizontally from sp_origin_xy
+        # Sample SP cost pips horizontally from sp_origin_xy (apply same dim_scale for dimmed cards)
         sp_cost = 0
         if valid and slot_cfg.sp_count_max > 0:
             sp_xs = np.array(
@@ -93,6 +111,8 @@ class HandDetector:
             )
             sp_ys = np.full(slot_cfg.sp_count_max, slot_cfg.sp_origin_xy[1], dtype=np.float32)
             sp_bgr = sample_points_mean_bgr(frame_bgr, sp_xs, sp_ys, radius=1)
+            if dim_scale != 1.0:
+                sp_bgr = np.clip(sp_bgr * dim_scale, 0.0, 255.0)
             sp_hsv = bgr_to_hsv(sp_bgr)
             low = np.asarray(self.hand_cfg.sp_pip_hsv_low, dtype=np.float32)
             high = np.asarray(self.hand_cfg.sp_pip_hsv_high, dtype=np.float32)
