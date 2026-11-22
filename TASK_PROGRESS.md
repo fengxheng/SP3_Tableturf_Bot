@@ -134,11 +134,12 @@ sp3/
 - [x] **3.3 `platform/pc/tuner_sim.py`**：12 回合双人同时出牌占地斗士模拟器（含大/小牌覆盖与同格数对撞变墙、8 邻域 SP 充能、精确 `DeckSummary`、镜像换边去偏评估）、`(1+λ)` 进化策略自动调参（实测 `35.3 games/s`）、1016B 录制文件离线回放与一键导出 `default_weights.h`
 - [x] **3.4 自动化单元测试 (`tests/test_pc_bridge_and_tuner.py`)**：全量 `uv run pytest -v` 18 项测试通过（PC 视觉 13 项 + 桥接/调参/叠加层 5 项）
 
-### Milestone 4：STM32F407 嵌入式适配与双端实机联调 (`platform/stm32f407/`)
-- [ ] `hal_hid_gamepad.c`（HORI Pokken USB HID + 8ms 主循环报点）
-- [ ] `hal_state_uart.c`（`921600 bps` DMA + IDLE + Main SRAM 双缓冲）
-- [ ] `hal_state_udp.c`（可选 LwIP Raw UDP）
-- [ ] `main_app.c` 与双端实机验收（Checklist Step 4~5）
+### Milestone 4：STM32 模拟手柄与嵌入式实机联调 (`platform/stm32f103_hid/` & `platform/stm32f407/`)
+- [x] **4.1 STM32F103C6T6 HORI Pokken USB HID 模拟手柄固件 (`platform/stm32f103_hid/`)**：实测芯片 `Chip ID 0x412` 为 **STM32F103C6T6（32 KB Flash / 10 KB SRAM）**，适配链接脚本与缓冲后 Release 零警告编译（Flash `21.7 KB / 32 KB`，RAM `5.92 KB / 10 KB`）；经 `COM6` 串口 ISP 烧录校验通过，Windows 实机直连枚举 `POKKEN CONTROLLER (0x0F0D:0x0092)`，17 项按键/方向键 + 4 轴摇杆全部比特级实测 PASS，100 连发压测（40ms/48ms）实测耗时精确 **`8.80s`**（`TX=9843, BUSY=1`）零丢步零粘连
+- [x] **4.2 PC 端串口模拟手柄驱动与 Step 4 压测工具 (`platform/pc/hid_serial.py`, `tests/test_hid_serial.py`)**：支持 `SerialHidGamepad` 编程接口（可直接对接 `Tableturf_HAL_t`）、`--status` / `--pair` / `--stress-test 100` / `--interactive` 命令行验证，27/27 pytest 全过
+- [x] **4.3 Switch 底座实机插接验收（Step 4）**：抓包修复 Switch `CLEAR_FEATURE(EP_HALT)` 死锁并逐字节对齐正版 HORI Pokken 描述符，Switch 实机已稳定 `usb=READY @ 125 Hz` 并完成操控验证
+- [x] **4.4 PC 视觉 + C99 FSM → STM32F103 HID 全自动对局闭环接入 (`py_bridge.py`, `hid_serial.py`, `debug_overlay.py`, `vision_extractor.py`)**：通过 `ctypes` 绑定 `TableturfCoreFSM`（复用同份 `core/tableturf_fsm.c`），对接限流零空转 `SerialHidFsmAdapter` 与 `PreviewTracker` 目标槽位/旋转锁定，新增实时 FSM 状态 HUD、`SPACE` 启停热键、`l` 配对、`c` 急停清队列与退出自动清队列安全保护（28/28 pytest + CTest 全过）
+- [ ] **4.5 实机全自动对局联调与打磨（Checklist Step 5）**：在 Switch 实机跑完整 12 回合占地斗士对局，按需微调时序参数与多局续战菜单
 
 ---
 
@@ -155,6 +156,10 @@ sp3/
 - 实时视觉提取与 Debug 叠加（默认自动扫描 `configs/map_config_*.json` 并在换图时热切换；加 `--ai` 开启实时 C99 Top-4 推荐叠加，窗口内按 `p` 截图、`r` 热重载权重、`m` 手动切图；如需锁定单图可加 `--no-auto-map`）：
   ```powershell
   uv run python platform/pc/vision_extractor.py --debug --ai
+  ```
+- **全自动占地斗士实机闭环（采集卡 → C99 FSM → `COM6` → STM32 模拟手柄 → Switch）**（启动默认 PAUSED，按 `SPACE` 切换启停，`l` 发 `L+R` 配对，`c` 急停清队列；加 `--auto` 直接启动自动出牌）：
+  ```powershell
+  uv run python platform/pc/vision_extractor.py --debug --hid-port COM6
   ```
 - 离线自博弈性能基准与自动权重调参（并一键导出 STM32 权重头文件）：
   ```powershell
@@ -201,4 +206,6 @@ sp3/
 | 2026-11-22 | PC Vision (燃烧SP上方墙格) | 修复燃烧 SP 格正上方碰撞银灰墙（`161527`/`161528` `(9,12)`）被中央火舌击中顶边探针并被显示保持错替成黄格：`classify_raw` 增加 `T` 火舌 vs `ML==MR` 非特殊类一致性驳回（含黄焰尖+`TL/TR` 复核），同时 `_apply_persistent_special` 显示保持纳入非空 `WALL` 观测值（`161527`/`161528` 单帧 0 差异，22/22 pytest + CTest 全过） | `4bd554c` |
 | 2026-11-22 | PC Vision (新地图标定) | 基于 `163214` 1080p 实机帧完成新地图 **闪电角 (Thunder Point, 22×16 / 240 格 Z 字形对称棋盘)** 亚像素网格拟合与 `wall_mask` 标定，生成 `platform/pc/configs/map_config_thunder_point.json`（复现验证 240 格全对齐、双方初始 SP `(20,8)`/`(5,17)` 与 4 张手牌精确识别、C99 AI Top-4 正常出招） | `4bd554c` |
 | 2026-11-22 | PC Vision (自动识别地图) | 新增 `platform/pc/vision/map_detector.py`（7 类 CIE Lab「可落子格+外围紫色背景环」评分 + 3 帧防抖热切换），集成至 `VisionExtractor` 与 `vision_extractor.py`（默认自动发现 `configs/map_config_*.json` 并热切地图与重算 AI，顶部状态栏显示 `MAP:<name>`，支持 `m` 键手动切图与 `--no-auto-map` 锁定；50 帧实机样本 100% 识别且边界余量 >0.44，23/23 pytest + CTest 全过） | `828b603` |
-| 2026-11-22 | PC Vision (未知新图免配自动提取) | 升级 `map_detector.py` 为「8 类 Lab 已知库快匹配 + 未知新图在线自动提取与自动导出缓存」两级架构：当连续 4 帧未命中已知地图时自动抠图、向量化梳状滤波+离群裁剪线性拟合亚像素网格与 `wall_mask`（含异形边界与中空洞）、自检 `>=0.92` 后热切换并自动导出 `configs/map_config_auto_<R>x<C>_<N>c_<hash6>.json` 供下次 0.15ms 秒切；对 Main Street（Turn 12/Turn 3）与 Thunder Point 盲测与精标配置分类结果 **0/729 格差异**（24/24 pytest + CTest 全过） | 待提交 |
+| 2026-11-22 | PC Vision (未知新图免配自动提取) | 升级 `map_detector.py` 为「8 类 Lab 已知库快匹配 + 未知新图在线自动提取与自动导出缓存」两级架构：当连续 4 帧未命中已知地图时自动抠图、向量化梳状滤波+离群裁剪线性拟合亚像素网格与 `wall_mask`（含异形边界与中空洞）、自检 `>=0.92` 后热切换并自动导出 `configs/map_config_auto_<R>x<C>_<N>c_<hash6>.json` 供下次 0.15ms 秒切；对 Main Street（Turn 12/Turn 3）与 Thunder Point 盲测与精标配置分类结果 **0/729 格差异**（24/24 pytest + CTest 全过） | `31546ed` |
+| 2026-11-22 | STM32F103 HID (M4.1-4.3) | 完成 `platform/stm32f103_hid` HORI Pokken Switch USB HID 固件（适配 STM32F103C6T6 32KB/10KB；Release 22.3KB Flash / 6.2KB RAM；逐字节对齐正版 `64B EP2 OUT + EP1 IN / 5ms / 500mA`）；通过 USB 抓取定位并修复 ST USB 库与 Switch 的经典死锁（Switch 在 `SET_CONFIGURATION` 后下发 `CLEAR_FEATURE(EP_HALT, 0x81/0x02)` 复位硬件端点却未清 `hhid->state=BUSY`，已在 `USBD_LL_ClearStallEP` 修复），Switch 底座实机已稳定 **`usb=READY` @ 125 Hz 连续轮询** | `6ac3c99` |
+| 2026-11-22 | AutoPilot 闭环接入 (M4.4) | 在 `py_bridge.py` 暴露 C99 `TableturfCoreFSM`（`Tableturf_FSM_Init/Step/Reset` + `FSMTimingConfig.for_capture_card()`），在 `hid_serial.py` 新增 `SerialHidGamepad`、`SerialHidFsmAdapter` 与 `L+R` 自动 `A` 确认配对，在 `vision_extractor.py` 与 `debug_overlay.py` 完整接入 `--hid-port`/`--auto`/`--pair` 闭环控制（`PreviewTracker` 锁定当前出牌槽位与旋转、`SPACE` 启停、`l` 自动配对确认、`a/b/x/y/Enter/方向键` 手动热键、`c` 急停清队列与右侧 FSM HUD）；28/28 pytest + CTest 全过 | `0a5b003` |
