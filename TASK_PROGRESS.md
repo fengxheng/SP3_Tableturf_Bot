@@ -152,9 +152,9 @@ sp3/
   ```powershell
   uv run python platform/pc/calibrate.py --config platform/pc/configs/map_config_default.json
   ```
-- 实时视觉提取与 Debug 叠加（加 `--ai` 开启实时 C99 Top-4 推荐叠加，窗口内按 `p` 截图、按 `r` 热重载权重）：
+- 实时视觉提取与 Debug 叠加（默认自动扫描 `configs/map_config_*.json` 并在换图时热切换；加 `--ai` 开启实时 C99 Top-4 推荐叠加，窗口内按 `p` 截图、`r` 热重载权重、`m` 手动切图；如需锁定单图可加 `--no-auto-map`）：
   ```powershell
-  uv run python platform/pc/vision_extractor.py --config platform/pc/configs/map_config_default.json --debug --ai
+  uv run python platform/pc/vision_extractor.py --debug --ai
   ```
 - 离线自博弈性能基准与自动权重调参（并一键导出 STM32 权重头文件）：
   ```powershell
@@ -200,3 +200,4 @@ sp3/
 | 2026-11-22 | PC Vision (压暗手牌归一化) | 修复不可常规落子手牌被游戏压暗至 ~0.53× 亮度时（`155713`）橙色 SP 格漏检为空、黄格全判为 SP 且 `sp_cost=0`，导致牌型缩水触发虚假合法落子并阻碍大招评估：`HandDetector.sample_card_slot` 增加单槽位按高饱和黄/橙格 `250/V_max` 亮度归一化（同步还原 SP 点数）；67 帧历史实机截图 135/136 槽位全精确，`155713` 正确决策 `PASS (discard S0)`（22/22 pytest + CTest 全过） | `4bd554c` |
 | 2026-11-22 | PC Vision (燃烧SP上方墙格) | 修复燃烧 SP 格正上方碰撞银灰墙（`161527`/`161528` `(9,12)`）被中央火舌击中顶边探针并被显示保持错替成黄格：`classify_raw` 增加 `T` 火舌 vs `ML==MR` 非特殊类一致性驳回（含黄焰尖+`TL/TR` 复核），同时 `_apply_persistent_special` 显示保持纳入非空 `WALL` 观测值（`161527`/`161528` 单帧 0 差异，22/22 pytest + CTest 全过） | `4bd554c` |
 | 2026-11-22 | PC Vision (新地图标定) | 基于 `163214` 1080p 实机帧完成新地图 **闪电角 (Thunder Point, 22×16 / 240 格 Z 字形对称棋盘)** 亚像素网格拟合与 `wall_mask` 标定，生成 `platform/pc/configs/map_config_thunder_point.json`（复现验证 240 格全对齐、双方初始 SP `(20,8)`/`(5,17)` 与 4 张手牌精确识别、C99 AI Top-4 正常出招） | `4bd554c` |
+| 2026-11-22 | PC Vision (自动识别地图) | 新增 `platform/pc/vision/map_detector.py`（7 类 CIE Lab「可落子格+外围紫色背景环」评分 + 3 帧防抖热切换），集成至 `VisionExtractor` 与 `vision_extractor.py`（默认自动发现 `configs/map_config_*.json` 并热切地图与重算 AI，顶部状态栏显示 `MAP:<name>`，支持 `m` 键手动切图与 `--no-auto-map` 锁定；50 帧实机样本 100% 识别且边界余量 >0.44，23/23 pytest + CTest 全过） | 待提交 |

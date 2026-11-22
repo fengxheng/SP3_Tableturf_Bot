@@ -13,7 +13,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -35,6 +35,7 @@ from vision.capture_device import list_capture_devices, resolve_capture_source
 from vision.config import MapConfig, create_default_config
 from vision.debug_overlay import render_debug_overlay
 from vision.hand_detector import HandDetectionResult, HandDetector
+from vision.map_detector import MapAutoDetector, discover_map_configs
 from vision.phase_detector import PhaseDetector
 from vision.preview_tracker import PreviewTracker, PreviewTrackResult
 from vision.transport import (
@@ -55,6 +56,7 @@ class FrameExtractionResult:
     hand_result: HandDetectionResult
     preview_result: PreviewTrackResult
     turn_hamming_dist: int
+    map_switched: bool = False
 
 
 class VisionExtractor:
@@ -64,6 +66,7 @@ class VisionExtractor:
         self,
         config: MapConfig,
         turn_ocr: Optional[TurnOCR] = None,
+        map_candidates: Optional[Sequence[MapConfig]] = None,
     ) -> None:
         self.config = config
         self.phase_detector = PhaseDetector(config.phase_anchors)
@@ -71,12 +74,25 @@ class VisionExtractor:
         self.hand_detector = HandDetector(config)
         self.board_detector = BoardDetector(config)
         self.preview_tracker = PreviewTracker(config.board, config.wall_mask_array())
+        self.map_detector: Optional[MapAutoDetector] = (
+            MapAutoDetector(map_candidates)
+            if map_candidates is not None and len(map_candidates) >= 2
+            else None
+        )
         self._seq_num: int = 0
+
+    def switch_map(self, new_config: MapConfig) -> None:
+        """Hot-switch active board geometry & wall_mask to new_config without disrupting UI tracking."""
+        self.config = new_config
+        self.board_detector = BoardDetector(new_config)
+        self.preview_tracker = PreviewTracker(new_config.board, new_config.wall_mask_array())
 
     def reset(self) -> None:
         self.phase_detector.reset()
         self.hand_detector.reset_latch()
         self.board_detector.reset_match_state()
+        if self.map_detector is not None:
+            self.map_detector.reset()
         self._seq_num = 0
 
     def process_frame(
@@ -129,6 +145,15 @@ class VisionExtractor:
             and (raw_phase == GamePhase.TURN_HAND)
             and (hand_res.special_active == 1)
         )
+
+        # 2b. Automatic map recognition on clean un-dimmed TURN_HAND frames
+        map_switched = False
+        if self.map_detector is not None and allow_clean_latch:
+            detected_cfg = self.map_detector.update(frame_bgr, self.config.map_name)
+            if detected_cfg is not None:
+                self.switch_map(detected_cfg)
+                map_switched = True
+
         board_res = self.board_detector.update(
             frame_bgr,
             phase=phase,
@@ -200,6 +225,7 @@ class VisionExtractor:
             hand_result=hand_res,
             preview_result=preview_res,
             turn_hamming_dist=turn_dist,
+            map_switched=map_switched,
         )
 
 
@@ -227,7 +253,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Camera index (e.g. 0), device name substring (e.g. UVC02), video/image path, or omit to choose interactively",
     )
     parser.add_argument("--list-devices", action="store_true", help="List available video capture devices and exit")
-    parser.add_argument("--config", default="", help="Path to map_config_<name>.json")
+    parser.add_argument("--config", default="", help="Path to initial map_config_<name>.json (omit to auto-discover)")
+    parser.add_argument(
+        "--maps-dir",
+        default="",
+        help="Directory of calibrated map_config_*.json files for auto map detection (defaults to --config dir or configs/)",
+    )
+    parser.add_argument(
+        "--no-auto-map",
+        action="store_true",
+        help="Disable automatic map recognition and lock to the initial --config",
+    )
     parser.add_argument("--udp", default="", help="UDP destination host:port (e.g. 192.168.1.100:5005)")
     parser.add_argument("--serial", default="", help="Serial port (e.g. COM3 or /dev/ttyUSB0)")
     parser.add_argument("--baud", type=int, default=921600, help="Serial baudrate (default: 921600)")
@@ -278,8 +314,32 @@ def main(argv: Optional[List[str]] = None) -> int:
             return top
         return None
 
-    config = MapConfig.load(args.config) if args.config else create_default_config()
-    extractor = VisionExtractor(config)
+    default_maps_dir = _PC_DIR / "configs"
+    if args.config:
+        primary_cfg = MapConfig.load(args.config)
+        maps_dir = Path(args.maps_dir) if args.maps_dir else Path(args.config).resolve().parent
+    else:
+        primary_cfg = None
+        maps_dir = Path(args.maps_dir) if args.maps_dir else default_maps_dir
+
+    map_candidates = discover_map_configs(maps_dir, primary_config=primary_cfg)
+    if args.no_auto_map:
+        config = primary_cfg if primary_cfg is not None else (
+            map_candidates[0] if map_candidates else create_default_config()
+        )
+        if not map_candidates:
+            map_candidates = [config]
+    else:
+        if not map_candidates:
+            config = primary_cfg if primary_cfg is not None else create_default_config()
+            map_candidates = [config]
+        else:
+            config = map_candidates[0]
+            if len(map_candidates) >= 2:
+                names = ", ".join(c.map_name for c in map_candidates)
+                print(f"[AutoMap] Loaded {len(map_candidates)} maps ({names}); initial={config.map_name}")
+
+    extractor = VisionExtractor(config, map_candidates=map_candidates if not args.no_auto_map else None)
     sender = _build_sender(args)
 
     # Check if source is a single static image
@@ -294,10 +354,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             if frame is None:
                 print(f"Failed to read image: {src_path}", file=sys.stderr)
                 return 1
+            if extractor.map_detector is not None:
+                detected = extractor.map_detector.detect_once(frame)
+                if detected is not None and detected.map_name != extractor.config.map_name:
+                    extractor.switch_map(detected)
+                    config = extractor.config
+                    print(f"[AutoMap] Detected map -> {config.map_name}")
             res = extractor.process_frame(frame)
             sender.send_packet(res.packet)
             print(
-                f"phase={res.packet.game_phase.name} turn={res.packet.turn_left} "
+                f"map={config.map_name} phase={res.packet.game_phase.name} turn={res.packet.turn_left} "
                 f"sp={res.packet.my_sp} cur={res.packet.cursor_slot} "
                 f"prv=({res.packet.preview_row},{res.packet.preview_col})"
             )
@@ -345,6 +411,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                     break
 
                 res = extractor.process_frame(frame)
+                if res.map_switched:
+                    config = extractor.config
+                    cached_ai_moves = None
+                    hand_settle_frames = 0
+                    print(f"[AutoMap] Switched map -> {config.map_name}")
                 sender.send_packet(res.packet)
 
                 if ai_bridge is not None:
@@ -402,6 +473,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                         cv2.imwrite(str(snap_dir / "latest_overlay.png"), vis)
                         cv2.imwrite(str(snap_dir / "latest_raw.png"), frame)
                         print(f"Saved snapshot -> debug_output/snap_{ts}_overlay.png (+ raw)")
+                    elif key == ord("m") and len(map_candidates) >= 2:
+                        cur_idx = next(
+                            (i for i, c in enumerate(map_candidates) if c.map_name == config.map_name),
+                            0,
+                        )
+                        next_cfg = map_candidates[(cur_idx + 1) % len(map_candidates)]
+                        extractor.switch_map(next_cfg)
+                        config = extractor.config
+                        cached_ai_moves = None
+                        hand_settle_frames = 0
+                        print(f"[Map] Manually switched map -> {config.map_name}")
                     elif key == ord("r") and ai_bridge is not None:
                         try:
                             if args.weights:

@@ -276,7 +276,7 @@ def render_debug_overlay(
         else f"({packet.preview_row},{packet.preview_col})"
     )
     status_text = (
-        f"SEQ:{packet.seq_num} | PHASE:{packet.game_phase.name} | "
+        f"SEQ:{packet.seq_num} | MAP:{config.map_name} | PHASE:{packet.game_phase.name} | "
         f"TURN:{packet.turn_left} | SP:{packet.my_sp} | SP_ACT:{packet.special_active} | "
         f"CUR:{packet.cursor_slot} | PRV:{prv_str} | FPS:{fps:.1f}"
     )

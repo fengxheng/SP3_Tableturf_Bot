@@ -36,6 +36,7 @@ from vision.config import (
 )
 from vision.debug_overlay import render_debug_overlay
 from vision.hand_detector import HandDetector
+from vision.map_detector import DEFAULT_BG_LAB, MapAutoDetector, discover_map_configs
 from vision.phase_detector import PhaseDetector
 from vision.preview_tracker import PreviewTracker, build_diff_map
 from vision.transport import FileRecorderSender, NullSender
@@ -998,3 +999,68 @@ def test_resolve_capture_source_modes(tmp_path: Path) -> None:
     # 6. Unknown name raises ValueError
     with pytest.raises(ValueError, match="未找到名称包含"):
         resolve_capture_source("nonexistent_card", devices=devs, print_fn=lambda _: None)
+
+
+def test_map_auto_detector_discovery_debounce_and_extractor_switch() -> None:
+    configs_dir = Path(__file__).resolve().parent.parent / "platform" / "pc" / "configs"
+    maps = discover_map_configs(configs_dir)
+    names = {m.map_name for m in maps}
+    assert "main_street" in names
+    assert "thunder_point" in names
+    assert "default" not in names
+
+    ms_cfg = next(m for m in maps if m.map_name == "main_street")
+    tp_cfg = next(m for m in maps if m.map_name == "thunder_point")
+    bg_bgr = _lab_to_bgr_tuple(DEFAULT_BG_LAB)
+
+    def _make_map_frame(cfg: MapConfig, my_sp_rc: tuple[int, int]) -> np.ndarray:
+        frame = np.full((1080, 1920, 3), bg_bgr, dtype=np.uint8)
+        cells = np.full((27, 27), int(BoardCell.EMPTY), dtype=np.uint8)
+        wall = cfg.wall_mask_array()
+        cells[wall] = int(BoardCell.WALL)
+        cells[my_sp_rc[0], my_sp_rc[1]] = int(BoardCell.MY_SPECIAL)
+        # Draw ONLY playable cells so static walls stay purple background
+        ox, oy = cfg.board.origin_xy
+        sx, sy = cfg.board.cell_step_xy
+        pal = cfg.board.palette_lab
+        keys = ("wall", "empty", "my_normal", "my_special", "enemy_normal", "enemy_special")
+        bgr_map = {i: _lab_to_bgr_tuple(pal[k]) for i, k in enumerate(keys)}
+        hx, hy = int(sx * 0.45), int(sy * 0.45)
+        for r in range(BOARD_MAX_SIZE):
+            cy = int(round(oy + r * sy))
+            for c in range(BOARD_MAX_SIZE):
+                if wall[r, c]:
+                    continue
+                cx = int(round(ox + c * sx))
+                cv2.rectangle(frame, (cx - hx, cy - hy), (cx + hx, cy + hy), bgr_map[int(cells[r, c])], -1)
+        return frame
+
+    frame_ms = _make_map_frame(ms_cfg, (22, 13))
+    frame_tp = _make_map_frame(tp_cfg, (20, 8))
+
+    det = MapAutoDetector([ms_cfg, tp_cfg], confirm_frames=3)
+    assert det.detect_once(frame_ms).map_name == "main_street"
+    assert det.detect_once(frame_tp).map_name == "thunder_point"
+
+    # Low-confidence / blank frame must not trigger a switch
+    blank = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    assert det.detect_once(blank) is None
+    assert det.update(blank, "main_street") is None
+
+    # End-to-end VisionExtractor: start on main_street, feed 3 thunder_point TURN_HAND frames -> auto-switch!
+    ext = VisionExtractor(ms_cfg, map_candidates=[ms_cfg, tp_cfg])
+    r1 = ext.process_frame(frame_tp, phase_override=GamePhase.TURN_HAND)
+    r2 = ext.process_frame(frame_tp, phase_override=GamePhase.TURN_HAND)
+    assert not r1.map_switched and not r2.map_switched
+    assert ext.config.map_name == "main_street"
+
+    r3 = ext.process_frame(frame_tp, phase_override=GamePhase.TURN_HAND)
+    assert r3.map_switched
+    assert ext.config.map_name == "thunder_point"
+    assert int(np.count_nonzero(r3.packet.board == int(BoardCell.EMPTY))) == 239
+
+    # Subsequent frames stay locked on thunder_point and latch (20, 8) as MY_SPECIAL after debounce
+    r4 = ext.process_frame(frame_tp, phase_override=GamePhase.TURN_HAND)
+    r5 = ext.process_frame(frame_tp, phase_override=GamePhase.TURN_HAND)
+    assert not r4.map_switched and not r5.map_switched
+    assert int(r5.packet.board[20, 8]) == int(BoardCell.MY_SPECIAL)
