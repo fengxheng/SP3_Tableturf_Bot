@@ -9,10 +9,11 @@ from __future__ import annotations
 import ctypes
 import json
 import sys
+import time
 from dataclasses import asdict, dataclass, field
 from enum import IntEnum
 from pathlib import Path
-from typing import List, Optional, Sequence, Union
+from typing import Callable, List, Optional, Sequence, Union
 
 from protocol import PACKET_SIZE, PREVIEW_NONE, TableturfStatePacket
 
@@ -23,6 +24,17 @@ class AIActionType(IntEnum):
     PASS = 2
     MULLIGAN_KEEP = 3
     MULLIGAN_REDRAW = 4
+
+
+class CtrlState(IntEnum):
+    """Two-stage visual closed-loop FSM states (mirrors core/tableturf_fsm.h)."""
+
+    IDLE = 0
+    WAIT_SPECIAL_ACK = 1
+    EXEC_MACRO = 2
+    WAIT_SETTLE = 3
+    VISUAL_VERIFY = 4
+    WAIT_NEXT_TURN = 5
 
 
 # ---------------------------------------------------------------------------
@@ -80,6 +92,56 @@ class _CDecision(ctypes.Structure):
         ("reserved", ctypes.c_uint8 * 2),
         ("total_score", ctypes.c_int32),
         ("breakdown", _CScoreBreakdown),
+    ]
+
+
+_HALGetTickFn = ctypes.CFUNCTYPE(ctypes.c_uint32)
+_HALPushBtnFn = ctypes.CFUNCTYPE(
+    ctypes.c_bool, ctypes.c_uint16, ctypes.c_uint8, ctypes.c_uint16, ctypes.c_uint16
+)
+_HALIsQueueEmptyFn = ctypes.CFUNCTYPE(ctypes.c_bool)
+_HALClearQueueFn = ctypes.CFUNCTYPE(None)
+_HALOnLogFn = ctypes.CFUNCTYPE(None, ctypes.c_char_p)
+
+
+class _CHAL(ctypes.Structure):
+    _fields_ = [
+        ("get_tick_ms", _HALGetTickFn),
+        ("push_btn", _HALPushBtnFn),
+        ("is_queue_empty", _HALIsQueueEmptyFn),
+        ("clear_queue", _HALClearQueueFn),
+        ("on_log", _HALOnLogFn),
+    ]
+
+
+class _CFSMTimingConfig(ctypes.Structure):
+    _fields_ = [
+        ("btn_hold_ms", ctypes.c_uint16),
+        ("btn_release_ms", ctypes.c_uint16),
+        ("ui_menu_wait_ms", ctypes.c_uint16),
+        ("settle_wait_ms", ctypes.c_uint16),
+        ("preview_timeout_ms", ctypes.c_uint16),
+        ("special_ack_timeout_ms", ctypes.c_uint16),
+        ("next_turn_timeout_ms", ctypes.c_uint32),
+        ("modal_cooldown_ms", ctypes.c_uint16),
+        ("max_verify_retries", ctypes.c_uint8),
+    ]
+
+
+class _CFSM(ctypes.Structure):
+    _fields_ = [
+        ("state", ctypes.c_int),
+        ("hal", _CHAL),
+        ("timing", _CFSMTimingConfig),
+        ("weights", ctypes.POINTER(_CWeightsConfig)),
+        ("active_decision", _CDecision),
+        ("active_turn", ctypes.c_uint8),
+        ("baseline_seq", ctypes.c_uint16),
+        ("state_enter_ms", ctypes.c_uint32),
+        ("preview_none_since_ms", ctypes.c_uint32),
+        ("last_modal_action_ms", ctypes.c_uint32),
+        ("verify_retries", ctypes.c_uint8),
+        ("preview_none_tracking", ctypes.c_bool),
     ]
 
 
@@ -387,6 +449,23 @@ class TableturfCoreBridge:
         ]
         lib.Tableturf_AI_ComputeTopMoves.restype = ctypes.c_int32
 
+        lib.Tableturf_FSM_GetDefaultTiming.argtypes = [ctypes.POINTER(_CFSMTimingConfig)]
+        lib.Tableturf_FSM_GetDefaultTiming.restype = None
+
+        lib.Tableturf_FSM_Init.argtypes = [
+            ctypes.POINTER(_CFSM),
+            ctypes.POINTER(_CHAL),
+            ctypes.POINTER(_CWeightsConfig),
+            ctypes.POINTER(_CFSMTimingConfig),
+        ]
+        lib.Tableturf_FSM_Init.restype = None
+
+        lib.Tableturf_FSM_Reset.argtypes = [ctypes.POINTER(_CFSM)]
+        lib.Tableturf_FSM_Reset.restype = None
+
+        lib.Tableturf_FSM_Step.argtypes = [ctypes.POINTER(_CFSM), ctypes.c_char_p]
+        lib.Tableturf_FSM_Step.restype = None
+
     def crc16_ccitt(self, data: bytes) -> int:
         return int(self._lib.Tableturf_CRC16_CCITT(data, len(data)))
 
@@ -451,3 +530,145 @@ class TableturfCoreBridge:
         out_arr = (_CDecision * max_moves)()
         n = int(self._lib.Tableturf_AI_ComputeTopMoves(raw, w_ptr, out_arr, int(max_moves)))
         return [AIDecision.from_c(out_arr[i]) for i in range(max(0, min(n, max_moves)))]
+
+
+@dataclass
+class FSMTimingConfig:
+    """Timing parameters for core/tableturf_fsm.c (mirrors FSM_TimingConfig_t)."""
+
+    btn_hold_ms: int = 40
+    btn_release_ms: int = 48
+    ui_menu_wait_ms: int = 120
+    settle_wait_ms: int = 150
+    preview_timeout_ms: int = 300
+    special_ack_timeout_ms: int = 800
+    next_turn_timeout_ms: int = 8000
+    modal_cooldown_ms: int = 500
+    max_verify_retries: int = 5
+
+    @classmethod
+    def for_capture_card(cls) -> "FSMTimingConfig":
+        """Recommended defaults for real Switch + USB HDMI capture card closed-loop play."""
+        return cls(
+            btn_hold_ms=48,
+            btn_release_ms=56,
+            ui_menu_wait_ms=180,
+            settle_wait_ms=220,
+            preview_timeout_ms=600,
+            special_ack_timeout_ms=1000,
+            next_turn_timeout_ms=10000,
+            modal_cooldown_ms=700,
+            max_verify_retries=6,
+        )
+
+    def to_c(self) -> _CFSMTimingConfig:
+        return _CFSMTimingConfig(
+            int(self.btn_hold_ms),
+            int(self.btn_release_ms),
+            int(self.ui_menu_wait_ms),
+            int(self.settle_wait_ms),
+            int(self.preview_timeout_ms),
+            int(self.special_ack_timeout_ms),
+            int(self.next_turn_timeout_ms),
+            int(self.modal_cooldown_ms),
+            int(self.max_verify_retries),
+        )
+
+
+class TableturfCoreFSM:
+    """Python ctypes wrapper driving the exact C99 Tableturf_FSM_t state machine."""
+
+    def __init__(
+        self,
+        bridge: TableturfCoreBridge,
+        *,
+        push_btn: Callable[[int, int, int, int], bool],
+        is_queue_empty: Callable[[], bool],
+        clear_queue: Callable[[], None],
+        get_tick_ms: Optional[Callable[[], int]] = None,
+        on_log: Optional[Callable[[str], None]] = None,
+        weights: Optional[WeightsConfig] = None,
+        timing: Optional[FSMTimingConfig] = None,
+    ) -> None:
+        self._bridge = bridge
+        self._lib = bridge._lib
+        self.last_log: str = ""
+
+        tick_fn = get_tick_ms or (lambda: int(time.monotonic_ns() // 1_000_000) & 0xFFFFFFFF)
+
+        def _cb_tick() -> int:
+            return int(tick_fn()) & 0xFFFFFFFF
+
+        def _cb_push(btns: int, hat: int, hold_ms: int, rel_ms: int) -> bool:
+            return bool(push_btn(int(btns), int(hat), int(hold_ms), int(rel_ms)))
+
+        def _cb_empty() -> bool:
+            return bool(is_queue_empty())
+
+        def _cb_clear() -> None:
+            clear_queue()
+
+        def _cb_log(raw_msg: bytes) -> None:
+            msg = raw_msg.decode("utf-8", errors="replace") if raw_msg else ""
+            self.last_log = msg
+            if on_log is not None:
+                on_log(msg)
+
+        # Pin CFUNCTYPE trampolines for the lifetime of this FSM instance
+        self._c_cb_tick = _HALGetTickFn(_cb_tick)
+        self._c_cb_push = _HALPushBtnFn(_cb_push)
+        self._c_cb_empty = _HALIsQueueEmptyFn(_cb_empty)
+        self._c_cb_clear = _HALClearQueueFn(_cb_clear)
+        self._c_cb_log = _HALOnLogFn(_cb_log)
+
+        self._c_hal = _CHAL(
+            self._c_cb_tick,
+            self._c_cb_push,
+            self._c_cb_empty,
+            self._c_cb_clear,
+            self._c_cb_log,
+        )
+
+        self._c_weights: Optional[_CWeightsConfig] = weights.to_c() if weights is not None else None
+        w_ptr = ctypes.pointer(self._c_weights) if self._c_weights is not None else None
+
+        self._c_timing: Optional[_CFSMTimingConfig] = timing.to_c() if timing is not None else None
+        t_ptr = ctypes.byref(self._c_timing) if self._c_timing is not None else None
+
+        self._c_fsm = _CFSM()
+        self._lib.Tableturf_FSM_Init(ctypes.byref(self._c_fsm), ctypes.byref(self._c_hal), w_ptr, t_ptr)
+
+    @property
+    def state(self) -> CtrlState:
+        return CtrlState(int(self._c_fsm.state))
+
+    @property
+    def active_decision(self) -> AIDecision:
+        return AIDecision.from_c(self._c_fsm.active_decision)
+
+    @property
+    def active_turn(self) -> int:
+        return int(self._c_fsm.active_turn)
+
+    @property
+    def verify_retries(self) -> int:
+        return int(self._c_fsm.verify_retries)
+
+    def set_weights(self, weights: Optional[WeightsConfig]) -> None:
+        """Hot-swap the AI weights pointer used by the C99 FSM."""
+        if weights is None:
+            self._c_weights = None
+            self._c_fsm.weights = ctypes.POINTER(_CWeightsConfig)()
+        else:
+            self._c_weights = weights.to_c()
+            self._c_fsm.weights = ctypes.pointer(self._c_weights)
+
+    def reset(self) -> None:
+        """Reset C99 FSM to CTRL_IDLE and invoke HAL clear_queue()."""
+        self._lib.Tableturf_FSM_Reset(ctypes.byref(self._c_fsm))
+
+    def step(self, packet: Union[TableturfStatePacket, bytes, bytearray]) -> CtrlState:
+        """Advance the C99 FSM by one tick using the latest 1016-byte state snapshot."""
+        raw = _ensure_packet_bytes(packet)
+        self._lib.Tableturf_FSM_Step(ctypes.byref(self._c_fsm), raw)
+        return self.state

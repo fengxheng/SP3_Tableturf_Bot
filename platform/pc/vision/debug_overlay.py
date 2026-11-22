@@ -42,6 +42,7 @@ def render_debug_overlay(
     preview_result: Optional[PreviewTrackResult] = None,
     fps: float = 0.0,
     ai_moves: Optional[Sequence[Any]] = None,
+    fsm_status: Optional[dict[str, Any]] = None,
 ) -> np.ndarray:
     """Return a copy of frame_bgr annotated with board, hand, cursor, preview, optional AI Top-4, and HUD."""
     vis = frame_bgr.copy()
@@ -185,6 +186,38 @@ def render_debug_overlay(
             )
             cv2.putText(vis, hdr, (px0 + 10, y_line1), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
             cv2.putText(vis, sub, (px0 + 10, y_line2), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (185, 195, 205), 1, cv2.LINE_AA)
+
+    # 1c. AutoPilot / C99 FSM + STM32 HID status panel (when --hid-port is active)
+    if fsm_status is not None:
+        fx0, fy0 = 1365, 272
+        fw, fh = 540, 114
+        enabled = bool(fsm_status.get("enabled", False))
+        usb_name = str(fsm_status.get("usb_state", "UNKNOWN"))
+        border_col = (0, 220, 100) if (enabled and usb_name == "READY") else (0, 180, 255)
+        cv2.rectangle(vis, (fx0, fy0), (fx0 + fw, fy0 + fh), (18, 22, 26), -1)
+        cv2.rectangle(vis, (fx0, fy0), (fx0 + fw, fy0 + fh), border_col, 2)
+
+        mode_str = "AUTO PILOT: ON  [SPACE=pause]" if enabled else "AUTO PILOT: PAUSED  [SPACE=start]"
+        cv2.putText(
+            vis,
+            mode_str,
+            (fx0 + 10, fy0 + 24),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.58,
+            (0, 255, 128) if enabled else (0, 210, 255),
+            2,
+            cv2.LINE_AA,
+        )
+        line1 = (
+            f"FSM:{fsm_status.get('state', 'IDLE')} | "
+            f"HID:{fsm_status.get('port', '-')}({usb_name}) "
+            f"Q={fsm_status.get('queue', 0)} Sent={fsm_status.get('sent', 0)}"
+        )
+        line2 = str(fsm_status.get("target", "Target: -"))
+        line3 = str(fsm_status.get("last_log", "[SPACE]=auto [l]=L+R+A [a/b/x/y/Enter]=btn [c]=clear"))[:68]
+        cv2.putText(vis, line1, (fx0 + 10, fy0 + 50), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (230, 235, 245), 1, cv2.LINE_AA)
+        cv2.putText(vis, line2, (fx0 + 10, fy0 + 74), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (180, 245, 210), 1, cv2.LINE_AA)
+        cv2.putText(vis, line3, (fx0 + 10, fy0 + 98), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (170, 185, 200), 1, cv2.LINE_AA)
 
     # 2. Draw preview diff cells and IoU anchor crosshair
     if preview_result is not None and preview_result.diff_map is not None:
