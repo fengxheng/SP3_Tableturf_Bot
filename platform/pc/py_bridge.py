@@ -52,6 +52,12 @@ class _CStageWeights(ctypes.Structure):
         ("p_dead_hole_1", ctypes.c_int32),
         ("p_dead_hole_2", ctypes.c_int32),
         ("pass_threshold", ctypes.c_int32),
+        ("w_frontier", ctypes.c_int32),
+        ("w_territory", ctypes.c_int32),
+        ("p_enemy_sp", ctypes.c_int32),
+        ("w_sp_anchor", ctypes.c_int32),
+        ("w_enemy_overwrite", ctypes.c_int32),
+        ("w_big_card", ctypes.c_int32),
     ]
 
 
@@ -76,6 +82,10 @@ class _CScoreBreakdown(ctypes.Structure):
         ("block_score", ctypes.c_int32),
         ("sp_cost_penalty", ctypes.c_int32),
         ("dead_hole_penalty", ctypes.c_int32),
+        ("frontier_score", ctypes.c_int32),
+        ("territory_score", ctypes.c_int32),
+        ("enemy_sp_penalty", ctypes.c_int32),
+        ("sp_anchor_score", ctypes.c_int32),
         ("ply1_score", ctypes.c_int32),
         ("ply2_score", ctypes.c_int32),
     ]
@@ -151,15 +161,21 @@ class _CFSM(ctypes.Structure):
 
 @dataclass
 class StageWeights:
-    w_area: int = 120
-    w_sp_gain: int = 520
+    w_area: int = 125
+    w_sp_gain: int = 480
     w_near_sp: int = 65
-    w_advance: int = 60
-    w_block: int = 40
-    p_sp_unit: int = 1600
-    p_dead_hole_1: int = 500
-    p_dead_hole_2: int = 240
-    pass_threshold: int = -150
+    w_advance: int = 45
+    w_block: int = 45
+    p_sp_unit: int = 1800
+    p_dead_hole_1: int = 420
+    p_dead_hole_2: int = 200
+    pass_threshold: int = -220
+    w_frontier: int = 75
+    w_territory: int = 85
+    p_enemy_sp: int = 650
+    w_sp_anchor: int = 60
+    w_enemy_overwrite: int = 40
+    w_big_card: int = 28
 
     def to_c(self) -> _CStageWeights:
         return _CStageWeights(
@@ -172,6 +188,12 @@ class StageWeights:
             int(self.p_dead_hole_1),
             int(self.p_dead_hole_2),
             int(self.pass_threshold),
+            int(self.w_frontier),
+            int(self.w_territory),
+            int(self.p_enemy_sp),
+            int(self.w_sp_anchor),
+            int(self.w_enemy_overwrite),
+            int(self.w_big_card),
         )
 
     @classmethod
@@ -186,6 +208,12 @@ class StageWeights:
             p_dead_hole_1=int(c_obj.p_dead_hole_1),
             p_dead_hole_2=int(c_obj.p_dead_hole_2),
             pass_threshold=int(c_obj.pass_threshold),
+            w_frontier=int(c_obj.w_frontier),
+            w_territory=int(c_obj.w_territory),
+            p_enemy_sp=int(c_obj.p_enemy_sp),
+            w_sp_anchor=int(c_obj.w_sp_anchor),
+            w_enemy_overwrite=int(c_obj.w_enemy_overwrite),
+            w_big_card=int(c_obj.w_big_card),
         )
 
 
@@ -195,11 +223,11 @@ class WeightsConfig:
         default_factory=lambda: [StageWeights(), StageWeights(), StageWeights()]
     )
     ply2_discount_pct: int = 45
-    beam_width: int = 4
-    mulligan_min_total_cells: int = 30
-    mulligan_max_total_cells: int = 54
+    beam_width: int = 8
+    mulligan_min_total_cells: int = 40
+    mulligan_max_total_cells: int = 99
     mulligan_min_big_cards: int = 1
-    mulligan_max_big_cards: int = 3
+    mulligan_max_big_cards: int = 4
 
     def __post_init__(self) -> None:
         if len(self.stages) != 3:
@@ -240,15 +268,19 @@ class WeightsConfig:
     def load_json(cls, path: str | Path) -> "WeightsConfig":
         with Path(path).open("r", encoding="utf-8") as f:
             raw = json.load(f)
-        stages = [StageWeights(**s) for s in raw["stages"]]
+        valid_fields = set(StageWeights.__dataclass_fields__.keys())
+        stages = [
+            StageWeights(**{k: int(v) for k, v in s.items() if k in valid_fields})
+            for s in raw["stages"]
+        ]
         return cls(
             stages=stages,
             ply2_discount_pct=int(raw.get("ply2_discount_pct", 45)),
-            beam_width=int(raw.get("beam_width", 4)),
-            mulligan_min_total_cells=int(raw.get("mulligan_min_total_cells", 30)),
-            mulligan_max_total_cells=int(raw.get("mulligan_max_total_cells", 54)),
+            beam_width=int(raw.get("beam_width", 8)),
+            mulligan_min_total_cells=int(raw.get("mulligan_min_total_cells", 40)),
+            mulligan_max_total_cells=int(raw.get("mulligan_max_total_cells", 99)),
             mulligan_min_big_cards=int(raw.get("mulligan_min_big_cards", 1)),
-            mulligan_max_big_cards=int(raw.get("mulligan_max_big_cards", 3)),
+            mulligan_max_big_cards=int(raw.get("mulligan_max_big_cards", 4)),
         )
 
     def to_c_header(self, symbol_name: str = "g_tuned_ai_weights") -> str:
@@ -279,9 +311,15 @@ class WeightsConfig:
                 f"            .w_advance      = {int(st.w_advance)},",
                 f"            .w_block        = {int(st.w_block)},",
                 f"            .p_sp_unit      = {int(st.p_sp_unit)},",
-                f"            .p_dead_hole_1  = {int(st.p_dead_hole_1)},",
-                f"            .p_dead_hole_2  = {int(st.p_dead_hole_2)},",
-                f"            .pass_threshold = {int(st.pass_threshold)}",
+                f"            .p_dead_hole_1     = {int(st.p_dead_hole_1)},",
+                f"            .p_dead_hole_2     = {int(st.p_dead_hole_2)},",
+                f"            .pass_threshold    = {int(st.pass_threshold)},",
+                f"            .w_frontier        = {int(st.w_frontier)},",
+                f"            .w_territory       = {int(st.w_territory)},",
+                f"            .p_enemy_sp        = {int(st.p_enemy_sp)},",
+                f"            .w_sp_anchor       = {int(st.w_sp_anchor)},",
+                f"            .w_enemy_overwrite = {int(st.w_enemy_overwrite)},",
+                f"            .w_big_card        = {int(st.w_big_card)}",
                 f"        }}{comma}",
             ])
         lines.extend([
@@ -315,6 +353,10 @@ class ScoreBreakdown:
     block_score: int = 0
     sp_cost_penalty: int = 0
     dead_hole_penalty: int = 0
+    frontier_score: int = 0
+    territory_score: int = 0
+    enemy_sp_penalty: int = 0
+    sp_anchor_score: int = 0
     ply1_score: int = 0
     ply2_score: int = 0
 
@@ -328,6 +370,10 @@ class ScoreBreakdown:
             block_score=int(c_obj.block_score),
             sp_cost_penalty=int(c_obj.sp_cost_penalty),
             dead_hole_penalty=int(c_obj.dead_hole_penalty),
+            frontier_score=int(c_obj.frontier_score),
+            territory_score=int(c_obj.territory_score),
+            enemy_sp_penalty=int(c_obj.enemy_sp_penalty),
+            sp_anchor_score=int(c_obj.sp_anchor_score),
             ply1_score=int(c_obj.ply1_score),
             ply2_score=int(c_obj.ply2_score),
         )

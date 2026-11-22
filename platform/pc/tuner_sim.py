@@ -1,14 +1,20 @@
-"""Offline Tableturf Battle simulator, replay inspector, and evolutionary weight tuner (V2-03 §5).
+"""Offline Tableturf Battle simulator, replay inspector, and multi-core league tuner (V2.1).
 
 Uses the exact C99 engine (via py_bridge.py) for head-to-head simultaneous-turn
-self-play so PC-tuned weights transfer bit-for-bit to STM32F407 Flash.
+self-play across real calibrated Splatoon 3 maps and multiple deck archetypes,
+so PC-tuned weights transfer bit-for-bit to STM32 Flash.
 
 Examples:
-    # Benchmark default C99 weights in 20 paired self-play matches:
+    # Benchmark default C99 weights in paired mirror self-play:
     uv run python platform/pc/tuner_sim.py --mode bench --games 20
 
-    # Evolutionary weight tuning + export core/default_weights.h:
-    uv run python platform/pc/tuner_sim.py --mode tune --generations 10 --games 12 --export-header core/default_weights.h
+    # Full multi-map multi-deck suite vs Old V2.0 baseline & Lv.3 NPC archetypes:
+    uv run python platform/pc/tuner_sim.py --mode bench-suite --games 12 --workers 8
+
+    # Multi-core parallel league evolutionary training + export C99 header:
+    uv run python platform/pc/tuner_sim.py --mode tune --generations 16 --population 8 \
+        --games 12 --workers 8 --save-json platform/pc/configs/tuned_weights.json \
+        --export-header core/default_weights.h
 
     # Replay recorded 1016B packets and print Top-4 C99 moves:
     uv run python platform/pc/tuner_sim.py --mode replay --replay-file session.bin
@@ -18,16 +24,20 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
+import os
 import random
 import sys
 import time
-from dataclasses import dataclass
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
 _PC_DIR = Path(__file__).resolve().parent
+_CONFIGS_DIR = _PC_DIR / "configs"
 if str(_PC_DIR) not in sys.path:
     sys.path.insert(0, str(_PC_DIR))
 
@@ -35,7 +45,6 @@ from protocol import (
     BOARD_MAX_SIZE,
     CARD_GRID_SIZE,
     PACKET_SIZE,
-    PREVIEW_NONE,
     BoardCell,
     CardCell,
     DeckSummary,
@@ -43,15 +52,16 @@ from protocol import (
     HandCardInfo,
     TableturfStatePacket,
 )
-from py_bridge import AIActionType, AIDecision, StageWeights, TableturfCoreBridge, WeightsConfig
+from py_bridge import AIActionType, StageWeights, TableturfCoreBridge, WeightsConfig
 
 
 # ---------------------------------------------------------------------------
-# Realistic 15-Card Starter Deck (Splatoon 3 Tableturf Battle)
+# Realistic 15-Card Deck Archetypes (Splatoon 3 Tableturf Battle)
 # ---------------------------------------------------------------------------
 
 def _card_from_ascii(name: str, sp_cost: int, pattern: Sequence[str]) -> HandCardInfo:
     """Build an 8x8 HandCardInfo centered in the 8x8 grid ('.'=empty, '#'=normal, 'S'=special)."""
+    _ = name
     grid = np.zeros((CARD_GRID_SIZE, CARD_GRID_SIZE), dtype=np.uint8)
     h = len(pattern)
     w = max(len(row) for row in pattern)
@@ -70,7 +80,7 @@ def _card_from_ascii(name: str, sp_cost: int, pattern: Sequence[str]) -> HandCar
 
 
 def build_starter_deck() -> List[HandCardInfo]:
-    """Return a 15-card Splatoon 3 Starter-style deck (sizes 3..15)."""
+    """Return a 15-card Splatoon 3 Starter-style balanced deck (sizes 3..15)."""
     specs: List[Tuple[str, int, Sequence[str]]] = [
         ("Smallfry", 1, [".S", "##"]),
         ("BurstBomb", 2, [".#.", "#S#", ".#."]),
@@ -91,19 +101,403 @@ def build_starter_deck() -> List[HandCardInfo]:
     return [_card_from_ascii(n, sp, pat) for n, sp, pat in specs]
 
 
-def _swap_board_perspective(board: np.ndarray) -> np.ndarray:
-    """Return a 180-degree rotated, owner-swapped view of the 27x27 board for Player B."""
-    flipped = np.rot90(board, k=2).copy()
-    out = flipped.copy()
-    out[flipped == int(BoardCell.MY_NORMAL)] = int(BoardCell.ENEMY_NORMAL)
-    out[flipped == int(BoardCell.MY_SPECIAL)] = int(BoardCell.ENEMY_SPECIAL)
-    out[flipped == int(BoardCell.ENEMY_NORMAL)] = int(BoardCell.MY_NORMAL)
-    out[flipped == int(BoardCell.ENEMY_SPECIAL)] = int(BoardCell.MY_SPECIAL)
+def build_lv3_boss_heavy_deck() -> List[HandCardInfo]:
+    """Lv.3 NPC Boss style deck: long spears, wide wall-sealers, and giant 11..16-cell crushers."""
+    specs: List[Tuple[str, int, Sequence[str]]] = [
+        ("Smallfry", 1, ["S#"]),
+        ("CurlingBomb", 1, ["#S#"]),
+        ("SquidBeakon", 1, [".#.", "#S#"]),
+        ("SplatCharger", 2, ["#", "S", "#", "#", "#"]),
+        ("ELiter4K", 3, ["#", "#", "S", "#", "#", "#", "#"]),
+        ("Zapfish", 2, ["##.", ".S#", "..#"]),
+        ("SplatanaStamper", 3, ["######", "..S...", "..#..."]),
+        ("TentaMissiles", 4, ["#..#", "#S##", "##.#", "#..#"]),
+        ("DynamoRoller", 4, ["#####", "..S..", ".###.", "..#.."]),
+        ("UltraStamp", 4, ["####", "####", ".S#.", ".#.."]),
+        ("HydraSplatling", 4, ["..###", ".#S##", "#####", "..#.."]),
+        ("CrabTank", 5, [".###.", "#####", "#S###", ".#.#."]),
+        ("BooyahBomb", 5, [".###.", "#####", "##S##", ".###."]),
+        ("TripleInkstrike", 5, ["##..##", "##S.##", "..####", "..##.."]),
+        ("Cohozuna", 6, [".####.", "######", "##S###", "######"]),
+    ]
+    return [_card_from_ascii(n, sp, pat) for n, sp, pat in specs]
+
+
+def build_chokepoint_rush_deck() -> List[HandCardInfo]:
+    """Aggressive midfield rush & chokepoint wall-sealing deck with long spanning geometries."""
+    specs: List[Tuple[str, int, Sequence[str]]] = [
+        ("PointSensor", 1, ["S#"]),
+        ("InkMine", 1, ["S#", ".#"]),
+        ("Squiffer", 2, ["##S##"]),
+        ("Bamboozler", 2, ["####S"]),
+        ("SplatCharger", 2, ["#S###"]),
+        ("ELiter4K", 3, ["###S###"]),
+        ("SplatanaWiper", 2, ["#####", "..S.."]),
+        ("CarbonRoller", 3, ["####", ".S#.", "..#."]),
+        ("SplatanaStamper", 3, ["######", "..S...", "..#..."]),
+        ("FlingzaRoller", 3, ["#####", "#S...", "#....", "#...."]),
+        ("SplatRoller", 4, ["####", "####", "..S."]),
+        ("Reefslider", 4, [".#####", "#S####", ".#...."]),
+        ("WaveBreaker", 4, ["#...#", ".#.#.", "..S..", ".#.#.", "#...#"]),
+        ("KillerWail51", 4, ["######", "..S...", "######"]),
+        ("BigSwigRoller", 5, ["######", "##S###", "..###."]),
+    ]
+    return [_card_from_ascii(n, sp, pat) for n, sp, pat in specs]
+
+
+def build_sp_combo_control_deck() -> List[HandCardInfo]:
+    """High-efficiency SP farming deck with micro fillers (1-2 cell) and 3 giant SP finishers."""
+    specs: List[Tuple[str, int, Sequence[str]]] = [
+        ("AngleShooter", 1, ["S"]),
+        ("Smallfry", 1, ["S#"]),
+        ("Sprinkler", 1, ["#S", "#."]),
+        ("SplatBomb", 2, ["S#", "##"]),
+        ("SuctionBomb", 2, ["#S", "##"]),
+        ("BurstBomb", 2, [".#.", "#S#", ".#."]),
+        ("FizzyBomb", 2, ["##.", ".S#", ".#."]),
+        ("SplattershotJr", 2, ["###", "#S#"]),
+        ("Aerospray", 2, [".##", "#S#", "##."]),
+        ("LunaBlaster", 3, ["###", "#S#", ".##"]),
+        ("TriSlosher", 3, ["#.#", "#S#", "###"]),
+        ("Tacticooler", 4, ["####", "#S##", "###."]),
+        ("BigBubbler", 5, [".###.", "##S##", "#####", ".###."]),
+        ("Octavio", 5, [".##.", "####", "#S##", "####"]),
+        ("Megalodontia", 6, [".###.", "#####", "##S##", "#####"]),
+    ]
+    return [_card_from_ascii(n, sp, pat) for n, sp, pat in specs]
+
+
+def build_deck_pool() -> Dict[str, List[HandCardInfo]]:
+    return {
+        "starter_balanced": build_starter_deck(),
+        "lv3_boss_heavy": build_lv3_boss_heavy_deck(),
+        "chokepoint_rush": build_chokepoint_rush_deck(),
+        "sp_combo_control": build_sp_combo_control_deck(),
+    }
+
+
+DECK_ARCHETYPES: Tuple[str, ...] = (
+    "starter_balanced",
+    "lv3_boss_heavy",
+    "chokepoint_rush",
+    "sp_combo_control",
+)
+
+
+# ---------------------------------------------------------------------------
+# Multi-Map Arena Definitions (Real Calibrated Switch Maps + Classic Archetypes)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class MapSpec:
+    name: str
+    playable_mask: np.ndarray  # (27, 27) bool: True = playable EMPTY, False = WALL
+    spawn_a: Tuple[int, int]   # Player A starting special tile (bottom/own side)
+    spawn_b: Tuple[int, int]   # Player B starting special tile (exact 180-deg mirror of spawn_a)
+    r_sum: int                 # r_min + r_max for exact 180-deg rotational symmetry
+    c_sum: int                 # c_min + c_max for exact 180-deg rotational symmetry
+
+    @property
+    def center_row(self) -> int:
+        return self.r_sum // 2
+
+    @property
+    def center_col(self) -> int:
+        return self.c_sum // 2
+
+    def create_initial_board(self) -> np.ndarray:
+        board = np.full((BOARD_MAX_SIZE, BOARD_MAX_SIZE), int(BoardCell.WALL), dtype=np.uint8)
+        board[self.playable_mask] = int(BoardCell.EMPTY)
+        board[self.spawn_a[0], self.spawn_a[1]] = int(BoardCell.MY_SPECIAL)
+        board[self.spawn_b[0], self.spawn_b[1]] = int(BoardCell.ENEMY_SPECIAL)
+        return board
+
+
+def _load_playable_mask_from_json(path: Path) -> Optional[np.ndarray]:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        wm = np.array(data["board"]["wall_mask"], dtype=np.uint8)
+        if wm.shape != (BOARD_MAX_SIZE, BOARD_MAX_SIZE):
+            return None
+        return wm == 0
+    except Exception:
+        return None
+
+
+def _make_map_spec(
+    name: str,
+    playable_mask: np.ndarray,
+    spawn_a: Tuple[int, int],
+) -> MapSpec:
+    rs, cs = np.where(playable_mask)
+    r_sum = int(rs.min()) + int(rs.max())
+    c_sum = int(cs.min()) + int(cs.max())
+    spawn_b = (r_sum - spawn_a[0], c_sum - spawn_a[1])
+
+    # Enforce strict 180-degree symmetry inside the map bounding box
+    sym_mask = playable_mask.copy()
+    for r, c in zip(rs, cs):
+        mr, mc = r_sum - int(r), c_sum - int(c)
+        if 0 <= mr < BOARD_MAX_SIZE and 0 <= mc < BOARD_MAX_SIZE:
+            if not playable_mask[mr, mc]:
+                sym_mask[int(r), int(c)] = False
+    sym_mask[spawn_a[0], spawn_a[1]] = True
+    sym_mask[spawn_b[0], spawn_b[1]] = True
+
+    return MapSpec(
+        name=name,
+        playable_mask=sym_mask,
+        spawn_a=spawn_a,
+        spawn_b=spawn_b,
+        r_sum=r_sum,
+        c_sum=c_sum,
+    )
+
+
+def build_arena_maps() -> Dict[str, MapSpec]:
+    """Build 6 symmetric Tableturf maps (4 real calibrated Switch maps + 2 synthetic classics)."""
+    maps: Dict[str, MapSpec] = {}
+
+    # 1. Main Street (9x26 narrow corridor)
+    ms_mask = np.zeros((BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=bool)
+    ms_mask[0:26, 9:18] = True
+    maps["main_street"] = _make_map_spec("main_street", ms_mask, spawn_a=(21, 13))
+
+    # 2. Thunder Point (real calibrated Z-offset battleground)
+    tp_mask = _load_playable_mask_from_json(_CONFIGS_DIR / "map_config_thunder_point.json")
+    if tp_mask is None:
+        tp_mask = np.zeros((BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=bool)
+        tp_mask[2:9, 13:21] = True
+        tp_mask[9:17, 5:21] = True
+        tp_mask[17:24, 5:13] = True
+    maps["thunder_point"] = _make_map_spec("thunder_point", tp_mask, spawn_a=(20, 8))
+
+    # 3. Double Gemini (real calibrated 18x17 hourglass chokepoint bridge)
+    dg_mask = _load_playable_mask_from_json(_CONFIGS_DIR / "map_config_auto_18x17_246c_fe56a7.json")
+    if dg_mask is None:
+        dg_mask = np.zeros((BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=bool)
+        dg_mask[4:10, 5:22] = True
+        dg_mask[10:16, 10:17] = True
+        dg_mask[16:22, 5:22] = True
+    maps["double_gemini"] = _make_map_spec("double_gemini", dg_mask, spawn_a=(18, 13))
+
+    # 4. Double Diamond (real calibrated 25x17 twin diamond waist)
+    dd_mask = _load_playable_mask_from_json(_CONFIGS_DIR / "map_config_auto_25x17_249c_0fdb02.json")
+    if dd_mask is None:
+        dd_mask = np.zeros((BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=bool)
+        for r in range(1, 26):
+            half_w = min(r - 1, 25 - r)
+            if abs(r - 13) <= 3:
+                half_w = 4 + abs(r - 13)
+            half_w = min(half_w, 8)
+            dd_mask[r, 13 - half_w : 13 + half_w + 1] = True
+    maps["double_diamond"] = _make_map_spec("double_diamond", dd_mask, spawn_a=(20, 13))
+
+    # 5. Box Seats (17x17 wide-open square — tests open-field Voronoi & SP fights)
+    bs_mask = np.zeros((BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=bool)
+    bs_mask[5:22, 5:22] = True
+    maps["box_seats"] = _make_map_spec("box_seats", bs_mask, spawn_a=(18, 13))
+
+    # 6. Lakefront (17x21 twin side corridors around central 5x5 obstacle island)
+    lf_mask = np.zeros((BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=bool)
+    lf_mask[5:22, 3:24] = True
+    lf_mask[11:16, 11:16] = False
+    maps["lakefront"] = _make_map_spec("lakefront", lf_mask, spawn_a=(19, 13))
+
+    return maps
+
+
+ARENA_MAP_NAMES: Tuple[str, ...] = (
+    "main_street",
+    "thunder_point",
+    "double_gemini",
+    "double_diamond",
+    "box_seats",
+    "lakefront",
+)
+
+
+# ---------------------------------------------------------------------------
+# Baseline & Lv.3 NPC Sparring Opponent Archetypes
+# ---------------------------------------------------------------------------
+
+def old_v20_baseline_weights() -> WeightsConfig:
+    """Exact pre-V2.1 hand-tuned weights (the baseline that lost to Lv.3 NPCs on Switch)."""
+    return WeightsConfig(
+        stages=[
+            StageWeights(
+                w_area=120, w_sp_gain=450, w_near_sp=50, w_advance=35, w_block=40,
+                p_sp_unit=2000, p_dead_hole_1=400, p_dead_hole_2=200, pass_threshold=-200,
+                w_frontier=0, w_territory=0, p_enemy_sp=0, w_sp_anchor=0, w_enemy_overwrite=0, w_big_card=0,
+            ),
+            StageWeights(
+                w_area=150, w_sp_gain=400, w_near_sp=40, w_advance=15, w_block=30,
+                p_sp_unit=700, p_dead_hole_1=600, p_dead_hole_2=300, pass_threshold=-100,
+                w_frontier=0, w_territory=0, p_enemy_sp=0, w_sp_anchor=0, w_enemy_overwrite=0, w_big_card=0,
+            ),
+            StageWeights(
+                w_area=240, w_sp_gain=100, w_near_sp=10, w_advance=5, w_block=15,
+                p_sp_unit=100, p_dead_hole_1=150, p_dead_hole_2=50, pass_threshold=-400,
+                w_frontier=0, w_territory=0, p_enemy_sp=0, w_sp_anchor=0, w_enemy_overwrite=0, w_big_card=0,
+            ),
+        ],
+        ply2_discount_pct=45,
+        beam_width=4,
+        mulligan_min_total_cells=28,
+        mulligan_max_total_cells=52,
+        mulligan_min_big_cards=1,
+        mulligan_max_big_cards=3,
+    )
+
+
+def lv3_rush_wall_weights() -> WeightsConfig:
+    """Lv.3 NPC Sparring Profile 1: Aggressive midfield rusher & chokepoint wall-sealer."""
+    return WeightsConfig(
+        stages=[
+            StageWeights(
+                w_area=120, w_sp_gain=420, w_near_sp=50, w_advance=75, w_block=65,
+                p_sp_unit=1900, p_dead_hole_1=350, p_dead_hole_2=160, pass_threshold=-300,
+                w_frontier=140, w_territory=125, p_enemy_sp=650, w_sp_anchor=55, w_enemy_overwrite=50, w_big_card=45,
+            ),
+            StageWeights(
+                w_area=175, w_sp_gain=440, w_near_sp=55, w_advance=30, w_block=60,
+                p_sp_unit=550, p_dead_hole_1=580, p_dead_hole_2=260, pass_threshold=-180,
+                w_frontier=45, w_territory=90, p_enemy_sp=600, w_sp_anchor=75, w_enemy_overwrite=85, w_big_card=20,
+            ),
+            StageWeights(
+                w_area=265, w_sp_gain=100, w_near_sp=10, w_advance=5, w_block=20,
+                p_sp_unit=50, p_dead_hole_1=140, p_dead_hole_2=40, pass_threshold=-450,
+                w_frontier=10, w_territory=30, p_enemy_sp=200, w_sp_anchor=20, w_enemy_overwrite=120, w_big_card=10,
+            ),
+        ],
+        ply2_discount_pct=45,
+        beam_width=6,
+        mulligan_min_total_cells=34,
+        mulligan_max_total_cells=60,
+        mulligan_min_big_cards=1,
+        mulligan_max_big_cards=3,
+    )
+
+
+def lv3_sp_nuker_weights() -> WeightsConfig:
+    """Lv.3 NPC Sparring Profile 2: Patient SP farmer & late-game Special Attack nuker."""
+    return WeightsConfig(
+        stages=[
+            StageWeights(
+                w_area=115, w_sp_gain=680, w_near_sp=95, w_advance=45, w_block=45,
+                p_sp_unit=2200, p_dead_hole_1=450, p_dead_hole_2=220, pass_threshold=-100,
+                w_frontier=75, w_territory=75, p_enemy_sp=800, w_sp_anchor=110, w_enemy_overwrite=40, w_big_card=20,
+            ),
+            StageWeights(
+                w_area=150, w_sp_gain=650, w_near_sp=85, w_advance=15, w_block=45,
+                p_sp_unit=500, p_dead_hole_1=650, p_dead_hole_2=300, pass_threshold=-40,
+                w_frontier=20, w_territory=60, p_enemy_sp=750, w_sp_anchor=120, w_enemy_overwrite=90, w_big_card=10,
+            ),
+            StageWeights(
+                w_area=260, w_sp_gain=100, w_near_sp=10, w_advance=5, w_block=15,
+                p_sp_unit=20, p_dead_hole_1=120, p_dead_hole_2=40, pass_threshold=-450,
+                w_frontier=5, w_territory=20, p_enemy_sp=180, w_sp_anchor=15, w_enemy_overwrite=145, w_big_card=10,
+            ),
+        ],
+        ply2_discount_pct=50,
+        beam_width=6,
+        mulligan_min_total_cells=30,
+        mulligan_max_total_cells=54,
+        mulligan_min_big_cards=1,
+        mulligan_max_big_cards=3,
+    )
+
+
+def lv3_greedy_big_weights() -> WeightsConfig:
+    """Lv.3 NPC Sparring Profile 3: High-tempo big-card area crusher."""
+    return WeightsConfig(
+        stages=[
+            StageWeights(
+                w_area=210, w_sp_gain=380, w_near_sp=45, w_advance=55, w_block=75,
+                p_sp_unit=1600, p_dead_hole_1=520, p_dead_hole_2=240, pass_threshold=-350,
+                w_frontier=85, w_territory=65, p_enemy_sp=500, w_sp_anchor=50, w_enemy_overwrite=70, w_big_card=65,
+            ),
+            StageWeights(
+                w_area=235, w_sp_gain=360, w_near_sp=40, w_advance=20, w_block=65,
+                p_sp_unit=450, p_dead_hole_1=720, p_dead_hole_2=320, pass_threshold=-250,
+                w_frontier=25, w_territory=55, p_enemy_sp=500, w_sp_anchor=60, w_enemy_overwrite=95, w_big_card=35,
+            ),
+            StageWeights(
+                w_area=285, w_sp_gain=80, w_near_sp=10, w_advance=5, w_block=25,
+                p_sp_unit=40, p_dead_hole_1=180, p_dead_hole_2=60, pass_threshold=-480,
+                w_frontier=5, w_territory=20, p_enemy_sp=150, w_sp_anchor=10, w_enemy_overwrite=130, w_big_card=25,
+            ),
+        ],
+        ply2_discount_pct=40,
+        beam_width=6,
+        mulligan_min_total_cells=36,
+        mulligan_max_total_cells=62,
+        mulligan_min_big_cards=2,
+        mulligan_max_big_cards=3,
+    )
+
+
+def get_sparring_suite() -> Dict[str, WeightsConfig]:
+    return {
+        "OldV20": old_v20_baseline_weights(),
+        "Lv3_RushWall": lv3_rush_wall_weights(),
+        "Lv3_SpNuker": lv3_sp_nuker_weights(),
+        "Lv3_GreedyBig": lv3_greedy_big_weights(),
+    }
+
+
+def get_full_league_suite() -> Dict[str, WeightsConfig]:
+    """Full 7-opponent suite: OldV20 + realistic Switch 1-Ply Lv.3 NPCs + 2-Ply Lv.3 Masters."""
+    npc_rush = lv3_rush_wall_weights()
+    npc_rush.ply2_discount_pct = 0
+    npc_nuke = lv3_sp_nuker_weights()
+    npc_nuke.ply2_discount_pct = 0
+    npc_big = lv3_greedy_big_weights()
+    npc_big.ply2_discount_pct = 0
+    return {
+        "OldV20": old_v20_baseline_weights(),
+        "NPC_Lv3_Rush": npc_rush,
+        "NPC_Lv3_Nuke": npc_nuke,
+        "NPC_Lv3_Big": npc_big,
+        "Lv3_RushWall": lv3_rush_wall_weights(),
+        "Lv3_SpNuker": lv3_sp_nuker_weights(),
+        "Lv3_GreedyBig": lv3_greedy_big_weights(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Board Perspective Helpers & Match Simulator
+# ---------------------------------------------------------------------------
+
+def _swap_board_perspective_bbox(board: np.ndarray, r_sum: int, c_sum: int) -> np.ndarray:
+    """Return an exact 180-degree rotated, owner-swapped board aligned to map bbox (r_sum, c_sum)."""
+    out = np.full_like(board, int(BoardCell.WALL))
+    # Map src [r0..r1, c0..c1] -> dst [r_sum-r1..r_sum-r0, c_sum-c1..c_sum-c0]
+    src_r0 = max(0, r_sum - (BOARD_MAX_SIZE - 1))
+    src_r1 = min(BOARD_MAX_SIZE - 1, r_sum)
+    src_c0 = max(0, c_sum - (BOARD_MAX_SIZE - 1))
+    src_c1 = min(BOARD_MAX_SIZE - 1, c_sum)
+
+    sub = board[src_r0 : src_r1 + 1, src_c0 : src_c1 + 1]
+    flipped = np.rot90(sub, k=2)
+    dst_r0 = r_sum - src_r1
+    dst_r1 = r_sum - src_r0
+    dst_c0 = c_sum - src_c1
+    dst_c1 = c_sum - src_c0
+
+    swapped = flipped.copy()
+    swapped[flipped == int(BoardCell.MY_NORMAL)] = int(BoardCell.ENEMY_NORMAL)
+    swapped[flipped == int(BoardCell.MY_SPECIAL)] = int(BoardCell.ENEMY_SPECIAL)
+    swapped[flipped == int(BoardCell.ENEMY_NORMAL)] = int(BoardCell.MY_NORMAL)
+    swapped[flipped == int(BoardCell.ENEMY_SPECIAL)] = int(BoardCell.MY_SPECIAL)
+    out[dst_r0 : dst_r1 + 1, dst_c0 : dst_c1 + 1] = swapped
     return out
 
 
-def _unflip_coord(r: int, c: int) -> Tuple[int, int]:
-    return (BOARD_MAX_SIZE - 1) - r, (BOARD_MAX_SIZE - 1) - c
+def _unflip_coord_bbox(r: int, c: int, r_sum: int, c_sum: int) -> Tuple[int, int]:
+    return r_sum - r, c_sum - c
 
 
 def _extract_placed_cells(
@@ -154,6 +548,7 @@ class MatchResult:
     passes_b: int
     specials_a: int
     specials_b: int
+    map_name: str = "main_street"
 
     @property
     def diff(self) -> int:
@@ -161,31 +556,30 @@ class MatchResult:
 
 
 class TableturfMatchSim:
-    """Fast simultaneous-turn 12-turn Tableturf Battle simulator on Main Street (9x26)."""
+    """Fast simultaneous-turn 12-turn Tableturf Battle simulator across multiple maps & decks."""
 
     def __init__(self, bridge: TableturfCoreBridge) -> None:
         self.bridge = bridge
-        self._base_deck = build_starter_deck()
-
-    def _init_main_street_board(self) -> np.ndarray:
-        board = np.full((BOARD_MAX_SIZE, BOARD_MAX_SIZE), int(BoardCell.WALL), dtype=np.uint8)
-        board[0:26, 9:18] = int(BoardCell.EMPTY)
-        # Symmetric start specials (Player A bottom, Player B top)
-        board[22, 13] = int(BoardCell.MY_SPECIAL)
-        board[4, 13] = int(BoardCell.ENEMY_SPECIAL)
-        return board
+        self.maps: Dict[str, MapSpec] = build_arena_maps()
+        self.decks: Dict[str, List[HandCardInfo]] = build_deck_pool()
 
     def play_match(
         self,
         weights_a: Optional[WeightsConfig],
         weights_b: Optional[WeightsConfig],
         seed: int = 0,
+        map_name: str = "main_street",
+        deck_a_name: str = "starter_balanced",
+        deck_b_name: str = "starter_balanced",
     ) -> MatchResult:
         rng = random.Random(seed)
-        board = self._init_main_street_board()
+        mspec = self.maps[map_name]
+        board = mspec.create_initial_board()
+        r_sum, c_sum = mspec.r_sum, mspec.c_sum
+        center_r, center_c = mspec.center_row, mspec.center_col
 
-        deck_a = [copy.deepcopy(c) for c in self._base_deck]
-        deck_b = [copy.deepcopy(c) for c in self._base_deck]
+        deck_a = [copy.deepcopy(c) for c in self.decks[deck_a_name]]
+        deck_b = [copy.deepcopy(c) for c in self.decks[deck_b_name]]
         rng.shuffle(deck_a)
         rng.shuffle(deck_b)
 
@@ -202,8 +596,10 @@ class TableturfMatchSim:
             pkt_m = TableturfStatePacket(
                 game_phase=GamePhase.MULLIGAN,
                 turn_left=12,
+                board_center_row=center_r,
+                board_center_col=center_c,
                 hand=hand,
-                board=board if is_a else _swap_board_perspective(board),
+                board=board if is_a else _swap_board_perspective_bbox(board, r_sum, c_sum),
             )
             dec_m = self.bridge.compute_best_move(pkt_m, w)
             if dec_m.action_type == AIActionType.MULLIGAN_REDRAW:
@@ -218,8 +614,8 @@ class TableturfMatchSim:
                 turn_left=turn_left,
                 my_sp=sp_a,
                 cursor_slot=0,
-                board_center_row=13,
-                board_center_col=13,
+                board_center_row=center_r,
+                board_center_col=center_c,
                 deck_info=_make_deck_summary(deck_a),
                 hand=hand_a,
                 board=board,
@@ -230,11 +626,11 @@ class TableturfMatchSim:
                 turn_left=turn_left,
                 my_sp=sp_b,
                 cursor_slot=0,
-                board_center_row=13,
-                board_center_col=13,
+                board_center_row=center_r,
+                board_center_col=center_c,
                 deck_info=_make_deck_summary(deck_b),
                 hand=hand_b,
-                board=_swap_board_perspective(board),
+                board=_swap_board_perspective_bbox(board, r_sum, c_sum),
             )
 
             dec_a = self.bridge.compute_best_move(pkt_a, weights_a)
@@ -266,7 +662,7 @@ class TableturfMatchSim:
                     sp_b -= int(card_b.sp_cost)
                     specials_b += 1
                 for br_f, bc_f, is_sp in _extract_placed_cells(card_b, dec_b.rotation, dec_b.anchor_row, dec_b.anchor_col):
-                    br, bc = _unflip_coord(br_f, bc_f)
+                    br, bc = _unflip_coord_bbox(br_f, bc_f, r_sum, c_sum)
                     if 0 <= br < BOARD_MAX_SIZE and 0 <= bc < BOARD_MAX_SIZE:
                         cells_b[(br, bc)] = is_sp
             else:
@@ -303,7 +699,6 @@ class TableturfMatchSim:
                     elif size_b < size_a:
                         board[r, c] = int(BoardCell.ENEMY_NORMAL)
                     else:
-                        # Equal card size collision -> becomes neutral wall!
                         board[r, c] = int(BoardCell.WALL)
 
             # Check SP activation across all special tiles on board
@@ -335,12 +730,86 @@ class TableturfMatchSim:
             passes_b=passes_b,
             specials_a=specials_a,
             specials_b=specials_b,
+            map_name=map_name,
         )
 
 
 # ---------------------------------------------------------------------------
-# Paired Evaluation & Evolutionary Weight Tuning
+# Multi-Core Parallel Evaluation & Match Scheduling
 # ---------------------------------------------------------------------------
+
+_WORKER_SIM: Optional[TableturfMatchSim] = None
+
+
+def _worker_init() -> None:
+    global _WORKER_SIM
+    bridge = TableturfCoreBridge()
+    _WORKER_SIM = TableturfMatchSim(bridge)
+
+
+def _weights_from_dict(d: dict) -> WeightsConfig:
+    valid_fields = set(StageWeights.__dataclass_fields__.keys())
+    stages = [
+        StageWeights(**{k: int(v) for k, v in s.items() if k in valid_fields})
+        for s in d["stages"]
+    ]
+    return WeightsConfig(
+        stages=stages,
+        ply2_discount_pct=int(d["ply2_discount_pct"]),
+        beam_width=int(d["beam_width"]),
+        mulligan_min_total_cells=int(d["mulligan_min_total_cells"]),
+        mulligan_max_total_cells=int(d["mulligan_max_total_cells"]),
+        mulligan_min_big_cards=int(d["mulligan_min_big_cards"]),
+        mulligan_max_big_cards=int(d["mulligan_max_big_cards"]),
+    )
+
+
+def _worker_eval_pair_batch(
+    payload: Tuple[dict, dict, List[Tuple[str, str, str, int]]]
+) -> List[Tuple[str, float, int]]:
+    """Run a batch of side-swapped paired matches inside a worker process."""
+    assert _WORKER_SIM is not None
+    w_chal = _weights_from_dict(payload[0])
+    w_opp = _weights_from_dict(payload[1])
+    out: List[Tuple[str, float, int]] = []
+    for map_name, deck_a, deck_b, seed in payload[2]:
+        # Game 1: challenger is Player A (deck_a), opponent is Player B (deck_b)
+        r1 = _WORKER_SIM.play_match(w_chal, w_opp, seed=seed, map_name=map_name, deck_a_name=deck_a, deck_b_name=deck_b)
+        # Game 2: opponent is Player A (deck_a), challenger is Player B (deck_b) -> exact deal & deck swap!
+        r2 = _WORKER_SIM.play_match(w_opp, w_chal, seed=seed, map_name=map_name, deck_a_name=deck_a, deck_b_name=deck_b)
+        d1 = r1.diff
+        d2 = -r2.diff
+        w1 = 1.0 if d1 > 0 else (0.5 if d1 == 0 else 0.0)
+        w2 = 1.0 if d2 > 0 else (0.5 if d2 == 0 else 0.0)
+        out.append((map_name, w1 + w2, d1 + d2))
+    return out
+
+
+DEFAULT_DECK_MATCHUPS: Tuple[Tuple[str, str], ...] = (
+    ("starter_balanced", "starter_balanced"),
+    ("lv3_boss_heavy", "lv3_boss_heavy"),
+    ("chokepoint_rush", "chokepoint_rush"),
+    ("sp_combo_control", "sp_combo_control"),
+    ("starter_balanced", "lv3_boss_heavy"),
+    ("chokepoint_rush", "sp_combo_control"),
+)
+
+
+def build_match_schedule(
+    num_pairs: int,
+    base_seed: int,
+    maps: Sequence[str] = ARENA_MAP_NAMES,
+    deck_matchups: Sequence[Tuple[str, str]] = DEFAULT_DECK_MATCHUPS,
+) -> List[Tuple[str, str, str, int]]:
+    """Create a deterministic, balanced multi-map + multi-deck schedule of paired games."""
+    schedule: List[Tuple[str, str, str, int]] = []
+    for i in range(num_pairs):
+        map_name = maps[i % len(maps)]
+        deck_a, deck_b = deck_matchups[(i // len(maps) + i) % len(deck_matchups)]
+        seed = base_seed + i * 31
+        schedule.append((map_name, deck_a, deck_b, seed))
+    return schedule
+
 
 def evaluate_weights_paired(
     sim: TableturfMatchSim,
@@ -348,21 +817,25 @@ def evaluate_weights_paired(
     baseline: WeightsConfig,
     num_pairs: int = 10,
     base_seed: int = 42,
+    map_name: str = "main_street",
+    deck_a_name: str = "starter_balanced",
+    deck_b_name: str = "starter_balanced",
 ) -> Tuple[float, float]:
-    """Play num_pairs * 2 games swapping sides to eliminate spawn/deal bias.
-
-    Returns:
-        (win_rate in [0, 1], mean_score_diff)
-    """
+    """Play num_pairs * 2 games swapping sides to eliminate spawn/deal bias."""
     wins = 0.0
     total_diff = 0
     total_games = num_pairs * 2
 
     for i in range(num_pairs):
         seed = base_seed + i * 17
-        r1 = sim.play_match(challenger, baseline, seed=seed)
-        r2 = sim.play_match(baseline, challenger, seed=seed)
-
+        r1 = sim.play_match(
+            challenger, baseline, seed=seed,
+            map_name=map_name, deck_a_name=deck_a_name, deck_b_name=deck_b_name,
+        )
+        r2 = sim.play_match(
+            baseline, challenger, seed=seed,
+            map_name=map_name, deck_a_name=deck_a_name, deck_b_name=deck_b_name,
+        )
         d1 = r1.diff
         d2 = -r2.diff
         total_diff += d1 + d2
@@ -375,32 +848,178 @@ def evaluate_weights_paired(
     return wins / total_games, total_diff / total_games
 
 
-def mutate_weights(base: WeightsConfig, rng: random.Random, scale: float = 0.25) -> WeightsConfig:
-    """Produce a bounded random perturbation of WeightsConfig (V2-03 §4 search ranges)."""
-    cand = copy.deepcopy(base)
-    bounds = {
-        "w_area": (80, 300),
-        "w_sp_gain": (0, 800),
-        "w_near_sp": (0, 120),
-        "w_advance": (0, 120),
-        "w_block": (10, 100),
-        "p_sp_unit": (0, 2500),
-        "p_dead_hole_1": (0, 1200),
-        "p_dead_hole_2": (0, 600),
-        "pass_threshold": (-500, 500),
+def evaluate_matchup_suite(
+    challenger: WeightsConfig,
+    opponent: WeightsConfig,
+    schedule: Sequence[Tuple[str, str, str, int]],
+    sim: Optional[TableturfMatchSim] = None,
+    pool: Optional[ProcessPoolExecutor] = None,
+    workers: int = 1,
+) -> Tuple[float, float, Dict[str, Tuple[float, float]]]:
+    """Evaluate challenger vs opponent across a multi-map/multi-deck schedule (serial or parallel).
+
+    Returns:
+        (overall_win_rate, overall_avg_diff, per_map_stats[map_name] -> (wr, diff))
+    """
+    if not schedule:
+        return 0.5, 0.0, {}
+
+    results: List[Tuple[str, float, int]] = []
+    if pool is not None and workers > 1 and len(schedule) >= 2:
+        w_chal_d = asdict(challenger)
+        w_opp_d = asdict(opponent)
+        n_chunks = min(len(schedule), workers * 2)
+        chunks: List[List[Tuple[str, str, str, int]]] = [[] for _ in range(n_chunks)]
+        for idx, item in enumerate(schedule):
+            chunks[idx % n_chunks].append(item)
+        payloads = [(w_chal_d, w_opp_d, ch) for ch in chunks if ch]
+        for batch_res in pool.map(_worker_eval_pair_batch, payloads):
+            results.extend(batch_res)
+    else:
+        assert sim is not None
+        for map_name, deck_a, deck_b, seed in schedule:
+            r1 = sim.play_match(challenger, opponent, seed=seed, map_name=map_name, deck_a_name=deck_a, deck_b_name=deck_b)
+            r2 = sim.play_match(opponent, challenger, seed=seed, map_name=map_name, deck_a_name=deck_a, deck_b_name=deck_b)
+            d1 = r1.diff
+            d2 = -r2.diff
+            w1 = 1.0 if d1 > 0 else (0.5 if d1 == 0 else 0.0)
+            w2 = 1.0 if d2 > 0 else (0.5 if d2 == 0 else 0.0)
+            results.append((map_name, w1 + w2, d1 + d2))
+
+    total_games = len(results) * 2
+    total_wins = sum(r[1] for r in results)
+    total_diff = sum(r[2] for r in results)
+
+    map_acc: Dict[str, List[float]] = {}
+    for m_name, w_pair, d_pair in results:
+        if m_name not in map_acc:
+            map_acc[m_name] = [0.0, 0.0, 0.0]
+        map_acc[m_name][0] += w_pair
+        map_acc[m_name][1] += float(d_pair)
+        map_acc[m_name][2] += 2.0
+
+    per_map = {
+        m: (vals[0] / vals[2], vals[1] / vals[2])
+        for m, vals in map_acc.items()
     }
-    for st in cand.stages:
-        for field_name, (lo, hi) in bounds.items():
-            if rng.random() < 0.35:
+    return total_wins / total_games, total_diff / total_games, per_map
+
+
+# ---------------------------------------------------------------------------
+# Evolutionary Variation Operators (V2.1 Full 15-Dim Stage Search + Crossover)
+# ---------------------------------------------------------------------------
+
+STAGE_WEIGHT_BOUNDS: Dict[str, Tuple[int, int]] = {
+    "w_area": (80, 300),
+    "w_sp_gain": (0, 800),
+    "w_near_sp": (0, 120),
+    "w_advance": (0, 120),
+    "w_block": (10, 100),
+    "p_sp_unit": (0, 2500),
+    "p_dead_hole_1": (0, 1200),
+    "p_dead_hole_2": (0, 600),
+    "pass_threshold": (-500, 500),
+    # V2.1 Tactical Fields
+    "w_frontier": (0, 200),
+    "w_territory": (0, 200),
+    "p_enemy_sp": (0, 1200),
+    "w_sp_anchor": (0, 160),
+    "w_enemy_overwrite": (0, 200),
+    "w_big_card": (0, 160),
+}
+
+
+def mutate_weights(
+    base: WeightsConfig,
+    rng: random.Random,
+    scale: float = 0.25,
+    focus_stage: Optional[int] = None,
+) -> WeightsConfig:
+    """Produce a bounded random perturbation across V2.1 stage weights & search params.
+
+    When focus_stage is 0, 1, or 2, performs a surgical mutation on that single game phase
+    so improvements in Early/Mid/Late don't get masked by noise in other phases.
+    """
+    cand = copy.deepcopy(base)
+    stage_indices = [focus_stage] if focus_stage in (0, 1, 2) else [0, 1, 2]
+    field_prob = 0.45 if focus_stage in (0, 1, 2) else 0.28
+    for idx in stage_indices:
+        st = cand.stages[idx]
+        for field_name, (lo, hi) in STAGE_WEIGHT_BOUNDS.items():
+            if rng.random() < field_prob:
                 cur = getattr(st, field_name)
                 span = hi - lo
-                delta = int(round(rng.gauss(0.0, span * scale * 0.35)))
+                delta = int(round(rng.gauss(0.0, span * scale * 0.32)))
                 setattr(st, field_name, max(lo, min(hi, cur + delta)))
 
-    if rng.random() < 0.25:
+    if focus_stage is None and rng.random() < 0.25:
         cand.ply2_discount_pct = max(30, min(60, cand.ply2_discount_pct + rng.randint(-6, 6)))
+    if focus_stage in (None, 0) and rng.random() < 0.20:
+        cand.mulligan_min_total_cells = max(24, min(46, cand.mulligan_min_total_cells + rng.randint(-3, 3)))
+        cand.mulligan_max_total_cells = max(
+            cand.mulligan_min_total_cells + 12,
+            min(99, cand.mulligan_max_total_cells + rng.randint(-3, 3)),
+        )
     return cand
 
+
+def crossover_weights(parent_a: WeightsConfig, parent_b: WeightsConfig, rng: random.Random) -> WeightsConfig:
+    """Combine two elite weight profiles via stage- and field-level uniform crossover."""
+    child = copy.deepcopy(parent_a)
+    for i in range(3):
+        if rng.random() < 0.35:
+            child.stages[i] = copy.deepcopy(parent_b.stages[i])
+        else:
+            for field_name in STAGE_WEIGHT_BOUNDS:
+                if rng.random() < 0.50:
+                    setattr(child.stages[i], field_name, getattr(parent_b.stages[i], field_name))
+    if rng.random() < 0.50:
+        child.ply2_discount_pct = parent_b.ply2_discount_pct
+    if rng.random() < 0.50:
+        child.mulligan_min_total_cells = parent_b.mulligan_min_total_cells
+        child.mulligan_max_total_cells = parent_b.mulligan_max_total_cells
+    return child
+
+
+def recombine_elites(
+    elites: Sequence[WeightsConfig],
+    weights: Sequence[float] = (0.40, 0.30, 0.20, 0.10),
+) -> WeightsConfig:
+    """Compute a weighted centroid of top elites (CMA/NES-style noise-canceling recombination)."""
+    k = min(len(elites), len(weights))
+    ws = list(weights[:k])
+    w_sum = sum(ws)
+    ws = [x / w_sum for x in ws]
+
+    out = copy.deepcopy(elites[0])
+    for st_idx in range(3):
+        for field_name, (lo, hi) in STAGE_WEIGHT_BOUNDS.items():
+            avg_val = sum(ws[i] * getattr(elites[i].stages[st_idx], field_name) for i in range(k))
+            setattr(out.stages[st_idx], field_name, max(lo, min(hi, int(round(avg_val)))))
+
+    out.ply2_discount_pct = max(
+        30, min(60, int(round(sum(ws[i] * elites[i].ply2_discount_pct for i in range(k)))))
+    )
+    out.mulligan_min_total_cells = max(
+        24, min(46, int(round(sum(ws[i] * elites[i].mulligan_min_total_cells for i in range(k)))))
+    )
+    out.mulligan_max_total_cells = max(
+        out.mulligan_min_total_cells + 12,
+        min(99, int(round(sum(ws[i] * elites[i].mulligan_max_total_cells for i in range(k))))),
+    )
+    out.beam_width = elites[0].beam_width
+    return out
+
+
+def _league_fitness(win_rate: float, avg_diff: float) -> float:
+    """Composite objective prioritizing win rate with smooth margin tie-breaking."""
+    clamped_diff = max(-40.0, min(40.0, avg_diff))
+    return win_rate + 0.008 * clamped_diff
+
+
+# ---------------------------------------------------------------------------
+# Replay Inspector
+# ---------------------------------------------------------------------------
 
 def replay_binary_session(
     bridge: TableturfCoreBridge,
@@ -408,7 +1027,7 @@ def replay_binary_session(
     weights: Optional[WeightsConfig] = None,
     max_frames: int = 20,
 ) -> int:
-    """Replay recorded 1016B frames and print Top-4 C99 decisions & breakdowns."""
+    """Replay recorded 1016B frames and print Top-4 C99 decisions & V2.1 breakdowns."""
     raw = replay_path.read_bytes()
     n_frames = len(raw) // PACKET_SIZE
     print(f"Loaded {n_frames} packets from {replay_path}")
@@ -428,8 +1047,9 @@ def replay_binary_session(
             print(
                 f"  #{rank+1} {mv.action_type.name} S{mv.card_slot} R{mv.rotation} "
                 f"{'SP' if mv.use_sp else 'NM'} ({mv.anchor_row},{mv.anchor_col}) "
-                f"TOT={mv.total_score} (area={bd.area_score} sp+={bd.sp_gain_score} "
-                f"adv={bd.advance_score} blk={bd.block_score} hole=-{bd.dead_hole_penalty} p2={bd.ply2_score})"
+                f"TOT={mv.total_score} (area={bd.area_score} terr={bd.territory_score} "
+                f"fr={bd.frontier_score} sp+={bd.sp_gain_score} anc={bd.sp_anchor_score} "
+                f"eSP=-{bd.enemy_sp_penalty} hole=-{bd.dead_hole_penalty} p2={bd.ply2_score})"
             )
         shown += 1
         if shown >= max_frames:
@@ -437,12 +1057,77 @@ def replay_binary_session(
     return shown
 
 
+# ---------------------------------------------------------------------------
+# Bench-Suite & Parallel League Training CLI
+# ---------------------------------------------------------------------------
+
+def run_bench_suite(
+    candidate: WeightsConfig,
+    num_pairs: int,
+    base_seed: int,
+    workers: int,
+    sim: TableturfMatchSim,
+    pool: Optional[ProcessPoolExecutor],
+    label: str = "Candidate",
+) -> Tuple[float, float]:
+    """Evaluate candidate against OldV20 + Switch 1-Ply Lv.3 NPCs + 2-Ply Lv.3 Masters across all 6 maps."""
+    suite = get_full_league_suite()
+    schedule = build_match_schedule(num_pairs=num_pairs, base_seed=base_seed)
+    print(
+        f"\n=== Multi-Map Multi-Deck Bench Suite: {label} ({len(schedule) * 2} games/opponent, {workers} workers) ===",
+        flush=True,
+    )
+    t0 = time.perf_counter()
+
+    npc_wrs: List[float] = []
+    npc_diffs: List[float] = []
+    lv3_wrs: List[float] = []
+    lv3_diffs: List[float] = []
+    short_map = {
+        "box_seats": "box",
+        "double_diamond": "ddia",
+        "double_gemini": "dgem",
+        "lakefront": "lake",
+        "main_street": "main",
+        "thunder_point": "thun",
+    }
+    for opp_name, opp_w in suite.items():
+        wr, diff, per_map = evaluate_matchup_suite(
+            candidate, opp_w, schedule, sim=sim, pool=pool, workers=workers
+        )
+        map_str = " ".join(f"{short_map.get(m, m[:4])}:{v[0]*100:4.0f}%" for m, v in sorted(per_map.items()))
+        print(f"  vs {opp_name:14s} | WR={wr*100:5.1f}% | diff={diff:+6.2f} | {map_str}", flush=True)
+        if opp_name.startswith("NPC_Lv3_"):
+            npc_wrs.append(wr)
+            npc_diffs.append(diff)
+        elif opp_name.startswith("Lv3_"):
+            lv3_wrs.append(wr)
+            lv3_diffs.append(diff)
+
+    elapsed = time.perf_counter() - t0
+    total_games = len(suite) * len(schedule) * 2
+    mean_npc_wr = sum(npc_wrs) / max(1, len(npc_wrs))
+    mean_npc_diff = sum(npc_diffs) / max(1, len(npc_diffs))
+    mean_lv3_wr = sum(lv3_wrs) / max(1, len(lv3_wrs))
+    mean_lv3_diff = sum(lv3_diffs) / max(1, len(lv3_diffs))
+    print(
+        f"  --> vs Switch 1-Ply Lv.3 NPCs: WR={mean_npc_wr*100:5.1f}% ({mean_npc_diff:+5.2f}) | "
+        f"vs 2-Ply Lv.3 Masters: WR={mean_lv3_wr*100:5.1f}% ({mean_lv3_diff:+5.2f}) "
+        f"({total_games} games in {elapsed:.1f}s = {total_games / max(elapsed, 1e-6):.1f} games/s)\n",
+        flush=True,
+    )
+    return 0.5 * (mean_npc_wr + mean_lv3_wr), 0.5 * (mean_npc_diff + mean_lv3_diff)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Tableturf C99 Self-Play Simulator & Weight Tuner (V2-03)")
-    parser.add_argument("--mode", choices=("bench", "tune", "replay"), default="bench")
-    parser.add_argument("--games", type=int, default=10, help="Number of paired matches (total games = 2 * games)")
-    parser.add_argument("--generations", type=int, default=8, help="Tuning generations for --mode tune")
-    parser.add_argument("--population", type=int, default=4, help="Challengers per generation")
+    default_workers = max(1, min(8, os.cpu_count() or 4))
+    parser = argparse.ArgumentParser(description="Tableturf C99 Multi-Map League Simulator & Weight Tuner (V2.1)")
+    parser.add_argument("--mode", choices=("bench", "bench-suite", "tune", "replay"), default="bench")
+    parser.add_argument("--games", type=int, default=12, help="Number of paired matches per opponent (games = 2 * value)")
+    parser.add_argument("--generations", type=int, default=12, help="League evolution generations for --mode tune")
+    parser.add_argument("--population", type=int, default=8, help="Challengers per generation")
+    parser.add_argument("--workers", type=int, default=default_workers, help="Parallel worker processes")
+    parser.add_argument("--beam-width", type=int, default=0, help="Override candidate beam_width (e.g. 6 or 8; 0=keep)")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument("--weights", default="", help="Optional starting weights JSON")
     parser.add_argument("--save-json", default="", help="Optional output JSON for best tuned weights")
@@ -453,6 +1138,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     bridge = TableturfCoreBridge()
     sim = TableturfMatchSim(bridge)
     base_weights = WeightsConfig.load_json(args.weights) if args.weights else bridge.get_default_weights()
+    if args.beam_width > 0:
+        base_weights.beam_width = max(1, min(12, int(args.beam_width)))
 
     if args.mode == "replay":
         if not args.replay_file:
@@ -475,47 +1162,224 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 0
 
-    # Evolutionary tuning mode: (1 + population) ES against incumbent champion
-    rng = random.Random(args.seed)
-    champion = copy.deepcopy(base_weights)
-    print(f"Starting (1+{args.population}) ES tuning: {args.generations} gens x {args.games * 2} games/cand")
-
-    for gen in range(1, args.generations + 1):
-        scale = max(0.10, 0.35 * (1.0 - (gen - 1) / max(1, args.generations)))
-        best_cand = None
-        best_wr = 0.50
-        best_diff = 0.0
-
-        for k in range(args.population):
-            cand = mutate_weights(champion, rng, scale=scale)
-            wr, diff = evaluate_weights_paired(
-                sim, cand, champion, num_pairs=args.games, base_seed=args.seed + gen * 1000
-            )
-            if (wr > best_wr) or (wr == best_wr and diff > best_diff):
-                best_wr = wr
-                best_diff = diff
-                best_cand = cand
-
-        if best_cand is not None and (best_wr > 0.52 or best_diff > 1.0):
-            champion = best_cand
-            print(f"  [Gen {gen:02d}] NEW CHAMPION! win_rate={best_wr:.3f}, avg_diff={best_diff:+.2f}")
-        else:
-            print(f"  [Gen {gen:02d}] kept incumbent (best challenger wr={best_wr:.3f}, diff={best_diff:+.2f})")
-
-    # Final validation vs initial default weights
-    final_wr, final_diff = evaluate_weights_paired(
-        sim, champion, base_weights, num_pairs=max(args.games, 10), base_seed=args.seed + 99999
+    workers = max(1, int(args.workers))
+    pool: Optional[ProcessPoolExecutor] = (
+        ProcessPoolExecutor(max_workers=workers, initializer=_worker_init) if workers > 1 else None
     )
-    print(f"Final champion vs initial baseline: win_rate={final_wr:.3f}, avg_diff={final_diff:+.2f}")
 
-    if args.save_json:
-        champion.save_json(args.save_json)
-        print(f"Saved tuned weights JSON -> {args.save_json}")
-    if args.export_header:
-        champion.export_c_header(args.export_header)
-        print(f"Exported STM32 C99 header -> {args.export_header}")
+    try:
+        if args.mode == "bench-suite":
+            label = Path(args.weights).name if args.weights else "Current C99 Default (V2.1)"
+            run_bench_suite(
+                base_weights, num_pairs=args.games, base_seed=args.seed,
+                workers=workers, sim=sim, pool=pool, label=label,
+            )
+            return 0
 
-    return 0
+        # Multi-Map, Multi-Deck Parallel (mu_w, lambda) League Self-Play ES (zero fixed-seed overfitting!)
+        rng = random.Random(args.seed)
+        champion = copy.deepcopy(base_weights)
+        elites: List[WeightsConfig] = [copy.deepcopy(champion)]
+        full_suite = get_full_league_suite()
+        sparring_opps: List[Tuple[str, WeightsConfig]] = [
+            (k, v) for k, v in full_suite.items() if k != "OldV20"
+        ]
+        hof: List[WeightsConfig] = [old_v20_baseline_weights(), copy.deepcopy(base_weights)]
+
+        print(
+            f"Starting V2.1 (mu_w, lambda) Multi-Map League ES: {args.generations} gens x pop={args.population}, "
+            f"pairs={args.games} ({args.games * 2} games/matchup), workers={workers}",
+            flush=True,
+        )
+        print(f"Maps ({len(ARENA_MAP_NAMES)}): {', '.join(ARENA_MAP_NAMES)}", flush=True)
+        print(f"Decks ({len(DECK_ARCHETYPES)}): {', '.join(DECK_ARCHETYPES)}", flush=True)
+
+        def eval_league(
+            cand: WeightsConfig,
+            gen_seed: int,
+            pairs_champ: int,
+        ) -> Tuple[float, float, float, float, float]:
+            # Bucket 1 (40%): vs Current Champion
+            s_champ = build_match_schedule(pairs_champ, gen_seed)
+            wr_c, diff_c, _ = evaluate_matchup_suite(cand, champion, s_champ, sim=sim, pool=pool, workers=workers)
+
+            # Bucket 2 (45%): vs Full 6-Opponent Lv.3 Suite (3 Switch 1-Ply + 3 2-Ply Masters)
+            lv3_pairs = max(6, pairs_champ // 3)
+            lv3_wrs, lv3_diffs = [], []
+            for idx_s, (_, sp_w) in enumerate(sparring_opps):
+                s_sp = build_match_schedule(lv3_pairs, gen_seed + 300 + idx_s * 97)
+                w_s, d_s, _ = evaluate_matchup_suite(cand, sp_w, s_sp, sim=sim, pool=pool, workers=workers)
+                lv3_wrs.append(w_s)
+                lv3_diffs.append(d_s)
+            wr_lv3 = sum(lv3_wrs) / len(lv3_wrs)
+            diff_lv3 = sum(lv3_diffs) / len(lv3_diffs)
+
+            # Bucket 3 (15%): vs rotating Hall-of-Fame anchor
+            hof_opp = hof[gen_seed % len(hof)]
+            s_hof = build_match_schedule(max(6, pairs_champ // 2), gen_seed + 700)
+            wr_h, diff_h, _ = evaluate_matchup_suite(cand, hof_opp, s_hof, sim=sim, pool=pool, workers=workers)
+
+            fit = (
+                0.40 * _league_fitness(wr_c, diff_c)
+                + 0.45 * _league_fitness(wr_lv3, diff_lv3)
+                + 0.15 * _league_fitness(wr_h, diff_h)
+            )
+            return fit, wr_c, diff_c, wr_lv3, diff_lv3
+
+        def eval_fresh_validation(
+            cand: WeightsConfig,
+            inc: WeightsConfig,
+            val_seed: int,
+        ) -> Tuple[float, float, float, float, float, float]:
+            """Fresh 288-game unseen validation gate (72 vs Champ + 216 vs 6 Lv.3 opponents)."""
+            s_c = build_match_schedule(36, val_seed)
+            wr_c, diff_c, _ = evaluate_matchup_suite(cand, inc, s_c, sim=sim, pool=pool, workers=workers)
+
+            s_sp = build_match_schedule(18, val_seed + 1111)
+            c_wrs, c_diffs, i_wrs, i_diffs = [], [], [], []
+            for idx_s, (_, sp_w) in enumerate(sparring_opps):
+                s_k = [(m, da, db, sd + idx_s * 53) for m, da, db, sd in s_sp]
+                wc, dc, _ = evaluate_matchup_suite(cand, sp_w, s_k, sim=sim, pool=pool, workers=workers)
+                wi, di, _ = evaluate_matchup_suite(inc, sp_w, s_k, sim=sim, pool=pool, workers=workers)
+                c_wrs.append(wc)
+                c_diffs.append(dc)
+                i_wrs.append(wi)
+                i_diffs.append(di)
+            return (
+                wr_c,
+                diff_c,
+                sum(c_wrs) / len(c_wrs),
+                sum(c_diffs) / len(c_diffs),
+                sum(i_wrs) / len(i_wrs),
+                sum(i_diffs) / len(i_diffs),
+            )
+
+        # Initial baseline report on held-out seeds
+        run_bench_suite(
+            champion, num_pairs=max(args.games, 24), base_seed=args.seed + 500000,
+            workers=workers, sim=sim, pool=pool, label="Initial V2.1 Champion",
+        )
+        seed_arch = [lv3_rush_wall_weights(), lv3_sp_nuker_weights(), lv3_greedy_big_weights()]
+        for sw in seed_arch:
+            sw.beam_width = champion.beam_width
+
+        for gen in range(1, args.generations + 1):
+            t_gen = time.perf_counter()
+            scale = max(0.08, 0.28 * (1.0 - 0.68 * (gen - 1) / max(1, args.generations)))
+            gen_seed = args.seed + gen * 1009
+
+            # Generate diverse population: surgical single-stage + full-genome + elite crossover
+            candidates: List[WeightsConfig] = []
+            for k in range(args.population):
+                if gen == 1 and k < len(seed_arch):
+                    child = crossover_weights(champion, seed_arch[k], rng)
+                    child = mutate_weights(child, rng, scale=scale * 0.5)
+                elif len(elites) >= 2 and k % 6 == 5:
+                    child = crossover_weights(elites[0], elites[1], rng)
+                    child = mutate_weights(child, rng, scale=scale * 0.65)
+                elif k % 2 == 0:
+                    focus = (gen + k // 2) % 3
+                    child = mutate_weights(champion, rng, scale=scale * 1.10, focus_stage=focus)
+                else:
+                    child = mutate_weights(champion, rng, scale=scale)
+                child.beam_width = champion.beam_width
+                candidates.append(child)
+
+            inc_fit, _, _, inc_lv3_wr, inc_lv3_diff = eval_league(champion, gen_seed, args.games)
+
+            scored: List[Tuple[float, float, float, float, float, WeightsConfig]] = []
+            for cand in candidates:
+                fit, wr_c, diff_c, wr_lv3, diff_lv3 = eval_league(cand, gen_seed, args.games)
+                scored.append((fit, wr_c, diff_c, wr_lv3, diff_lv3, cand))
+
+            scored.sort(key=lambda x: x[0], reverse=True)
+            best_fit, best_wr_c, best_diff_c, best_wr_lv3, best_diff_lv3, best_ind = scored[0]
+
+            # CMA/NES-style weighted centroid of top-4 challengers (cancels per-dimension noise!)
+            top4 = [item[5] for item in scored[:4]]
+            centroid = recombine_elites(top4)
+            cent_fit, cent_wr_c, cent_diff_c, cent_wr_lv3, cent_diff_lv3 = eval_league(centroid, gen_seed, args.games)
+
+            # Pick the stronger finalist between best individual and weighted top-4 centroid
+            if cent_fit >= best_fit:
+                finalist, f_tag = centroid, "CENTROID"
+                f_fit, f_wr_c, f_diff_c, f_wr_lv3, f_diff_lv3 = (
+                    cent_fit, cent_wr_c, cent_diff_c, cent_wr_lv3, cent_diff_lv3
+                )
+            else:
+                finalist, f_tag = best_ind, "TOP1"
+                f_fit, f_wr_c, f_diff_c, f_wr_lv3, f_diff_lv3 = (
+                    best_fit, best_wr_c, best_diff_c, best_wr_lv3, best_diff_lv3
+                )
+
+            elites = [copy.deepcopy(champion), copy.deepcopy(finalist)]
+
+            dt = time.perf_counter() - t_gen
+            if f_fit > inc_fit + 0.008 and f_wr_c >= 0.50:
+                # FRESH 288-game unseen validation gate (new seed every gen — ZERO overfitting!)
+                fresh_val_seed = args.seed + 700000 + gen * 7919
+                v_wrc, v_dc, v_clv3, v_cdl, v_ilv3, v_idl = eval_fresh_validation(
+                    finalist, champion, fresh_val_seed
+                )
+                beats_champ = (v_wrc >= 0.525) or (v_wrc >= 0.50 and v_dc >= 1.2)
+                keeps_lv3 = (v_clv3 >= v_ilv3 - 0.005) or (v_cdl >= v_idl + 0.4)
+                if beats_champ and keeps_lv3:
+                    hof.append(copy.deepcopy(champion))
+                    if len(hof) > 6:
+                        hof = [hof[0]] + hof[-5:]
+                    champion = copy.deepcopy(finalist)
+                    elites[0] = copy.deepcopy(champion)
+                    if args.save_json:
+                        champion.save_json(args.save_json)
+                    if args.export_header:
+                        champion.export_c_header(args.export_header)
+                    print(
+                        f"  [Gen {gen:02d} | {dt:4.1f}s] *** NEW CHAMPION ({f_tag}) *** "
+                        f"train={f_fit:.4f}>{inc_fit:.4f} | "
+                        f"FRESH-VAL vsChamp={v_wrc*100:4.1f}%({v_dc:+5.1f}) "
+                        f"Lv3={v_clv3*100:4.1f}%({v_cdl:+4.1f}) vs inc {v_ilv3*100:4.1f}%({v_idl:+4.1f})",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"  [Gen {gen:02d} | {dt:4.1f}s] rejected by FRESH 288g VAL ({f_tag}) "
+                        f"vsChamp={v_wrc*100:4.1f}%({v_dc:+4.1f}) Lv3={v_clv3*100:4.1f}% vs {v_ilv3*100:4.1f}%",
+                        flush=True,
+                    )
+            else:
+                print(
+                    f"  [Gen {gen:02d} | {dt:4.1f}s] kept incumbent "
+                    f"(inc={inc_fit:.4f}/Lv3={inc_lv3_wr*100:4.1f}%, "
+                    f"best[{f_tag}]={f_fit:.4f}/vsC={f_wr_c*100:4.1f}%/Lv3={f_wr_lv3*100:4.1f}%)",
+                    flush=True,
+                )
+
+        # Final large unseen-seed evaluation (72 pairs = 144 games vs init + 1008 games full bench-suite!)
+        final_sched = build_match_schedule(num_pairs=72, base_seed=args.seed + 999999)
+        final_vs_init_wr, final_vs_init_diff, _ = evaluate_matchup_suite(
+            champion, base_weights, final_sched, sim=sim, pool=pool, workers=workers
+        )
+        print(
+            f"\nFinal Trained Champion vs Initial V2.1 Default (unseen {len(final_sched)*2} games): "
+            f"WR={final_vs_init_wr*100:.1f}%, avg_diff={final_vs_init_diff:+.2f}",
+            flush=True,
+        )
+        run_bench_suite(
+            champion, num_pairs=max(args.games, 36), base_seed=args.seed + 999999,
+            workers=workers, sim=sim, pool=pool, label="Final Trained V2.1 Champion",
+        )
+
+        if args.save_json:
+            champion.save_json(args.save_json)
+            print(f"Saved tuned weights JSON -> {args.save_json}")
+        if args.export_header:
+            champion.export_c_header(args.export_header)
+            print(f"Exported STM32 C99 header -> {args.export_header}")
+
+        return 0
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
 
 
 if __name__ == "__main__":

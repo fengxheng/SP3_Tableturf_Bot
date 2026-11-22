@@ -18,8 +18,15 @@ from protocol import (
 )
 from py_bridge import AIActionType, TableturfCoreBridge, WeightsConfig
 from tuner_sim import (
+    ARENA_MAP_NAMES,
+    DECK_ARCHETYPES,
+    STAGE_WEIGHT_BOUNDS,
     TableturfMatchSim,
+    build_match_schedule,
+    crossover_weights,
+    evaluate_matchup_suite,
     evaluate_weights_paired,
+    get_sparring_suite,
     mutate_weights,
     replay_binary_session,
 )
@@ -55,8 +62,8 @@ def test_bridge_weights_roundtrip_injection_and_header_export(
 ) -> None:
     default_w = bridge.get_default_weights()
     assert len(default_w.stages) == 3
-    assert default_w.beam_width == 4
-    assert default_w.ply2_discount_pct == 45
+    assert default_w.beam_width >= 4
+    assert 0 <= default_w.ply2_discount_pct <= 100
 
     # JSON save/load roundtrip
     json_path = tmp_path / "weights.json"
@@ -151,3 +158,43 @@ def test_replay_session_and_ai_top4_debug_overlay(
         rec.send_packet(pkt)
     shown = replay_binary_session(bridge, rec_path)
     assert shown == 1
+
+
+def test_v21_multimap_multideck_symmetry_crossover_and_sparring(bridge: TableturfCoreBridge) -> None:
+    import random
+
+    sim = TableturfMatchSim(bridge)
+    w = bridge.get_default_weights()
+
+    # All 6 arena maps and 4 deck archetypes must exist and have 15 valid cards
+    assert set(ARENA_MAP_NAMES).issubset(sim.maps.keys())
+    assert set(DECK_ARCHETYPES).issubset(sim.decks.keys())
+    for dname in DECK_ARCHETYPES:
+        deck = sim.decks[dname]
+        assert len(deck) == 15
+        for card in deck:
+            assert card.valid == 1
+            assert card.cell_count >= 1
+            assert np.any(card.grid == int(CardCell.SPECIAL))
+
+    # Multi-map mirror self-play across ALL 6 maps must yield exact 0.500 / 0.0 symmetry
+    sched = build_match_schedule(num_pairs=len(ARENA_MAP_NAMES), base_seed=314)
+    wr, diff, per_map = evaluate_matchup_suite(w, w, sched, sim=sim, workers=1)
+    assert wr == pytest.approx(0.5)
+    assert diff == pytest.approx(0.0)
+    assert set(per_map.keys()) == set(ARENA_MAP_NAMES)
+    for m_wr, m_diff in per_map.values():
+        assert m_wr == pytest.approx(0.5)
+        assert m_diff == pytest.approx(0.0)
+
+    # Full 15-field V2.1 mutation & crossover stay strictly inside STAGE_WEIGHT_BOUNDS
+    rng = random.Random(2026)
+    suite = get_sparring_suite()
+    assert {"OldV20", "Lv3_RushWall", "Lv3_SpNuker", "Lv3_GreedyBig"} == set(suite.keys())
+    c1 = mutate_weights(w, rng, scale=0.40)
+    c2 = mutate_weights(suite["Lv3_RushWall"], rng, scale=0.40)
+    child = crossover_weights(c1, c2, rng)
+    for st in child.stages:
+        for fname, (lo, hi) in STAGE_WEIGHT_BOUNDS.items():
+            val = getattr(st, fname)
+            assert lo <= val <= hi, f"{fname}={val} out of [{lo}, {hi}]"

@@ -181,8 +181,8 @@ def render_debug_overlay(
                 hdr = f"#{rank+1} NONE"
             bd = mv.breakdown
             sub = (
-                f"   area={bd.area_score} sp+={bd.sp_gain_score} adv={bd.advance_score} "
-                f"blk={bd.block_score} hole=-{bd.dead_hole_penalty} p2={bd.ply2_score}"
+                f"   area={bd.area_score} terr={bd.territory_score} fr={bd.frontier_score} "
+                f"sp+={bd.sp_gain_score} eSP=-{bd.enemy_sp_penalty} p2={bd.ply2_score}"
             )
             cv2.putText(vis, hdr, (px0 + 10, y_line1), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
             cv2.putText(vis, sub, (px0 + 10, y_line2), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (185, 195, 205), 1, cv2.LINE_AA)

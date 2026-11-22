@@ -194,6 +194,12 @@ static void test_dead_hole_1cell_and_2cell_rules(void) {
     w.stages[0].w_block = 0;
     w.stages[0].w_sp_gain = 0;
     w.stages[0].w_near_sp = 0;
+    w.stages[0].w_frontier = 0;
+    w.stages[0].w_territory = 0;
+    w.stages[0].p_enemy_sp = 0;
+    w.stages[0].w_sp_anchor = 0;
+    w.stages[0].w_enemy_overwrite = 0;
+    w.stages[0].w_big_card = 0;
     w.stages[0].p_dead_hole_1 = 800;
     w.stages[0].p_dead_hole_2 = 400;
 
@@ -263,6 +269,12 @@ static void test_dynamic_enemy_centroid_advance(void) {
     w.stages[0].w_area = 100;
     w.stages[0].w_advance = 100;
     w.stages[0].w_block = 0;
+    w.stages[0].w_frontier = 0;
+    w.stages[0].w_territory = 0;
+    w.stages[0].p_enemy_sp = 0;
+    w.stages[0].w_sp_anchor = 0;
+    w.stages[0].w_enemy_overwrite = 0;
+    w.stages[0].w_big_card = 0;
     w.stages[0].p_dead_hole_1 = 0;
     w.stages[0].p_dead_hole_2 = 0;
     w.stages[0].pass_threshold = -10000;
@@ -631,6 +643,112 @@ static void test_fsm_special_and_pass_flows(void) {
     ASSERT_EQ(fsm.state, CTRL_IDLE);
 }
 
+/* -------------------------------------------------------------------------- */
+/* Test 10: V2.1 Anti-Enemy-SP Feeding, Chokepoint BFS Wall Sealing, Turn 1   */
+/* -------------------------------------------------------------------------- */
+
+static void test_v21_anti_enemy_sp_chokepoint_wall_and_endgame(void) {
+    AI_WeightsConfig_t w = *Tableturf_AI_GetDefaultWeights();
+    AI_Decision_t dec;
+
+    /* 1. Anti-enemy-SP feeding: enemy SP at (5,5) has 7 filled 8-neighbors and ONLY (5,6) empty.
+     * My tile at (5,7) can place a 1x1 card at (5,6) [completes enemy SP!] or (5,8) [safe].
+     * AI MUST pick (5,8) and avoid feeding enemy +1 SP! */
+    init_empty_packet(&g_pkt);
+    fill_playable_rect(&g_pkt, 3, 7, 3, 9);
+    g_pkt.turn_left = 8u;
+    g_pkt.board[5][5] = (uint8_t)CELL_ENEMY_SPECIAL;
+    g_pkt.board[4][4] = (uint8_t)CELL_ENEMY_NORMAL;
+    g_pkt.board[4][5] = (uint8_t)CELL_ENEMY_NORMAL;
+    g_pkt.board[4][6] = (uint8_t)CELL_ENEMY_NORMAL;
+    g_pkt.board[5][4] = (uint8_t)CELL_ENEMY_NORMAL;
+    g_pkt.board[6][4] = (uint8_t)CELL_ENEMY_NORMAL;
+    g_pkt.board[6][5] = (uint8_t)CELL_ENEMY_NORMAL;
+    g_pkt.board[6][6] = (uint8_t)CELL_ENEMY_NORMAL;
+    g_pkt.board[5][7] = (uint8_t)CELL_MY_NORMAL;
+    set_card_1x1(&g_pkt.hand[0], 0, 0, 1u, false);
+
+    w.ply2_discount_pct = 0;
+    w.stages[1].w_territory = 0;
+    w.stages[1].w_frontier = 0;
+    w.stages[1].w_advance = 0;
+    w.stages[1].w_block = 40;
+    w.stages[1].p_enemy_sp = 600;
+    w.stages[1].pass_threshold = -10000;
+    dec = Tableturf_AI_ComputeBestMove(&g_pkt, &w);
+    ASSERT_EQ(dec.action_type, AI_ACTION_PLACE);
+    ASSERT_TRUE(!(dec.anchor_row == 5 && dec.anchor_col == 6));
+    ASSERT_EQ(dec.breakdown.enemy_sp_penalty, 0);
+
+    /* 2. Chokepoint BFS Wall Sealing: Asymmetric chamber after crossing midfield!
+     * Our backyard (rows 11..18, cols 8..13 = 48 cells) > enemy pocket (rows 7..9, cols 8..13 = 18 cells).
+     * Sealing the 2-cell chokepoint at row 10 cols 10..11 locks in a winning 47-vs-18 exclusive lead! */
+    init_empty_packet(&g_pkt);
+    fill_playable_rect(&g_pkt, 7, 9, 8, 13);   /* Smaller enemy pocket (18 cells) */
+    fill_playable_rect(&g_pkt, 11, 18, 8, 13); /* Larger our backyard (48 cells) */
+    g_pkt.board[10][10] = (uint8_t)CELL_EMPTY; /* Narrow 2-cell chokepoint */
+    g_pkt.board[10][11] = (uint8_t)CELL_EMPTY;
+    g_pkt.board[11][10] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.board[7][10] = (uint8_t)CELL_ENEMY_NORMAL;
+    g_pkt.turn_left = 11u;
+    set_card_rect(&g_pkt.hand[0], 0, 0, 1, 2, 2u); /* 1x2 horizontal bar */
+
+    dec = Tableturf_AI_ComputeBestMove(&g_pkt, NULL);
+    ASSERT_EQ(dec.action_type, AI_ACTION_PLACE);
+    /* Must slam the chokepoint shut at row 10 cols 10..11 -> huge positive territory_score! */
+    ASSERT_EQ(dec.anchor_row, 10);
+    ASSERT_TRUE(dec.breakdown.territory_score > 400);
+
+    /* 3. Turn 1 SP Surplus Spending: on turn_left==1 with 4 SP, SP attack overwriting 4 enemy tiles
+     * (+8 net area) MUST beat normal 1-cell move (+1 net area) with 0 sp_cost_penalty! */
+    init_empty_packet(&g_pkt);
+    fill_playable_rect(&g_pkt, 4, 8, 4, 8);
+    g_pkt.turn_left = 1u;
+    g_pkt.my_sp = 4u;
+    g_pkt.board[6][6] = (uint8_t)CELL_MY_SPECIAL;
+    g_pkt.board[5][5] = (uint8_t)CELL_ENEMY_NORMAL;
+    g_pkt.board[5][6] = (uint8_t)CELL_ENEMY_NORMAL;
+    g_pkt.board[6][5] = (uint8_t)CELL_ENEMY_NORMAL;
+    g_pkt.board[7][5] = (uint8_t)CELL_ENEMY_NORMAL;
+    /* Make (5,5..6) & (6,5) + (6,6) wait: place 2x2 enemy block at (4..5, 5..6) adjacent to MY_SP (6,6)! */
+    g_pkt.board[4][5] = (uint8_t)CELL_ENEMY_NORMAL;
+    g_pkt.board[4][6] = (uint8_t)CELL_ENEMY_NORMAL;
+    set_card_rect(&g_pkt.hand[0], 0, 0, 2, 2, 3u); /* 2x2 costs 3 SP */
+
+    dec = Tableturf_AI_ComputeBestMove(&g_pkt, NULL);
+    ASSERT_EQ(dec.action_type, AI_ACTION_PLACE);
+    ASSERT_EQ(dec.use_sp, 1);
+    ASSERT_EQ(dec.breakdown.sp_cost_penalty, 0);
+
+    /* 4. 2-Ply Endgame Pass-Into-SP-Nuke: on turn_left==2 with 4 SP, slot 0 is a tiny 1x1 card
+     * (only 1 empty cell available), while slot 1 is a 3x3 (9-cell, cost 5 SP) finisher ready
+     * to overwrite 9 enemy tiles (+18 net area) from our MY_SPECIAL anchor on Turn 1!
+     * Passing Turn 2 (+1 SP -> 5 SP, discarding slot 0) MUST beat playing the tiny 1x1 card! */
+    init_empty_packet(&g_pkt);
+    fill_playable_rect(&g_pkt, 4, 8, 4, 8);
+    g_pkt.turn_left = 2u;
+    g_pkt.my_sp = 4u;
+    {
+        int r, c;
+        for (r = 4; r <= 7; ++r) {
+            for (c = 4; c <= 7; ++c) {
+                g_pkt.board[r][c] = (uint8_t)CELL_ENEMY_NORMAL;
+            }
+        }
+    }
+    g_pkt.board[8][5] = (uint8_t)CELL_MY_SPECIAL;
+    g_pkt.board[8][4] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.board[8][6] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.board[8][7] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.board[8][8] = (uint8_t)CELL_EMPTY; /* Only 1 empty cell on whole board */
+    set_card_1x1(&g_pkt.hand[0], 0, 0, 1u, false);
+    set_card_rect(&g_pkt.hand[1], 0, 0, 3, 3, 5u);
+
+    dec = Tableturf_AI_ComputeBestMove(&g_pkt, NULL);
+    ASSERT_EQ(dec.action_type, AI_ACTION_PASS);
+    ASSERT_EQ(dec.card_slot, 0); /* Must discard weak 1x1 slot 0 and KEEP 5-SP finisher slot 1! */
+}
+
 int main(void) {
     printf("Running Tableturf C99 Core Unit Tests...\n");
     RUN_TEST(test_protocol_layout_and_crc16);
@@ -642,6 +760,7 @@ int main(void) {
     RUN_TEST(test_fsm_2x2_cursor_navigation);
     RUN_TEST(test_fsm_closed_loop_lifecycle);
     RUN_TEST(test_fsm_special_and_pass_flows);
+    RUN_TEST(test_v21_anti_enemy_sp_chokepoint_wall_and_endgame);
 
     printf("\nSummary: %d/%d tests passed.\n", g_tests_run - g_tests_failed, g_tests_run);
     return (g_tests_failed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;

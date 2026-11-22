@@ -139,22 +139,29 @@ typedef char tt_static_assert_pkt_size[(sizeof(TableturfStatePacket_t) == TT_PAC
 /* -------------------------------------------------------------------------- */
 
 typedef struct {
-    int32_t w_area;         /* Net territory delta weight (empty +1, overwrite enemy +2) */
-    int32_t w_sp_gain;      /* Reward per newly activated SP tile */
-    int32_t w_near_sp;      /* Reward for special tiles with 5/6/7 filled 8-neighbors */
-    int32_t w_advance;      /* Reward for advancing toward enemy centroid */
-    int32_t w_block;        /* Reward for bordering enemy tiles or sealing cleanly to walls */
-    int32_t p_sp_unit;      /* Penalty per SP point spent on a Special Attack */
-    int32_t p_dead_hole_1;  /* Penalty per unfillable 1-cell isolated dead hole */
-    int32_t p_dead_hole_2;  /* Penalty per unfillable 2-cell closed dead pocket */
-    int32_t pass_threshold; /* Active Pass minimum threshold (added to w_sp_gain) */
+    int32_t w_area;            /* Net territory delta weight (empty +1, overwrite enemy +2) */
+    int32_t w_sp_gain;         /* Reward per newly activated MY SP tile (0 on turn 1) */
+    int32_t w_near_sp;         /* Reward for MY special tiles with 5/6/7 filled 8-neighbors */
+    int32_t w_advance;         /* Reward for average proximity toward enemy centroid */
+    int32_t w_block;           /* Reward for orthogonal contact with walls / enemy normal tiles */
+    int32_t p_sp_unit;         /* Penalty per SP point spent (auto-scaled on surplus / 0 on turn 1) */
+    int32_t p_dead_hole_1;     /* Penalty per unfillable 1-cell isolated dead hole */
+    int32_t p_dead_hole_2;     /* Penalty per unfillable 2-cell closed dead pocket */
+    int32_t pass_threshold;    /* Active Pass minimum threshold (added to w_sp_gain) */
+    /* V2.1 Grandmaster Tactical Weights */
+    int32_t w_frontier;        /* Reward for pushing frontline reach past current territory */
+    int32_t w_territory;       /* BFS territory control delta: (3*my_excl - 3*en_excl + voronoi) */
+    int32_t p_enemy_sp;        /* Penalty for activating (+1 SP) or charging enemy SP tiles */
+    int32_t w_sp_anchor;       /* Reward for placing MY special tile near enemy/open strike zone */
+    int32_t w_enemy_overwrite; /* Extra bonus per enemy normal tile overwritten in SP attacks */
+    int32_t w_big_card;        /* Card-size tempo bonus per cell (play big cards early, save micro late) */
 } AI_StageWeights_t;
 
 typedef struct {
     /* [0]=Early (turn 12..9), [1]=Mid (turn 8..3), [2]=Late (turn 2..1) */
     AI_StageWeights_t stages[3];
     int32_t ply2_discount_pct;        /* 2-Ply discount percentage (0..100, default 45) */
-    int32_t beam_width;               /* 2-Ply beam width (1..8, default 4) */
+    int32_t beam_width;               /* 2-Ply beam width (1..12, default 6) */
     int32_t mulligan_min_total_cells; /* Redraw if sum(hand cell_count) < min */
     int32_t mulligan_max_total_cells; /* Redraw if sum(hand cell_count) > max */
     int32_t mulligan_min_big_cards;   /* Redraw if count(cell_count >= 10) < min */
@@ -177,6 +184,10 @@ typedef struct {
     int32_t block_score;
     int32_t sp_cost_penalty;
     int32_t dead_hole_penalty;
+    int32_t frontier_score;
+    int32_t territory_score;
+    int32_t enemy_sp_penalty;
+    int32_t sp_anchor_score;
     int32_t ply1_score;
     int32_t ply2_score;
 } AI_ScoreBreakdown_t;
