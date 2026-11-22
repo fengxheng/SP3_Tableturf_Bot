@@ -36,7 +36,12 @@ from vision.config import (
 )
 from vision.debug_overlay import render_debug_overlay
 from vision.hand_detector import HandDetector
-from vision.map_detector import DEFAULT_BG_LAB, MapAutoDetector, discover_map_configs
+from vision.map_detector import (
+    DEFAULT_BG_LAB,
+    MapAutoDetector,
+    discover_map_configs,
+    extract_unseen_map_config,
+)
 from vision.phase_detector import PhaseDetector
 from vision.preview_tracker import PreviewTracker, build_diff_map
 from vision.transport import FileRecorderSender, NullSender
@@ -1064,3 +1069,75 @@ def test_map_auto_detector_discovery_debounce_and_extractor_switch() -> None:
     r5 = ext.process_frame(frame_tp, phase_override=GamePhase.TURN_HAND)
     assert not r4.map_switched and not r5.map_switched
     assert int(r5.packet.board[20, 8]) == int(BoardCell.MY_SPECIAL)
+
+
+def test_unseen_map_online_extraction_and_auto_export(tmp_path: Path) -> None:
+    """Verify an unseen hollow-square map (18x18, 44px pitch, 4x4 inner hole) is auto-extracted & exported."""
+    configs_dir = Path(__file__).resolve().parent.parent / "platform" / "pc" / "configs"
+    ms_cfg = MapConfig.load(configs_dir / "map_config_main_street.json")
+    bg_bgr = _lab_to_bgr_tuple(DEFAULT_BG_LAB)
+    empty_bgr = _lab_to_bgr_tuple(ms_cfg.board.palette_lab["empty"])
+    my_sp_bgr = _lab_to_bgr_tuple(ms_cfg.board.palette_lab["my_special"])
+    en_sp_bgr = _lab_to_bgr_tuple(ms_cfg.board.palette_lab["enemy_special"])
+    gridline_bgr = (80, 80, 80)
+
+    # Synthesize a brand-new 18x18 hollow donut map at 44px cell step (4x4 purple hole in center)
+    nrows, ncols = 18, 18
+    step = 44
+    bx, by = 780, 144  # spans x=[780..1572], y=[144..936]
+    frame = np.full((1080, 1920, 3), bg_bgr, dtype=np.uint8)
+    expected_play = np.ones((nrows, ncols), dtype=bool)
+    expected_play[7:11, 7:11] = False  # 4x4 internal purple hole -> 324 - 16 = 308 playable cells
+
+    for lr in range(nrows):
+        y0, y1 = by + lr * step, by + (lr + 1) * step
+        for lc in range(ncols):
+            if not expected_play[lr, lc]:
+                continue
+            x0, x1 = bx + lc * step, bx + (lc + 1) * step
+            cv2.rectangle(frame, (x0, y0), (x1, y1), gridline_bgr, -1)
+            cv2.rectangle(frame, (x0 + 2, y0 + 2), (x1 - 2, y1 - 2), empty_bgr, -1)
+
+    # Place starting SP tiles
+    for (lr, lc), col in (((14, 3), my_sp_bgr), ((3, 14), en_sp_bgr)):
+        x0, y0 = bx + lc * step, by + lr * step
+        cv2.rectangle(frame, (x0 + 3, y0 + 3), (x0 + step - 3, y0 + step - 3), col, -1)
+
+    # Direct extraction check
+    extracted = extract_unseen_map_config(frame, ms_cfg)
+    assert extracted is not None
+    assert extracted.map_name.startswith("auto_18x18_308c_")
+    assert int(np.count_nonzero(~extracted.wall_mask_array())) == 308
+    assert abs(extracted.board.cell_step_xy[0] - step) < 0.8
+    assert abs(extracted.board.cell_step_xy[1] - step) < 0.8
+
+    # End-to-end VisionExtractor starting ONLY with main_street -> auto-extracts & exports to tmp_path!
+    ext = VisionExtractor(
+        ms_cfg,
+        map_candidates=[ms_cfg],
+        enable_unseen_map_extraction=True,
+        auto_export_maps_dir=tmp_path,
+    )
+    switched_at = None
+    for idx in range(1, 6):
+        res = ext.process_frame(frame, phase_override=GamePhase.TURN_HAND)
+        if res.map_switched:
+            switched_at = idx
+            break
+    assert switched_at == 4
+    assert ext.config.map_name == extracted.map_name
+    exported = list(tmp_path.glob("map_config_auto_18x18_308c_*.json"))
+    assert len(exported) == 1
+
+    # Reload from tmp_path on a new session -> recognized immediately via fast Stage-1 match, no duplicate export!
+    reloaded_maps = discover_map_configs(tmp_path, primary_config=ms_cfg)
+    assert any(m.map_name == extracted.map_name for m in reloaded_maps)
+    det2 = MapAutoDetector(
+        reloaded_maps,
+        enable_unseen_extraction=True,
+        auto_export_dir=tmp_path,
+    )
+    hit = det2.detect_once(frame)
+    assert hit is not None and hit.map_name == extracted.map_name
+    assert det2.last_exported_path is None
+    assert len(list(tmp_path.glob("map_config_auto_*.json"))) == 1

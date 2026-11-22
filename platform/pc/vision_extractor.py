@@ -67,6 +67,8 @@ class VisionExtractor:
         config: MapConfig,
         turn_ocr: Optional[TurnOCR] = None,
         map_candidates: Optional[Sequence[MapConfig]] = None,
+        enable_unseen_map_extraction: bool = True,
+        auto_export_maps_dir: Optional[str | Path] = None,
     ) -> None:
         self.config = config
         self.phase_detector = PhaseDetector(config.phase_anchors)
@@ -75,8 +77,13 @@ class VisionExtractor:
         self.board_detector = BoardDetector(config)
         self.preview_tracker = PreviewTracker(config.board, config.wall_mask_array())
         self.map_detector: Optional[MapAutoDetector] = (
-            MapAutoDetector(map_candidates)
-            if map_candidates is not None and len(map_candidates) >= 2
+            MapAutoDetector(
+                map_candidates,
+                enable_unseen_extraction=enable_unseen_map_extraction,
+                auto_export_dir=auto_export_maps_dir,
+            )
+            if map_candidates is not None
+            and (len(map_candidates) >= 2 or (len(map_candidates) >= 1 and enable_unseen_map_extraction))
             else None
         )
         self._seq_num: int = 0
@@ -262,7 +269,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--no-auto-map",
         action="store_true",
-        help="Disable automatic map recognition and lock to the initial --config",
+        help="Disable automatic map recognition and unseen-map extraction",
+    )
+    parser.add_argument(
+        "--no-save-auto-maps",
+        action="store_true",
+        help="Do not auto-export newly discovered unseen maps to configs/map_config_auto_*.json",
     )
     parser.add_argument("--udp", default="", help="UDP destination host:port (e.g. 192.168.1.100:5005)")
     parser.add_argument("--serial", default="", help="Serial port (e.g. COM3 or /dev/ttyUSB0)")
@@ -335,11 +347,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             map_candidates = [config]
         else:
             config = map_candidates[0]
-            if len(map_candidates) >= 2:
-                names = ", ".join(c.map_name for c in map_candidates)
-                print(f"[AutoMap] Loaded {len(map_candidates)} maps ({names}); initial={config.map_name}")
 
-    extractor = VisionExtractor(config, map_candidates=map_candidates if not args.no_auto_map else None)
+    export_dir = None if (args.no_auto_map or args.no_save_auto_maps) else maps_dir
+    if not args.no_auto_map and map_candidates:
+        names = ", ".join(c.map_name for c in map_candidates)
+        save_hint = f", auto-export -> {export_dir}" if export_dir else ", auto-export=OFF"
+        print(f"[AutoMap] Loaded {len(map_candidates)} map(s) ({names}); initial={config.map_name}{save_hint}")
+
+    extractor = VisionExtractor(
+        config,
+        map_candidates=map_candidates if not args.no_auto_map else None,
+        enable_unseen_map_extraction=not args.no_auto_map,
+        auto_export_maps_dir=export_dir,
+    )
     sender = _build_sender(args)
 
     # Check if source is a single static image
@@ -355,11 +375,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"Failed to read image: {src_path}", file=sys.stderr)
                 return 1
             if extractor.map_detector is not None:
+                prev_exported = extractor.map_detector.last_exported_path
                 detected = extractor.map_detector.detect_once(frame)
                 if detected is not None and detected.map_name != extractor.config.map_name:
                     extractor.switch_map(detected)
                     config = extractor.config
-                    print(f"[AutoMap] Detected map -> {config.map_name}")
+                    if extractor.map_detector.last_exported_path != prev_exported:
+                        print(f"[AutoMap] Extracted & saved unseen map -> {extractor.map_detector.last_exported_path}")
+                    else:
+                        print(f"[AutoMap] Detected map -> {config.map_name}")
             res = extractor.process_frame(frame)
             sender.send_packet(res.packet)
             print(
@@ -410,12 +434,28 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if not ok:
                     break
 
+                prev_exported = (
+                    extractor.map_detector.last_exported_path
+                    if extractor.map_detector is not None
+                    else None
+                )
                 res = extractor.process_frame(frame)
                 if res.map_switched:
                     config = extractor.config
+                    if extractor.map_detector is not None:
+                        map_candidates = extractor.map_detector.candidates
                     cached_ai_moves = None
                     hand_settle_frames = 0
-                    print(f"[AutoMap] Switched map -> {config.map_name}")
+                    if (
+                        extractor.map_detector is not None
+                        and extractor.map_detector.last_exported_path != prev_exported
+                    ):
+                        print(
+                            f"[AutoMap] Extracted & saved unseen map -> "
+                            f"{extractor.map_detector.last_exported_path}"
+                        )
+                    else:
+                        print(f"[AutoMap] Switched map -> {config.map_name}")
                 sender.send_packet(res.packet)
 
                 if ai_bridge is not None:
