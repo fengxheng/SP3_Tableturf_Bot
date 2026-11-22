@@ -67,6 +67,47 @@ def sample_points_mean_bgr(
     return means.reshape(*orig_shape, 3)
 
 
+def sample_points_mean_and_std_bgr(
+    frame_bgr: np.ndarray,
+    xs: np.ndarray,
+    ys: np.ndarray,
+    radius: int = 2,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Vectorized (2*r+1)x(2*r+1) patch mean BGR and Euclidean BGR std-dev norm.
+
+    Computes both the patch mean BGR and ``sqrt(var_B + var_G + var_R)`` from the
+    same pixel gather so preview tracking can detect high-texture dotted/striped
+    overlays even when their spatial average color matches the tile underneath
+    (e.g., orange-dotted Special Attack preview over dimmed yellow MY_NORMAL).
+
+    Returns:
+        means: (*xs.shape, 3) float32 mean BGR values.
+        stds: (*xs.shape,) float32 Euclidean norm of per-channel BGR std-dev.
+    """
+    h, w = frame_bgr.shape[:2]
+    orig_shape = xs.shape
+    cx = np.clip(np.rint(xs).astype(np.int32).ravel(), 0, w - 1)
+    cy = np.clip(np.rint(ys).astype(np.int32).ravel(), 0, h - 1)
+
+    if radius <= 0:
+        out = frame_bgr[cy, cx].astype(np.float32).reshape(*orig_shape, 3)
+        return out, np.zeros(orig_shape, dtype=np.float32)
+
+    offs = np.arange(-radius, radius + 1, dtype=np.int32)
+    dy, dx = np.meshgrid(offs, offs, indexing="ij")
+    dy = dy.ravel()  # (K,)
+    dx = dx.ravel()  # (K,)
+
+    gy = np.clip(cy[:, None] + dy[None, :], 0, h - 1)  # (N, K)
+    gx = np.clip(cx[:, None] + dx[None, :], 0, w - 1)  # (N, K)
+
+    patches = frame_bgr[gy, gx].astype(np.float32)  # (N, K, 3)
+    means = patches.mean(axis=1)  # (N, 3)
+    diff = patches - means[:, None, :]
+    stds = np.sqrt(np.mean(diff * diff, axis=1).sum(axis=-1))  # (N,)
+    return means.reshape(*orig_shape, 3), stds.reshape(orig_shape)
+
+
 def bgr_to_lab(bgr: np.ndarray) -> np.ndarray:
     """Convert float32/uint8 BGR array of shape (..., 3) to float32 OpenCV 8-bit Lab (..., 3)."""
     orig_shape = bgr.shape

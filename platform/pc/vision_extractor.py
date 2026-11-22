@@ -88,6 +88,7 @@ class VisionExtractor:
             else None
         )
         self._seq_num: int = 0
+        self._selected_card_slot: Optional[int] = None
 
     def switch_map(self, new_config: MapConfig) -> None:
         """Hot-switch active board geometry & wall_mask to new_config without disrupting UI tracking."""
@@ -102,6 +103,7 @@ class VisionExtractor:
         if self.map_detector is not None:
             self.map_detector.reset()
         self._seq_num = 0
+        self._selected_card_slot = None
 
     def process_frame(
         self,
@@ -136,6 +138,10 @@ class VisionExtractor:
 
         # 2. Hand cards (2x2 latch), cursor_slot, my_sp, special_active
         hand_res = self.hand_detector.update(frame_bgr, phase=phase, turn_left=turn_left)
+        if phase in (GamePhase.MULLIGAN, GamePhase.RESULT_SKIP):
+            self._selected_card_slot = None
+        elif phase == GamePhase.TURN_HAND and hand_res.cursor_slot in (0, 1, 2, 3):
+            self._selected_card_slot = int(hand_res.cursor_slot)
 
         # 3. 27x27 board & persistent_special lifecycle
         # Freeze clean_board & persistent_special immediately if raw_phase left TURN_HAND
@@ -173,12 +179,14 @@ class VisionExtractor:
 
         # 4. Preview anchor tracking (only active in TURN_BOARD)
         if phase == GamePhase.TURN_BOARD:
-            # Auto-pick between normal clean_board_lab and dimmed clean_special_board_lab
+            # Auto-pick between normal clean_board and dimmed clean_special_board
             # by choosing whichever reference has smaller median Lab distance on playable cells.
             ref_lab = board_res.clean_board_lab
+            ref_std = board_res.clean_board_std
             if board_res.clean_special_board_lab is not None:
                 if ref_lab is None:
                     ref_lab = board_res.clean_special_board_lab
+                    ref_std = board_res.clean_special_board_std
                 else:
                     play = ~self.board_detector.wall_mask
                     d_norm = float(
@@ -194,6 +202,26 @@ class VisionExtractor:
                     )
                     if d_spec < d_norm:
                         ref_lab = board_res.clean_special_board_lab
+                        ref_std = board_res.clean_special_board_std
+
+            # Restrict PreviewTracker to the exact fixed pattern of the selected card slot:
+            # Priority 1: explicit target_slot (from C99 AutoPilot FSM during PLACE macro)
+            # Priority 2: live white card-name ribbon directly above the selected slot in TURN_BOARD
+            # Priority 3: last card slot (0..3) focused in TURN_HAND
+            effective_slot = target_slot
+            if effective_slot is None:
+                ribbon_slot = self.hand_detector.detect_selected_slot_ribbon(frame_bgr)
+                if ribbon_slot is not None:
+                    effective_slot = ribbon_slot
+                    self._selected_card_slot = ribbon_slot
+                elif self._selected_card_slot is not None:
+                    effective_slot = self._selected_card_slot
+            if effective_slot is not None and (
+                effective_slot < 0
+                or effective_slot >= len(hand_res.hand)
+                or not hand_res.hand[effective_slot].valid
+            ):
+                effective_slot = None
 
             preview_res = self.preview_tracker.track(
                 current_board_lab=board_res.raw_lab,
@@ -201,8 +229,10 @@ class VisionExtractor:
                 hand=hand_res.hand,
                 clean_board_cells=board_res.board,
                 persistent_special=board_res.persistent_special,
-                target_slot=target_slot,
+                target_slot=effective_slot,
                 target_rotation=target_rotation,
+                current_board_std=board_res.raw_std,
+                clean_board_std=ref_std,
             )
         else:
             preview_res = PreviewTrackResult(

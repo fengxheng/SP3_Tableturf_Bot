@@ -1078,6 +1078,154 @@ def test_preview_tracker_handles_wall_overhang_ui_exclusion_and_offgrid() -> Non
     assert res_cluster.best_iou == pytest.approx(1.0)
 
 
+def test_preview_tracker_same_color_sp_texture_diff_score_ui_and_selected_card_lock() -> None:
+    """Regression for snap_20261122_220925:
+    1) Orange-dotted Special preview over same-color dimmed MY_NORMAL cancels mean Lab diff
+       (~6 < 22) but raises 13x13 BGR texture std-dev by +30 -> caught cleanly by delta_std!
+    2) Left-side legal-placement score delta ('-> 73 / -> 96' at x <= 773) is excluded from
+       track_mask while Double Gemini (22, 4) overhang at x = 795 stays included.
+    3) Selected-card white ribbon locks PreviewTracker to the selected slot automatically in
+       TURN_BOARD (even with target_slot=None), and enables unique flame-occlusion recovery.
+    """
+    configs_dir = Path(__file__).resolve().parent.parent / "platform" / "pc" / "configs"
+    tp_cfg = MapConfig.load(configs_dir / "map_config_thunder_point.json")
+    dg_cfg = MapConfig.load(configs_dir / "map_config_auto_18x17_246c_fe56a7.json")
+
+    tp_wm = tp_cfg.wall_mask_array()
+    tp_tr = PreviewTracker(tp_cfg.board, tp_wm)
+    dg_tr = PreviewTracker(dg_cfg.board, dg_cfg.wall_mask_array())
+
+    # 1. Left-side score delta cells on Thunder Point excluded; Double Gemini (22,4) preserved
+    assert not tp_tr.track_mask[13, 3]
+    assert not tp_tr.track_mask[17, 2]
+    assert dg_tr.track_mask[22, 4]
+
+    # 2. Same-color orange-dotted SP preview over dimmed yellow MY_NORMAL at (22, 5),
+    #    with yellow-striped normal cells at (22, 6) and (23, 6) (S3 Splat Bomb R3 @ (19, 2))
+    s0_bar2 = HandCardInfo(valid=1, sp_cost=1, cell_count=2)
+    s0_bar2.grid[3, 4] = int(CardCell.NORMAL)
+    s0_bar2.grid[4, 4] = int(CardCell.NORMAL)
+
+    s3_bomb = HandCardInfo(valid=1, sp_cost=1, cell_count=3)
+    s3_bomb.grid[3, 4] = int(CardCell.SPECIAL)
+    s3_bomb.grid[4, 3] = int(CardCell.NORMAL)
+    s3_bomb.grid[4, 4] = int(CardCell.NORMAL)
+    hand = [s0_bar2, HandCardInfo(), HandCardInfo(), s3_bomb]
+
+    clean_cells = np.full((27, 27), int(BoardCell.EMPTY), dtype=np.uint8)
+    clean_cells[tp_wm] = int(BoardCell.WALL)
+    clean_cells[22, 5] = int(BoardCell.MY_NORMAL)
+    clean_cells[22, 6] = int(BoardCell.ENEMY_NORMAL)
+    clean_cells[23, 6] = int(BoardCell.ENEMY_NORMAL)
+    clean_cells[23, 7] = int(BoardCell.ENEMY_SPECIAL)  # burning enemy SP directly right of (23,6)
+
+    clean_lab = np.full((27, 27, 3), [55.0, 148.0, 96.0], dtype=np.float32)
+    clean_lab[~tp_wm] = [10.0, 128.0, 128.0]
+    clean_lab[22, 5] = [160.0, 108.0, 195.0]  # dimmed MY_NORMAL
+    clean_lab[22, 6] = [48.0, 152.0, 72.0]    # dimmed ENEMY_NORMAL
+    clean_lab[23, 6] = [48.0, 152.0, 72.0]
+    clean_std = np.full((27, 27), 3.4, dtype=np.float32)
+
+    cur_lab = clean_lab.copy()
+    cur_std = clean_std.copy()
+    # (22, 5): mean Lab changes only by ~6 (< 22!), but dotted texture std jumps to 34.04!
+    cur_lab[22, 5] = [158.0, 113.0, 193.0]
+    cur_std[22, 5] = 34.04
+    # (22, 6) & (23, 6): strong yellow stripes on dimmed blue (both Lab & std jump)
+    cur_lab[22, 6] = [148.0, 118.0, 140.0]
+    cur_lab[23, 6] = [145.0, 120.0, 138.0]
+    cur_std[22, 6] = 138.5
+    cur_std[23, 6] = 132.9
+    # Simulate left score delta ('-> 73', '-> 96') and burning flame texture on (22, 7) (above_special)
+    cur_lab[13, 3] = [160.0, 130.0, 120.0]
+    cur_lab[17, 2] = [195.0, 100.0, 190.0]
+    cur_std[22, 7] = 124.7  # above (23, 7) ENEMY_SPECIAL -> must NOT trigger false texture diff!
+
+    # Without texture std, (22, 5) is missed (only 2/3 cells lit -> IoU=0.667 -> PREVIEW_NONE!)
+    res_no_std = tp_tr.track(
+        cur_lab, clean_lab, hand, clean_board_cells=clean_cells, target_slot=3
+    )
+    assert res_no_std.preview_row == PREVIEW_NONE
+    assert res_no_std.diff_count == 2
+
+    # With texture std, all 3 cells light up cleanly (0 score boxes, 0 flame noise) -> IoU=1.0!
+    res_std = tp_tr.track(
+        cur_lab,
+        clean_lab,
+        hand,
+        clean_board_cells=clean_cells,
+        target_slot=3,
+        current_board_std=cur_std,
+        clean_board_std=clean_std,
+    )
+    assert res_std.preview_row == 19
+    assert res_std.preview_col == 2
+    assert res_std.matched_slot == 3
+    assert res_std.matched_rotation == 3
+    assert res_std.best_iou == pytest.approx(1.0)
+    assert res_std.diff_count == 3
+
+    # 3. Selected-card flame-occlusion fallback: if the 3rd cell of S3 sits directly on a
+    #    flame-suppressed cell (above_special) with diff=0, target_slot=3 uniquely recovers anchor!
+    cur_occ_lab = clean_lab.copy()
+    cur_occ_std = clean_std.copy()
+    # Place S3 R0 at anchor (18, 3) -> cells (21, 7)=SP, (22, 6)=N, (22, 7)=N
+    # Here (22, 7) is above (23, 7) ENEMY_SPECIAL (flame_suppressed) and stays unlit!
+    cur_occ_lab[21, 7] = [150.0, 118.0, 150.0]
+    cur_occ_lab[22, 6] = [150.0, 118.0, 150.0]
+    res_occ = tp_tr.track(
+        cur_occ_lab,
+        clean_lab,
+        hand,
+        clean_board_cells=clean_cells,
+        target_slot=3,
+        current_board_std=cur_occ_std,
+        clean_board_std=clean_std,
+    )
+    assert res_occ.preview_row == 18
+    assert res_occ.preview_col == 3
+    assert res_occ.matched_slot == 3
+    assert res_occ.best_iou == pytest.approx(1.0)
+
+    # 4. End-to-end VisionExtractor: white card-name ribbon above S3 in TURN_BOARD automatically
+    #    locks PreviewTracker to S3 (never falsely matching S0 even with target_slot=None!)
+    ext = VisionExtractor(tp_cfg)
+    frame_hand = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    _draw_synthetic_board(frame_hand, tp_cfg, clean_cells)
+    _draw_synthetic_hand(frame_hand, tp_cfg, hand, cursor_slot=0, my_sp=4, special_active=False)
+    for _ in range(2):
+        ext.process_frame(frame_hand, phase_override=GamePhase.TURN_HAND)
+
+    # Build TURN_BOARD frame: paint dotted high-texture same-mean preview at (22, 5)
+    # and bright stripes at (22, 6) & (23, 6), plus the white card-name ribbon above Slot 3!
+    frame_board = frame_hand.copy()
+    ox, oy = tp_cfg.board.origin_xy
+    sx, sy = tp_cfg.board.cell_step_xy
+    # Draw high-texture checkerboard on (22, 5) whose average BGR equals clean MY_NORMAL
+    base_y_bgr = _lab_to_bgr_tuple(tp_cfg.board.palette_lab["my_normal"])
+    cx5, cy5 = int(round(ox + 5 * sx)), int(round(oy + 22 * sy))
+    for dy_i in range(-12, 13):
+        for dx_i in range(-12, 13):
+            delta = 40 if ((dx_i // 3 + dy_i // 3) % 2 == 0) else -40
+            pix = tuple(int(np.clip(ch + delta, 0, 255)) for ch in base_y_bgr)
+            frame_board[cy5 + dy_i, cx5 + dx_i] = pix
+    # Paint (22, 6) & (23, 6) bright yellow preview
+    for br, bc in ((22, 6), (23, 6)):
+        cx_i, cy_i = int(round(ox + bc * sx)), int(round(oy + br * sy))
+        cv2.rectangle(frame_board, (cx_i - 14, cy_i - 14), (cx_i + 14, cy_i + 14), base_y_bgr, -1)
+    # Draw white card-name ribbon above Slot 3 (like Switch TURN_BOARD UI)
+    s3_cfg = tp_cfg.hand.slots[3]
+    rcx = int(round(s3_cfg.grid_origin_xy[0] + 3.5 * s3_cfg.grid_step_xy[0]))
+    rcy = int(round(s3_cfg.grid_origin_xy[1] - 2.3 * s3_cfg.grid_step_xy[1]))
+    cv2.rectangle(frame_board, (rcx - 50, rcy - 12), (rcx + 50, rcy + 12), (210, 210, 210), -1)
+
+    assert ext.hand_detector.detect_selected_slot_ribbon(frame_board) == 3
+    res_e2e = ext.process_frame(frame_board, phase_override=GamePhase.TURN_BOARD)
+    assert res_e2e.preview_result.matched_slot == 3
+    assert (res_e2e.packet.preview_row, res_e2e.packet.preview_col) == (19, 2)
+    assert res_e2e.preview_result.best_iou == pytest.approx(1.0)
+
+
 # ---------------------------------------------------------------------------
 # 7. End-to-End VisionExtractor + Recorder + Overlay Integration Test
 # ---------------------------------------------------------------------------

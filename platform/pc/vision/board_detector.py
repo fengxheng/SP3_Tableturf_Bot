@@ -8,7 +8,12 @@ from typing import Optional, Tuple
 import numpy as np
 
 from protocol import BOARD_MAX_SIZE, BoardCell, GamePhase
-from vision.color_utils import bgr_to_lab, classify_lab_nearest, sample_points_mean_bgr
+from vision.color_utils import (
+    bgr_to_lab,
+    classify_lab_nearest,
+    sample_points_mean_and_std_bgr,
+    sample_points_mean_bgr,
+)
 from vision.config import BoardConfig, MapConfig
 
 _MY_TEAM_CELLS = (
@@ -29,6 +34,9 @@ class BoardDetectionResult:
     clean_special_board_lab: Optional[np.ndarray]  # (27, 27, 3) float32 latched dimmed Special clean board Lab
     persistent_special: np.ndarray  # (27, 27) uint8 (0, MY_SPECIAL=3, or ENEMY_SPECIAL=5)
     pending_special_latch: bool = False  # True while an eligible unlatched special is still confirming
+    raw_std: Optional[np.ndarray] = None  # (27, 27) float32 preview-patch BGR texture std-dev norm
+    clean_board_std: Optional[np.ndarray] = None  # (27, 27) float32 latched normal clean board std
+    clean_special_board_std: Optional[np.ndarray] = None  # (27, 27) float32 latched dimmed Special clean board std
 
 
 class BoardDetector:
@@ -63,10 +71,12 @@ class BoardDetector:
         self._wall_confirm_counts: np.ndarray = np.zeros(
             (BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=np.uint8
         )
-        # Clean board Lab snapshots latched in PHASE_TURN_HAND (no preview ghost)
+        # Clean board Lab & texture std snapshots latched in PHASE_TURN_HAND (no preview ghost)
         self.clean_board_lab: Optional[np.ndarray] = None
-        # Dimmed clean board Lab snapshot latched while special_active==1 in PHASE_TURN_HAND
+        self.clean_board_std: Optional[np.ndarray] = None
+        # Dimmed clean board Lab & texture std snapshots latched while special_active==1 in PHASE_TURN_HAND
         self.clean_special_board_lab: Optional[np.ndarray] = None
+        self.clean_special_board_std: Optional[np.ndarray] = None
         self.last_clean_board: np.ndarray = np.full(
             (BOARD_MAX_SIZE, BOARD_MAX_SIZE), int(BoardCell.WALL), dtype=np.uint8
         )
@@ -126,7 +136,9 @@ class BoardDetector:
         self._en_sp_confirm_counts.fill(0)
         self._wall_confirm_counts.fill(0)
         self.clean_board_lab = None
+        self.clean_board_std = None
         self.clean_special_board_lab = None
+        self.clean_special_board_std = None
         self._reset_turn_tracking()
 
     def _track_turn(self, phase: GamePhase, turn_left: int, special_active: int) -> None:
@@ -188,6 +200,15 @@ class BoardDetector:
             frame_bgr, self.grid_xs, self.grid_ys, radius=self.cfg.preview_sample_radius
         )
         return bgr_to_lab(means_bgr)
+
+    def sample_preview_lab_and_std(
+        self, frame_bgr: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Vectorized wide patch (default 13x13) mean Lab and Euclidean BGR std-dev norm."""
+        means_bgr, stds = sample_points_mean_and_std_bgr(
+            frame_bgr, self.grid_xs, self.grid_ys, radius=self.cfg.preview_sample_radius
+        )
+        return bgr_to_lab(means_bgr), stds
 
     def classify_raw(
         self,
@@ -318,14 +339,16 @@ class BoardDetector:
 
         board_lab = self.sample_board_lab(frame_bgr)
         raw_board = self.classify_raw(board_lab, frame_bgr=frame_bgr)
-        preview_lab = self.sample_preview_lab(frame_bgr)
+        preview_lab, preview_std = self.sample_preview_lab_and_std(frame_bgr)
 
         if phase == GamePhase.TURN_HAND:
             if allow_clean_latch:
                 # Update persistent_special & normal clean_board only from un-dimmed clean frames
                 final_board = self._apply_persistent_special(raw_board)
                 self.clean_board_lab = preview_lab.copy()
+                self.clean_board_std = preview_std.copy()
                 self.clean_special_board_lab = None
+                self.clean_special_board_std = None
                 self.last_clean_board = final_board.copy()
                 self._clean_seen_this_turn = True
             else:
@@ -333,6 +356,7 @@ class BoardDetector:
                     # Capture dimmed clean board for Special Attack TURN_BOARD preview diffing
                     # without touching persistent_special or last_clean_board!
                     self.clean_special_board_lab = preview_lab.copy()
+                    self.clean_special_board_std = preview_std.copy()
                 final_board = (
                     self.last_clean_board.copy()
                     if self.clean_board_lab is not None
@@ -355,6 +379,9 @@ class BoardDetector:
             clean_special_board_lab=self.clean_special_board_lab,
             persistent_special=self.persistent_special.copy(),
             pending_special_latch=self._pending_special_latch,
+            raw_std=preview_std,
+            clean_board_std=self.clean_board_std,
+            clean_special_board_std=self.clean_special_board_std,
         )
 
     def _special_below_mask(self, raw_board: np.ndarray) -> np.ndarray:

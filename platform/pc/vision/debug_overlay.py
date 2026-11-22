@@ -240,10 +240,15 @@ def render_debug_overlay(
         px = int(round(ox + packet.preview_col * sx))
         py = int(round(oy + packet.preview_row * sy))
         cv2.drawMarker(vis, (px, py), (0, 255, 0), cv2.MARKER_CROSS, 24, 2)
+        slot_str = (
+            f"S{preview_result.matched_slot} R{preview_result.matched_rotation} "
+            if (preview_result and preview_result.matched_slot >= 0)
+            else ""
+        )
         iou_str = f"IoU={preview_result.best_iou:.2f}" if preview_result else ""
         cv2.putText(
             vis,
-            f"PRV({packet.preview_row},{packet.preview_col}) {iou_str}",
+            f"PRV({packet.preview_row},{packet.preview_col}) {slot_str}{iou_str}",
             (px + 10, max(25, py - 10)),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.6,

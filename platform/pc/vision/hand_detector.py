@@ -124,6 +124,46 @@ class HandDetector:
     def sample_all_hand_cards(self, frame_bgr: np.ndarray) -> List[HandCardInfo]:
         return [self.sample_card_slot(frame_bgr, i) for i in range(HAND_CARD_COUNT)]
 
+    def detect_selected_slot_ribbon(self, frame_bgr: np.ndarray) -> Optional[int]:
+        """Detect which hand slot (0..3) currently displays the white card-name ribbon above it.
+
+        In Splatoon 3 Tableturf, entering TURN_BOARD (or hovering a card in TURN_HAND)
+        displays a bright neutral white/light-gray card-name banner directly above the
+        selected card slot, while the other 3 slots remain dark purple/dimmed.
+        Returns slot index 0..3 when uniquely detected, otherwise None.
+        """
+        fh, fw = frame_bgr.shape[:2]
+        n_slots = min(HAND_CARD_COUNT, len(self.hand_cfg.slots))
+        if n_slots == 0:
+            return None
+
+        fracs: List[float] = []
+        for idx in range(n_slots):
+            slot = self.hand_cfg.slots[idx]
+            ox, oy = slot.grid_origin_xy
+            sx, sy = slot.grid_step_xy
+            cx = int(round(ox + 3.5 * sx))
+            cy = int(round(oy - 2.3 * sy))
+            x0 = max(0, cx - 40)
+            x1 = min(fw, cx + 41)
+            y0 = max(0, cy - 6)
+            y1 = min(fh, cy + 7)
+            if x0 >= x1 or y0 >= y1:
+                fracs.append(0.0)
+                continue
+            crop_hsv = cv2.cvtColor(frame_bgr[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+            # Neutral bright ribbon pixels: high V (> 140), low S (< 40)
+            white_mask = (crop_hsv[:, :, 2] > 140) & (crop_hsv[:, :, 1] < 40)
+            fracs.append(float(np.mean(white_mask)))
+
+        order = sorted(range(n_slots), key=lambda i: fracs[i], reverse=True)
+        best_idx = order[0]
+        best_val = fracs[best_idx]
+        second_val = fracs[order[1]] if n_slots >= 2 else 0.0
+        if best_val >= 0.20 and (best_val - second_val) >= 0.15:
+            return best_idx
+        return None
+
     def detect_cursor_slot(self, frame_bgr: np.ndarray) -> int:
         """Detect cursor slot across 6 slots: 0..3 (hand), 4 (Pass), 5 (Special).
 
