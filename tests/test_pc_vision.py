@@ -1442,6 +1442,137 @@ def test_preview_card_count_shape_guards_dimming_selection_and_recovery() -> Non
     assert vis.shape == (1080, 1920, 3)
 
 
+def test_preview_unlit_special_no_false_suppression_and_ambiguous_tie_guard() -> None:
+    """Regression for snap_20261123_131655 & snap_20261123_131735 (1x5 Wiper near unlit MY_SPECIAL):
+    1) Unlit MY_SPECIAL (has EMPTY 8-neighbor + unlit orange Lab L~197) emits NO flame into (r-1, c)
+       -> EMPTY (16,16) above unlit (17,16) is NOT suppressed (131735 hits IoU=1.00, exact r=12..16).
+    2) Dotted SP preview over unlit MY_SPECIAL (17,16) (Lab dist=12.7, delta_std=+48.1) IS detected
+       by texture diff -> 131655 hits IoU=1.00, exact r=13..17 (never shifted 1 row up!).
+    3) Even when a genuinely LIT burning special suppresses 1 of 5 cells (4/5 lit -> IoU=0.80 tie
+       between r=12..16 and r=13..17), continuous evidence (Lab + delta_std) breaks the tie to the
+       true footprint, and truly ambiguous ties with no decisive evidence strictly return PREVIEW_NONE
+       instead of blindly guessing the top-most row via np.argmax!
+    """
+    cfg = MapConfig.load(
+        Path(__file__).resolve().parent.parent
+        / "platform"
+        / "pc"
+        / "configs"
+        / "map_config_auto_16x16_240c_4ce1cb.json"
+    )
+    wm = cfg.wall_mask_array()
+    tr = PreviewTracker(cfg.board, wm)
+
+    # S1: Splatana Wiper (1x5 vertical bar: R0 grid r=1..5 c=3, R2 grid r=2..6 c=4)
+    wiper = HandCardInfo(valid=1, sp_cost=2, cell_count=5)
+    wiper.grid[1, 3] = int(CardCell.SPECIAL)
+    for r in range(2, 6):
+        wiper.grid[r, 3] = int(CardCell.NORMAL)
+    hand = [HandCardInfo(), wiper, HandCardInfo(), HandCardInfo()]
+
+    clean_cells = np.full((27, 27), int(BoardCell.EMPTY), dtype=np.uint8)
+    clean_cells[wm] = int(BoardCell.WALL)
+    clean_cells[11, 16] = int(BoardCell.MY_SPECIAL)  # unlit MY_SPECIAL above slot
+    clean_cells[17, 16] = int(BoardCell.MY_SPECIAL)  # unlit MY_SPECIAL at bottom (16,16 is EMPTY!)
+    clean_cells[18, 16] = int(BoardCell.MY_NORMAL)
+
+    clean_lab = np.full((27, 27, 3), [55.0, 148.0, 96.0], dtype=np.float32)
+    clean_lab[~wm] = [7.0, 136.0, 113.0]
+    clean_lab[11, 16] = [194.0, 144.0, 206.0]  # unlit MY_SPECIAL
+    clean_lab[17, 16] = [197.0, 141.0, 206.0]  # unlit MY_SPECIAL
+    clean_lab[18, 16] = [244.0, 98.0, 220.0]
+    clean_std = np.full((27, 27), 2.1, dtype=np.float32)
+    clean_std[11, 16] = 19.4
+    clean_std[17, 16] = 22.0
+
+    # Case 1 (131735): Legal placement at r=12..16, c=16 (R2 anchor = (10, 12))
+    lab_1735 = clean_lab.copy()
+    std_1735 = clean_std.copy()
+    for r in range(12, 16):
+        lab_1735[r, 16] = [128.0, 113.0, 176.0]
+        std_1735[r, 16] = 150.0
+    lab_1735[16, 16] = [33.0, 140.0, 125.0]  # orange-black SP dots on EMPTY above unlit (17,16)
+    std_1735[16, 16] = 84.8
+
+    res_1735 = tr.track(
+        lab_1735, clean_lab, hand,
+        clean_board_cells=clean_cells, target_slot=1, target_rotation=2,
+        current_board_std=std_1735, clean_board_std=clean_std,
+    )
+    assert (res_1735.preview_row, res_1735.preview_col) == (10, 12)
+    assert res_1735.best_iou == pytest.approx(1.0)
+    assert res_1735.diff_count == 5
+
+    # Symmetric R0 vs R2 on identical 5-cell footprint (target_rotation=None) still resolves cleanly
+    res_1735_any = tr.track(
+        lab_1735, clean_lab, hand,
+        clean_board_cells=clean_cells, target_slot=1, target_rotation=None,
+        current_board_std=std_1735, clean_board_std=clean_std,
+    )
+    assert res_1735_any.best_iou == pytest.approx(1.0)
+    assert res_1735_any.matched_mask is not None
+    assert sorted(tuple(int(v) for v in p) for p in np.argwhere(res_1735_any.matched_mask)) == [
+        (r, 16) for r in range(12, 17)
+    ]
+
+    # Case 2 (131655): Invalid placement 1 row down at r=13..17, c=16 (R2 anchor = (11, 12))
+    lab_1655 = clean_lab.copy()
+    std_1655 = clean_std.copy()
+    for r in range(13, 17):
+        lab_1655[r, 16] = [108.0, 132.0, 121.0]
+        std_1655[r, 16] = 146.0
+    lab_1655[17, 16] = [200.0, 138.0, 194.0]  # same-color orange-white dots on unlit (17,16)
+    std_1655[17, 16] = 70.1                   # delta_std = +48.1 -> caught cleanly!
+
+    res_1655 = tr.track(
+        lab_1655, clean_lab, hand,
+        clean_board_cells=clean_cells, target_slot=1, target_rotation=2,
+        current_board_std=std_1655, clean_board_std=clean_std,
+    )
+    assert (res_1655.preview_row, res_1655.preview_col) == (11, 12)
+    assert res_1655.best_iou == pytest.approx(1.0)
+    assert res_1655.diff_count == 5
+
+    # Case 3: Truly LIT (8-surrounded burning) MY_SPECIAL at (17,16) suppresses (17,16) from diff_map
+    # so only 4/5 cells r=13..16 light up (IoU=0.80 tie between r=12..16 and r=13..17):
+    lit_cells = clean_cells.copy()
+    for rr in range(16, 19):
+        for cc in range(15, 18):
+            if (rr, cc) != (17, 16) and not wm[rr, cc]:
+                lit_cells[rr, cc] = int(BoardCell.MY_NORMAL)
+    lit_clean_lab = clean_lab.copy()
+    lit_clean_lab[17, 16] = [247.0, 105.0, 221.0]  # burning yellow-white flame core!
+    lit_clean_std = clean_std.copy()
+    lit_clean_std[17, 16] = 15.0
+
+    # 3a: Decisive continuous evidence on (17,16) (Lab+std diff > 50 vs 0 on (12,16)) breaks the tie
+    #     to the exact true position r=13..17 (R2 anchor = (11, 12)), NOT np.argmax's (10, 12)!
+    lit_cur_lab = lit_clean_lab.copy()
+    lit_cur_std = lit_clean_std.copy()
+    for r in range(13, 17):
+        lit_cur_lab[r, 16] = [108.0, 132.0, 121.0]
+        lit_cur_std[r, 16] = 146.0
+    lit_cur_lab[17, 16] = [205.0, 136.0, 198.0]  # Lab diff ~57 (< 78 flame thresh, so diff_map=0)
+    lit_cur_std[17, 16] = 68.0                   # delta_std = +53 -> total evidence ~110 vs 0!
+
+    res_tie_ev = tr.track(
+        lit_cur_lab, lit_clean_lab, hand,
+        clean_board_cells=lit_cells, target_slot=1, target_rotation=2,
+        current_board_std=lit_cur_std, clean_board_std=lit_clean_std,
+    )
+    assert (res_tie_ev.preview_row, res_tie_ev.preview_col) == (11, 12)
+
+    # 3b: Genuine ambiguity (only 4/5 cells r=13..16 lit, ZERO evidence on both (12,16) and (17,16))
+    #     -> MUST strictly return PREVIEW_NONE instead of guessing 1 row too high!
+    ambig_diff = np.zeros((27, 27), dtype=np.uint8)
+    ambig_diff[13:17, 16] = 1
+    res_ambig_bar = tr.track_from_diff_map(
+        ambig_diff, hand, target_slot=1, target_rotation=2, visible_mask=tr.track_mask
+    )
+    assert res_ambig_bar.preview_row == PREVIEW_NONE
+    assert res_ambig_bar.preview_col == PREVIEW_NONE
+
+
 # ---------------------------------------------------------------------------
 # 7. End-to-End VisionExtractor + Recorder + Overlay Integration Test
 # ---------------------------------------------------------------------------

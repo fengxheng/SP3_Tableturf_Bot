@@ -783,6 +783,7 @@ TT_API void Tableturf_FSM_Step(
                 state->preview_col == fsm->active_decision.anchor_col) {
                 /* Exact match -> confirm placement with A! */
                 fsm->hal.push_btn(TT_BTN_A, TT_HAT_NEUTRAL, hold, rel);
+                fsm->preview_none_tracking = false;
                 fsm->state = CTRL_WAIT_NEXT_TURN;
                 fsm->state_enter_ms = now_ms;
                 tt_fsm_log(fsm, "FSM: preview matched -> confirm A");
@@ -810,14 +811,39 @@ TT_API void Tableturf_FSM_Step(
         }
 
         case CTRL_WAIT_NEXT_TURN: {
-            /* V2-04 §3.1 rule 2: Require turn_left decrement (or 8s anti-stall timeout) */
+            /* V2-04 §3.1 rule 2: Require turn_left decrement (or anti-stall / rejected-A guard) */
             if (state->turn_left > 0u && state->turn_left != fsm->active_turn) {
+                fsm->preview_none_tracking = false;
                 fsm->state = CTRL_IDLE;
                 tt_fsm_log(fsm, "FSM: next turn detected -> IDLE");
+            } else if (fsm->active_decision.action_type == (uint8_t)AI_ACTION_PLACE &&
+                       state->game_phase == (uint8_t)PHASE_TURN_BOARD &&
+                       fsm->hal.is_queue_empty()) {
+                /* Legal placement confirmation leaves TURN_BOARD within ~200-400 ms; staying
+                 * continuously in PHASE_TURN_BOARD for >= 1500 ms means A was rejected/dropped.
+                 * Press B to return cleanly to TURN_HAND instead of stranding IDLE on TURN_BOARD! */
+                if (!fsm->preview_none_tracking) {
+                    fsm->preview_none_tracking = true;
+                    fsm->preview_none_since_ms = now_ms;
+                } else if ((uint32_t)(now_ms - fsm->preview_none_since_ms) >= 1500u) {
+                    fsm->hal.push_btn(TT_BTN_B, TT_HAT_NEUTRAL, hold, fsm->timing.ui_menu_wait_ms);
+                    fsm->preview_none_tracking = false;
+                    fsm->state = CTRL_IDLE;
+                    tt_fsm_log(fsm, "FSM: A rejected (still TURN_BOARD) -> B cancel to hand");
+                }
             } else if ((uint32_t)(now_ms - fsm->state_enter_ms) >= fsm->timing.next_turn_timeout_ms) {
                 fsm->hal.clear_queue();
-                fsm->state = CTRL_IDLE;
-                tt_fsm_log(fsm, "FSM: WAIT_NEXT_TURN 8s timeout -> reset IDLE");
+                fsm->preview_none_tracking = false;
+                if (state->game_phase == (uint8_t)PHASE_TURN_BOARD) {
+                    fsm->hal.push_btn(TT_BTN_B, TT_HAT_NEUTRAL, hold, fsm->timing.ui_menu_wait_ms);
+                    fsm->state = CTRL_IDLE;
+                    tt_fsm_log(fsm, "FSM: WAIT_NEXT_TURN timeout on TURN_BOARD -> B cancel");
+                } else {
+                    fsm->state = CTRL_IDLE;
+                    tt_fsm_log(fsm, "FSM: WAIT_NEXT_TURN 8s timeout -> reset IDLE");
+                }
+            } else {
+                fsm->preview_none_tracking = false;
             }
             break;
         }

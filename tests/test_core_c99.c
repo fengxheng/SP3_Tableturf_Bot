@@ -1015,6 +1015,39 @@ static void test_fsm_preview_none_relocate_and_replan(void) {
     ASSERT_EQ(fsm.state, CTRL_IDLE);
     ASSERT_EQ(g_mock_q_len, 1);
     ASSERT_EQ(g_mock_q[0].btns, TT_BTN_B);
+
+    /* 6. Rejected-A anti-deadlock (snap_20261123_131655): if A is rejected and the game stays
+     *    continuously in PHASE_TURN_BOARD after queue empties, WAIT_NEXT_TURN must press B and
+     *    return to CTRL_IDLE instead of stranding AutoPilot in IDLE on TURN_BOARD! */
+    Tableturf_FSM_Reset(&fsm);
+    g_pkt.game_phase = (uint8_t)PHASE_TURN_HAND;
+    g_pkt.seq_num = 300u;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* IDLE -> EXEC_MACRO */
+    g_mock_q_len = 0;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* EXEC_MACRO -> WAIT_SETTLE */
+    g_mock_tick += 150u;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* WAIT_SETTLE -> VISUAL_VERIFY */
+    g_pkt.game_phase = (uint8_t)PHASE_TURN_BOARD;
+    g_pkt.seq_num = 301u;
+    g_pkt.preview_row = fsm.active_decision.anchor_row;
+    g_pkt.preview_col = fsm.active_decision.anchor_col;
+    g_mock_q_len = 0;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* confirms A -> CTRL_WAIT_NEXT_TURN */
+    ASSERT_EQ(fsm.state, CTRL_WAIT_NEXT_TURN);
+    ASSERT_EQ(g_mock_q_len, 1);
+    ASSERT_EQ(g_mock_q[0].btns, TT_BTN_A);
+
+    /* Queue empties, game still in PHASE_TURN_BOARD for 1500ms -> pushes B and resets to IDLE! */
+    g_mock_q_len = 0;
+    g_pkt.seq_num = 302u;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* starts rejected-A timer */
+    ASSERT_EQ(fsm.state, CTRL_WAIT_NEXT_TURN);
+    g_mock_tick += 1500u;
+    g_pkt.seq_num = 303u;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* auto B-cancel! */
+    ASSERT_EQ(fsm.state, CTRL_IDLE);
+    ASSERT_EQ(g_mock_q_len, 1);
+    ASSERT_EQ(g_mock_q[0].btns, TT_BTN_B);
 }
 
 int main(void) {

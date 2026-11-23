@@ -137,11 +137,60 @@ def build_track_mask(board_cfg: BoardConfig, wall_mask: np.ndarray, halo_radius:
     return playable | halo
 
 
+def _find_confirmed_unlit_specials(
+    clean_board_cells: Optional[np.ndarray] = None,
+    persistent_special: Optional[np.ndarray] = None,
+    clean_board_lab: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Return (27, 27) bool mask of special tiles proven UNLIT (cannot emit flames).
+
+    In Splatoon 3 Tableturf, a special tile ONLY ignites flames when ALL 8 of its
+    8-neighbors are non-EMPTY. To avoid altering synthetic unit tests that place dummy
+    Lab values on sparse boards, a special tile is confirmed unlit only when BOTH:
+      1. At least one of its 8-neighbors in `clean_board_cells` is `BoardCell.EMPTY`, AND
+      2. Its `clean_board_lab` matches a real unlit special color (not burning L >= 242
+         and not dummy synthetic background Lab).
+    """
+    out = np.zeros((BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=bool)
+    if clean_board_cells is None or clean_board_lab is None:
+        return out
+
+    is_empty = (clean_board_cells == int(BoardCell.EMPTY)).astype(np.uint8)
+    has_empty_nb = (
+        cv2.dilate(
+            is_empty,
+            np.ones((3, 3), dtype=np.uint8),
+            borderType=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+        != 0
+    )
+    if not np.any(has_empty_nb):
+        return out
+
+    l_ch = clean_board_lab[:, :, 0]
+    a_ch = clean_board_lab[:, :, 1]
+    b_ch = clean_board_lab[:, :, 2]
+
+    is_my_sp = clean_board_cells == int(BoardCell.MY_SPECIAL)
+    is_en_sp = clean_board_cells == int(BoardCell.ENEMY_SPECIAL)
+    if persistent_special is not None:
+        is_my_sp |= persistent_special == int(BoardCell.MY_SPECIAL)
+        is_en_sp |= persistent_special == int(BoardCell.ENEMY_SPECIAL)
+
+    # Real unlit MY_SPECIAL: deep orange L~192..197, a~141..145, b~205..206 (lit burning is L>=245)
+    unlit_my = is_my_sp & has_empty_nb & (l_ch >= 170.0) & (l_ch <= 218.0) & (a_ch >= 128.0) & (b_ch >= 180.0)
+    # Real unlit ENEMY_SPECIAL: cyan L~232..234, a~79..82 (lit burning is L>=249, a>=115)
+    unlit_en = is_en_sp & has_empty_nb & (l_ch >= 215.0) & (l_ch <= 240.0) & (a_ch <= 95.0)
+    return unlit_my | unlit_en
+
+
 def _build_flame_suppressed_mask(
     clean_board_cells: Optional[np.ndarray] = None,
     persistent_special: Optional[np.ndarray] = None,
+    clean_board_lab: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Return (27, 27) bool mask covering known special tiles and the cells directly above them."""
+    """Return (27, 27) bool mask covering potentially-lit special tiles and cells directly above them."""
     special_mask = np.zeros((BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=bool)
     if clean_board_cells is not None:
         special_mask |= (clean_board_cells == int(BoardCell.MY_SPECIAL)) | (
@@ -150,11 +199,17 @@ def _build_flame_suppressed_mask(
     if persistent_special is not None:
         special_mask |= persistent_special != 0
 
-    # Rising flames from lit special tiles also illuminate the cell directly above (r - 1, c)
+    confirmed_unlit = _find_confirmed_unlit_specials(
+        clean_board_cells, persistent_special, clean_board_lab
+    )
+    potentially_lit = special_mask & (~confirmed_unlit)
+
+    # Rising flames from lit special tiles illuminate the cell directly above (r - 1, c)
     # by 59..70 Lab and 55..145 BGR std between consecutive frames (snap_20261122_212930 / 220925).
-    above_special = np.zeros_like(special_mask)
-    above_special[:-1, :] = special_mask[1:, :]
-    return special_mask | above_special
+    # Unlit special tiles (having an EMPTY 8-neighbor) emit NO flame into (r - 1, c) (snap_20261123_131735).
+    above_special = np.zeros_like(potentially_lit)
+    above_special[:-1, :] = potentially_lit[1:, :]
+    return potentially_lit | above_special
 
 
 def build_diff_map(
@@ -175,9 +230,9 @@ def build_diff_map(
 
     Combines:
       1. Mean CIE Lab distance (with higher thresholds on wall halo and flame-suppressed cells),
-      2. Optional patch BGR texture std-dev delta on playable non-flame cells so high-texture
-         dotted/striped previews (e.g., orange-dotted Special preview on dimmed yellow MY_NORMAL)
-         are detected reliably even when their spatial mean color cancels out.
+      2. Optional patch BGR texture std-dev delta on playable non-flame cells (including unlit
+         special tiles at a slightly higher delta_std >= 22.0 threshold so dotted previews over
+         same-color unlit MY_SPECIAL are detected cleanly, e.g. snap_20261123_131655).
     """
     dists = lab_distance(current_board_lab, clean_board_lab)
     thresholds = np.full((BOARD_MAX_SIZE, BOARD_MAX_SIZE), diff_threshold, dtype=np.float32)
@@ -186,15 +241,24 @@ def build_diff_map(
         wall_halo = track_mask & wall_mask
         thresholds[wall_halo] = max(diff_threshold, wall_diff_threshold)
 
-    flame_suppressed = _build_flame_suppressed_mask(clean_board_cells, persistent_special)
+    confirmed_unlit = _find_confirmed_unlit_specials(
+        clean_board_cells, persistent_special, clean_board_lab
+    )
+    flame_suppressed = _build_flame_suppressed_mask(
+        clean_board_cells, persistent_special, clean_board_lab=clean_board_lab
+    )
+    thresholds[confirmed_unlit] = min(special_diff_threshold, 42.0)
     thresholds[flame_suppressed] = special_diff_threshold
     active_mask = track_mask if track_mask is not None else (~wall_mask)
     diff_map = (dists >= thresholds) & active_mask
 
     if current_board_std is not None and clean_board_std is not None:
-        tex_eligible = (~wall_mask) & (~flame_suppressed) & active_mask
         delta_std = current_board_std - clean_board_std
-        diff_map |= (delta_std >= texture_std_threshold) & tex_eligible
+        tex_regular = (~wall_mask) & (~flame_suppressed) & (~confirmed_unlit) & active_mask
+        diff_map |= (delta_std >= texture_std_threshold) & tex_regular
+        if np.any(confirmed_unlit):
+            unlit_tex_thresh = max(texture_std_threshold, 22.0)
+            diff_map |= (delta_std >= unlit_tex_thresh) & confirmed_unlit & (~wall_mask) & active_mask
 
     return diff_map.astype(np.uint8)
 
@@ -310,6 +374,7 @@ def build_texture_diff_map(
     track_mask: Optional[np.ndarray] = None,
     clean_board_cells: Optional[np.ndarray] = None,
     persistent_special: Optional[np.ndarray] = None,
+    clean_board_lab: Optional[np.ndarray] = None,
     playable_delta_threshold: float = 18.0,
     playable_min_std: float = 28.0,
     wall_delta_threshold: float = 22.0,
@@ -321,7 +386,9 @@ def build_texture_diff_map(
     stripes or dots, on-board or wall-overhang) exhibits strong high-frequency texture (std >= 34..155),
     whereas flat board tiles (even globally dimmed MY_NORMAL / ENEMY_NORMAL) stay low-texture (std <= 7).
     """
-    flame_suppressed = _build_flame_suppressed_mask(clean_board_cells, persistent_special)
+    flame_suppressed = _build_flame_suppressed_mask(
+        clean_board_cells, persistent_special, clean_board_lab=clean_board_lab
+    )
     active_mask = track_mask if track_mask is not None else (~wall_mask)
     eligible = active_mask & (~flame_suppressed)
     play_el = eligible & (~wall_mask)
@@ -356,8 +423,16 @@ class PreviewTracker:
         min_vis_ratio: float = 0.45,
         min_inter_cells: int = 1,
         require_unique_footprint: bool = False,
+        evidence_map: Optional[np.ndarray] = None,
+        tie_evidence_margin: float = 18.0,
     ) -> Tuple[float, float, int, int, int, int, float]:
         """Run vectorized visible-masked matchTemplate + IoU on one binary diff_map.
+
+        When >= 2 distinct board footprints tie for the top (rank, inter) — e.g. a 1x5 bar
+        with 4/5 cells lit yielding IoU=0.80 at two shifted positions (snap_20261123_131655/131735)
+        — never blindly guess via row-major argmax: break the tie ONLY if continuous `evidence_map`
+        decisively supports one unique footprint by >= `tie_evidence_margin`, otherwise reject
+        (PREVIEW_NONE) so the FSM never receives a 1-cell-shifted false anchor.
 
         Returns:
             (best_rank, best_iou, best_r0, best_c0, best_slot, best_rot, best_inter)
@@ -384,7 +459,7 @@ class PreviewTracker:
         best_slot = -1
         best_rot = 0
         best_inter = 0.0
-        top_footprints: set[frozenset[Tuple[int, int]]] = set()
+        top_candidates: dict[frozenset[Tuple[int, int]], Tuple[int, int, int, int, float]] = {}
 
         for slot_idx in slots_to_check:
             if slot_idx < 0 or slot_idx >= len(hand):
@@ -456,8 +531,7 @@ class PreviewTracker:
                     abs(rank_val - best_rank) <= 1e-5 and inter_val > best_inter + 1e-5
                 )
                 tied = (
-                    require_unique_footprint
-                    and best_rank >= 0.0
+                    best_rank >= 0.0
                     and abs(rank_val - best_rank) <= 1e-5
                     and abs(inter_val - best_inter) <= 1e-5
                 )
@@ -469,36 +543,62 @@ class PreviewTracker:
                     best_slot = slot_idx
                     best_rot = rot
                     best_inter = inter_val
-                    if require_unique_footprint:
-                        top_footprints.clear()
+                    top_candidates.clear()
+                    if best_iou >= self.cfg.preview_iou_threshold - 1e-5 or require_unique_footprint:
                         ty, tx = np.nonzero(
                             (rank_grid >= best_rank - 1e-5) & (valid_corr >= best_inter - 1e-5)
                         )
                         for r_off, c_off in zip(ty, tx):
                             cand_r0 = (iy_min + int(r_off)) - _PAD
                             cand_c0 = (ix_min + int(c_off)) - _PAD
-                            top_footprints.add(
-                                frozenset(
-                                    (cand_r0 + int(dr), cand_c0 + int(dc))
-                                    for dr, dc in zip(nz_r, nz_c)
-                                )
+                            fp = frozenset(
+                                (cand_r0 + int(dr), cand_c0 + int(dc))
+                                for dr, dc in zip(nz_r, nz_c)
                             )
-                elif tied:
+                            if fp not in top_candidates:
+                                top_candidates[fp] = (
+                                    cand_r0,
+                                    cand_c0,
+                                    slot_idx,
+                                    rot,
+                                    float(iou_grid[r_off, c_off]),
+                                )
+                elif tied and (
+                    best_iou >= self.cfg.preview_iou_threshold - 1e-5 or require_unique_footprint
+                ):
                     ty, tx = np.nonzero(
                         (rank_grid >= best_rank - 1e-5) & (valid_corr >= best_inter - 1e-5)
                     )
                     for r_off, c_off in zip(ty, tx):
                         cand_r0 = (iy_min + int(r_off)) - _PAD
                         cand_c0 = (ix_min + int(c_off)) - _PAD
-                        top_footprints.add(
-                            frozenset(
-                                (cand_r0 + int(dr), cand_c0 + int(dc))
-                                for dr, dc in zip(nz_r, nz_c)
-                            )
+                        fp = frozenset(
+                            (cand_r0 + int(dr), cand_c0 + int(dc))
+                            for dr, dc in zip(nz_r, nz_c)
                         )
+                        if fp not in top_candidates:
+                            top_candidates[fp] = (
+                                cand_r0,
+                                cand_c0,
+                                slot_idx,
+                                rot,
+                                float(iou_grid[r_off, c_off]),
+                            )
 
-        if require_unique_footprint and len(top_footprints) > 1:
-            return (-1.0, 0.0, PREVIEW_NONE, PREVIEW_NONE, -1, 0, 0.0)
+        if len(top_candidates) > 1:
+            if require_unique_footprint or evidence_map is None:
+                return (-1.0, 0.0, PREVIEW_NONE, PREVIEW_NONE, -1, 0, 0.0)
+            scored: List[Tuple[float, Tuple[int, int, int, int, float]]] = []
+            for fp, cand in top_candidates.items():
+                ev = 0.0
+                for br, bc in fp:
+                    if 0 <= br < BOARD_MAX_SIZE and 0 <= bc < BOARD_MAX_SIZE and vis_mask[br, bc]:
+                        ev += float(evidence_map[br, bc])
+                scored.append((ev, cand))
+            scored.sort(key=lambda item: item[0], reverse=True)
+            if scored[0][0] < scored[1][0] + tie_evidence_margin:
+                return (-1.0, 0.0, PREVIEW_NONE, PREVIEW_NONE, -1, 0, 0.0)
+            best_r0, best_c0, best_slot, best_rot, best_iou = scored[0][1]
 
         return (best_rank, best_iou, best_r0, best_c0, best_slot, best_rot, best_inter)
 
@@ -512,6 +612,7 @@ class PreviewTracker:
         min_vis_ratio: float = 0.45,
         min_inter_cells: int = 1,
         require_unique_footprint: bool = False,
+        evidence_map: Optional[np.ndarray] = None,
     ) -> PreviewTrackResult:
         """Find the best (r0, c0) anchor from a binary (27, 27) diff_map via matchTemplate + IoU.
 
@@ -555,6 +656,7 @@ class PreviewTracker:
                 min_vis_ratio=min_vis_ratio,
                 min_inter_cells=min_inter_cells,
                 require_unique_footprint=require_unique_footprint,
+                evidence_map=evidence_map,
             )
         )
         if best_iou >= self.cfg.preview_iou_threshold:
@@ -630,6 +732,7 @@ class PreviewTracker:
                     min_vis_ratio=min_vis_ratio,
                     min_inter_cells=min_inter_cells,
                     require_unique_footprint=require_unique_footprint,
+                    evidence_map=evidence_map,
                 )
                 if iou >= self.cfg.preview_iou_threshold:
                     if (rk > c_best_rank) or (abs(rk - c_best_rank) < 1e-6 and inter > c_best_inter):
@@ -798,6 +901,12 @@ class PreviewTracker:
 
         spec_thresh = max(self.cfg.special_diff_threshold, _MIN_LIVE_SPECIAL_DIFF_THRESHOLD)
 
+        def _make_evidence(ref_lab: np.ndarray) -> np.ndarray:
+            ev = lab_distance(current_board_lab, ref_lab)
+            if current_board_std is not None and clean_board_std is not None:
+                ev = ev + np.maximum(0.0, current_board_std - clean_board_std)
+            return ev
+
         # Stage 1: Standard Lab + texture diff
         diff_map = build_diff_map(
             current_board_lab=current_board_lab,
@@ -818,12 +927,14 @@ class PreviewTracker:
             target_slot=target_slot,
             target_rotation=target_rotation,
             visible_mask=self.track_mask,
+            evidence_map=_make_evidence(clean_board_lab),
         )
         if res.preview_row != PREVIEW_NONE:
             return res
 
         active_diff_map = diff_map
         active_res = res
+        active_ref_lab = clean_board_lab
 
         # Stage 2: Automatic dimming-adapted reference recovery (handles missing or mid-fade
         # clean_special_board_lab when MY_NORMAL / ENEMY_NORMAL tiles uniformly dim by -50..-90L)
@@ -862,12 +973,14 @@ class PreviewTracker:
                         target_slot=target_slot,
                         target_rotation=target_rotation,
                         visible_mask=self.track_mask,
+                        evidence_map=_make_evidence(adapted_lab),
                     )
                     if res_adapt.preview_row != PREVIEW_NONE:
                         res_adapt.recovery_mode = "dim_adapted"
                         return res_adapt
                     active_diff_map = diff_adapt
                     active_res = res_adapt
+                    active_ref_lab = adapted_lab
 
         # Stage 3: High-texture card-shape constrained recovery (immune to any global color/Lab
         # reference drift, since every live preview cell is striped/dotted while board tiles are flat)
@@ -883,6 +996,7 @@ class PreviewTracker:
                 track_mask=self.track_mask,
                 clean_board_cells=clean_board_cells,
                 persistent_special=persistent_special,
+                clean_board_lab=active_ref_lab,
             )
             tex_cnt = int(tex_diff.sum())
             if 0 < tex_cnt <= max_healthy_diff_cells(selected_cells):
@@ -912,7 +1026,7 @@ class PreviewTracker:
 
                 if clean_board_cells is not None or persistent_special is not None:
                     flame_suppressed = _build_flame_suppressed_mask(
-                        clean_board_cells, persistent_special
+                        clean_board_cells, persistent_special, clean_board_lab=active_ref_lab
                     ) & (~self.wall_mask)
                     tex_flame_occ = flame_suppressed & (tex_diff == 0)
                     if np.any(tex_flame_occ):
@@ -957,7 +1071,7 @@ class PreviewTracker:
             and (clean_board_cells is not None or persistent_special is not None)
         ):
             flame_suppressed = _build_flame_suppressed_mask(
-                clean_board_cells, persistent_special
+                clean_board_cells, persistent_special, clean_board_lab=active_ref_lab
             ) & (~self.wall_mask)
             flame_occluded = flame_suppressed & (active_diff_map == 0)
             if np.any(flame_occluded):
