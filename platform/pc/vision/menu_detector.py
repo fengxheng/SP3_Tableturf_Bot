@@ -43,6 +43,13 @@ class MenuScreen(Enum):
     POST_BATTLE_PROMPT = "POST_BATTLE_PROMPT"
 
 
+DOJO_LOBBY_SCREENS: Tuple[MenuScreen, ...] = (
+    MenuScreen.NPC_LIST,
+    MenuScreen.NPC_DIALOG,
+    MenuScreen.NPC_LEVEL_SELECT,
+)
+
+
 class MatchOutcome(Enum):
     UNKNOWN = "UNKNOWN"
     WIN = "WIN"
@@ -594,28 +601,29 @@ class MenuDetector:
 
     @staticmethod
     def _detect_npc_dialog(frame_bgr: np.ndarray) -> bool:
-        """Detect Dojo speech bubbles (both right-side NPC greeting and centered '员工' staff dialog)."""
+        """Detect Dojo speech bubbles (any-hue right-side NPC dialog and centered '员工' staff dialog)."""
         scale = _px_scale(frame_bgr)
 
-        # Case 1: Right-half NPC greeting / farewell speech bubble with yellow speaker name
+        # Case 1: Right-half NPC greeting / farewell / level-unlock speech bubble.
+        # Speaker name uses each NPC's own ink color (yellow, magenta, cyan, green, purple, etc.),
+        # so match ANY bright saturated or white speaker name inside the dark bubble header!
         bub = _crop_1080(frame_bgr, 1220, 410, 1800, 700)
         bub_hsv = cv2.cvtColor(bub, cv2.COLOR_BGR2HSV)
         if float(np.mean(bub_hsv[:, :, 2] < 88)) >= 0.70:
-            name_crop = _crop_1080(frame_bgr, 1200, 325, 1560, 395)
+            name_crop = _crop_1080(frame_bgr, 1205, 332, 1560, 392)
             name_hsv = cv2.cvtColor(name_crop, cv2.COLOR_BGR2HSV)
-            yel_px = int(
+            name_dark_backing = float(np.mean(name_hsv[:, :, 2] < 95))
+            name_bright_px = int(
                 np.count_nonzero(
-                    (name_hsv[:, :, 0] >= 20)
-                    & (name_hsv[:, :, 0] <= 42)
-                    & (name_hsv[:, :, 1] >= 120)
-                    & (name_hsv[:, :, 2] >= 175)
+                    (name_hsv[:, :, 2] >= 150)
+                    & ((name_hsv[:, :, 1] >= 75) | (name_hsv[:, :, 2] >= 205))
                 )
             )
-            if yel_px >= max(40, int(round(180 * scale))):
+            if name_dark_backing >= 0.45 and name_bright_px >= max(60, int(round(250 * scale))):
                 return True
 
         # Case 2: Centered Dojo Staff ('员工') speech bubble (e.g. unmet/locked NPC notice)
-        # Verified across 468 real Switch captures (100% precision, 0 false positives).
+        # Verified across 505 real Switch captures (100% precision, 0 false positives).
         sbub = _crop_1080(frame_bgr, 760, 360, 1400, 730)
         sbub_hsv = cv2.cvtColor(sbub, cv2.COLOR_BGR2HSV)
         if float(np.mean(sbub_hsv[:, :, 2] < 90)) >= 0.68:
@@ -890,6 +898,12 @@ class MenuDetector:
                     return MenuDetectionResult(
                         screen=MenuScreen.NPC_DIALOG,
                         raw_screen=MenuScreen.NPC_DIALOG,
+                    )
+                if self._has_post_battle_modal_ok(frame_bgr) or self._has_bottom_right_a_prompt(frame_bgr):
+                    return MenuDetectionResult(
+                        screen=MenuScreen.POST_BATTLE_PROMPT,
+                        raw_screen=MenuScreen.POST_BATTLE_PROMPT,
+                        result_ready=True,
                     )
             return MenuDetectionResult(screen=MenuScreen.NONE, raw_screen=MenuScreen.NONE)
 

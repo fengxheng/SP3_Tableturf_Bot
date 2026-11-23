@@ -37,7 +37,13 @@ from vision.debug_overlay import render_debug_overlay
 from vision.hand_detector import HandDetectionResult, HandDetector
 from vision.map_detector import MapAutoDetector, discover_map_configs
 from vision.match_recorder import MatchAutoRecorder
-from vision.menu_detector import MatchOutcome, MenuDetector, MenuScreen, NpcTemplateLibrary
+from vision.menu_detector import (
+    DOJO_LOBBY_SCREENS,
+    MatchOutcome,
+    MenuDetector,
+    MenuScreen,
+    NpcTemplateLibrary,
+)
 from vision.phase_detector import PhaseDetector
 from vision.preview_tracker import (
     PreviewTracker,
@@ -296,8 +302,12 @@ def should_session_own_tick(
     """Decide whether SessionAutomator owns the current tick instead of the C99 battle FSM.
 
     Crucially returns False on transient in-match IDLE_OR_LOADING frames (e.g. card-lift or
-    turn-resolution animations) so an active battle FSM is NEVER reset mid-turn.
+    turn-resolution animations) so an active battle FSM is NEVER reset mid-turn, while
+    always granting ownership on verified Dojo lobby screens (which never occur in battle
+    even if PhaseDetector's background anchor momentarily mimics TURN_HAND).
     """
+    if menu_screen in DOJO_LOBBY_SCREENS:
+        return True
     if battle_phase == GamePhase.RESULT_SKIP:
         return True
     if battle_phase == GamePhase.IDLE_OR_LOADING:
@@ -823,6 +833,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                         )
                     else:
                         print(f"[AutoMap] Switched map -> {config.map_name}")
+                # Detect out-of-battle Dojo / post-battle menu screens (~0.1 ms in battle)
+                menu_res = menu_detector.update(
+                    frame, battle_phase=res.packet.game_phase, turn_left=res.packet.turn_left
+                )
+                # Top-right Dojo rank bar NEVER exists inside a match; suppress false TURN_HAND
+                # readings on NPC_LIST / staff dialog so AI, FSM, and MatchAutoRecorder stay clean.
+                if (
+                    menu_res.screen in DOJO_LOBBY_SCREENS
+                    or menu_res.raw_screen in DOJO_LOBBY_SCREENS
+                    or menu_detector._has_dojo_rank_bar(frame)
+                ):
+                    res.packet.game_phase = GamePhase.IDLE_OR_LOADING
+
                 sender.send_packet(res.packet)
 
                 cur_phase = res.packet.game_phase
@@ -868,11 +891,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                         last_ai_turn = cur_turn
                         last_ai_sp = cur_sp
                         last_ai_special_sig = cur_special_sig
-
-                # Detect out-of-battle Dojo / post-battle menu screens (~0.1 ms in battle)
-                menu_res = menu_detector.update(
-                    frame, battle_phase=cur_phase, turn_left=res.packet.turn_left
-                )
 
                 # Advance C99 battle FSM + outer menu SessionAutomator -> STM32 HORI HID
                 fsm_hud = None

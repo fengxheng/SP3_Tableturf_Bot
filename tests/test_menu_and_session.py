@@ -128,14 +128,14 @@ def _make_npc_list_frame(
     return frame
 
 
-def _make_npc_dialog_frame() -> np.ndarray:
+def _make_npc_dialog_frame(name_hsv: Tuple[int, int, int] = (30, 200, 235)) -> np.ndarray:
     frame = np.full((1080, 1920, 3), (70, 45, 75), dtype=np.uint8)
     _draw_dojo_rank_bar(frame)
     # NO bottom-left B button!
-    # Right dark translucent speech bubble + yellow speaker name
+    # Right dark translucent speech bubble + themed-color speaker name
     cv2.rectangle(frame, (1180, 320), (1855, 785), (25, 22, 32), -1)
-    yel_bgr = _hsv_bgr(30, 200, 235)
-    cv2.rectangle(frame, (1220, 342), (1440, 378), yel_bgr, -1)
+    name_bgr = _hsv_bgr(*name_hsv)
+    cv2.rectangle(frame, (1220, 342), (1380, 378), name_bgr, -1)
     return frame
 
 
@@ -272,9 +272,21 @@ def test_menu_detector_all_screens_debounce_and_battle_isolation() -> None:
     assert panel_signature_diff(r1.list_panel_sig, r2.list_panel_sig) > 2.5
     assert panel_signature_diff(r1.list_panel_sig, r1.list_panel_sig) == 0.0
 
-    # NPC_DIALOG (both right-side NPC greeting and centered '员工' staff notice)
-    assert md.detect_once(_make_npc_dialog_frame()).screen == MenuScreen.NPC_DIALOG
+    # NPC_DIALOG: right-side NPC dialog across ALL speaker name hues (yellow, magenta '丹尼',
+    # cyan, green, white) + centered '员工' staff notice + Dojo-lobby '(A) OK' reward modal
+    for name_hsv in (
+        (30, 200, 235),   # yellow (豆豆武器子)
+        (148, 210, 235),  # magenta (丹尼)
+        (95, 180, 230),   # cyan
+        (65, 180, 225),   # green
+        (0, 0, 240),      # white
+    ):
+        assert md.detect_once(_make_npc_dialog_frame(name_hsv)).screen == MenuScreen.NPC_DIALOG
     assert md.detect_once(_make_staff_dialog_frame()).screen == MenuScreen.NPC_DIALOG
+
+    dojo_modal = _make_post_battle_reward_modal_frame()
+    _draw_dojo_rank_bar(dojo_modal)
+    assert md.detect_once(dojo_modal).screen == MenuScreen.POST_BATTLE_PROMPT
 
     # CONTINUE_DIALOG (both 'continue' and 'cancel' focus)
     rc = md.detect_once(_make_continue_dialog_frame("continue"))
@@ -371,6 +383,11 @@ def test_menu_detector_real_snapshots_and_npc_template_library(tmp_path: Path) -
     if snap_mull.is_file():
         r = md.detect_once(cv2.imread(str(snap_mull)), GamePhase.MULLIGAN)
         assert r.screen == MenuScreen.NONE
+    for snap_dlg_name in ("snap_20261123_174030_raw.png", "snap_20261123_174052_raw.png"):
+        snap_dlg = dbg / snap_dlg_name
+        if snap_dlg.is_file():
+            r = md.detect_once(cv2.imread(str(snap_dlg)))
+            assert r.screen == MenuScreen.NPC_DIALOG
 
 
 def test_parse_helpers_and_build_session_config() -> None:
@@ -415,6 +432,10 @@ def test_parse_helpers_and_build_session_config() -> None:
     assert should_session_own_tick(GamePhase.IDLE_OR_LOADING, MenuScreen.CONTINUE_DIALOG, fsm_is_idle=False, post_battle_pending=False) is True
     assert should_session_own_tick(GamePhase.RESULT_SKIP, MenuScreen.NONE, fsm_is_idle=False, post_battle_pending=False) is True
     assert should_session_own_tick(GamePhase.TURN_HAND, MenuScreen.NONE, fsm_is_idle=True, post_battle_pending=True) is False
+    # Dojo lobby screens (top-right rank bar) ALWAYS grant session ownership even if PhaseDetector mimics TURN_HAND
+    assert should_session_own_tick(GamePhase.TURN_HAND, MenuScreen.NPC_LIST, fsm_is_idle=True, post_battle_pending=False) is True
+    assert should_session_own_tick(GamePhase.TURN_HAND, MenuScreen.NPC_DIALOG, fsm_is_idle=True, post_battle_pending=False) is True
+    assert should_session_own_tick(GamePhase.TURN_HAND, MenuScreen.NPC_LEVEL_SELECT, fsm_is_idle=True, post_battle_pending=False) is True
 
 
 # ---------------------------------------------------------------------------
@@ -1115,3 +1136,102 @@ def test_session_unmet_npc_staff_dialog_bounce_skip_and_fixed_pause() -> None:
         dt_ms=800,
     )
     assert r_pause.should_pause and r_pause.session_completed
+
+
+def test_session_post_battle_level_unlock_dialog_and_dojo_turn_hand_override() -> None:
+    """Live-hardware regression (丹尼 174030/174052): winning Lv.1 to unlock Lv.2 triggers a
+    multi-page NPC_DIALOG (and optional unlock popup) after CONTINUE_DIALOG('取消') before
+    NPC_LEVEL_SELECT; SessionAutomator must advance all pages, switch to newly unlocked Lv.2,
+    and still act on Dojo lobby screens even if PhaseDetector falsely reports TURN_HAND."""
+    cfg = SessionConfig(
+        npc_mode=NpcMode.FIXED,
+        levels=[1, 2],
+        battles_per_stage=1,
+        count_mode=CountMode.WINS,
+    )
+    h = _MockHarness(cfg)
+
+    # 1. Play and win Lv.1 -> _post_action becomes SWITCH_LEVEL (target Lv.2)
+    h.tick(MenuDetectionResult(), phase=GamePhase.TURN_HAND)
+    h.tick(
+        MenuDetectionResult(
+            screen=MenuScreen.RESULT_SCORE,
+            raw_screen=MenuScreen.RESULT_SCORE,
+            stable_frames=3,
+            match_outcome=MatchOutcome.WIN,
+            result_ready=True,
+        ),
+        phase=GamePhase.RESULT_SKIP,
+        dt_ms=1200,
+    )
+    assert h.auto._post_action == PostBattleAction.SWITCH_LEVEL
+    assert h.auto.current_target_level == 2
+
+    # 2. CONTINUE_DIALOG -> LEFT to '取消' -> A (keeps _post_battle_pending=True until Dojo menu)
+    h.tick(
+        MenuDetectionResult(
+            screen=MenuScreen.CONTINUE_DIALOG, raw_screen=MenuScreen.CONTINUE_DIALOG,
+            stable_frames=4, continue_focus="continue",
+        ),
+        dt_ms=1200,
+    )
+    assert h.presses[-1] == (int(Btn.NONE), int(Hat.LEFT))
+    h.tick(
+        MenuDetectionResult(
+            screen=MenuScreen.CONTINUE_DIALOG, raw_screen=MenuScreen.CONTINUE_DIALOG,
+            stable_frames=4, continue_focus="cancel",
+        ),
+        dt_ms=1200,
+    )
+    assert h.presses[-1] == (int(Btn.A), int(Hat.NEUTRAL))
+    assert h.auto.is_post_battle_pending is True
+
+    # 3. Returning to Dojo triggers 2-page unlock NPC_DIALOG ('丹尼': 好,我输了~ -> 实力不够吧~?)
+    # Verify it advances even if PhaseDetector falsely reported TURN_HAND!
+    for _ in range(2):
+        r_dlg = h.tick(
+            MenuDetectionResult(
+                screen=MenuScreen.NPC_DIALOG, raw_screen=MenuScreen.NPC_DIALOG, stable_frames=3,
+            ),
+            phase=GamePhase.TURN_HAND,
+            dt_ms=800,
+        )
+        assert r_dlg.acted and h.presses[-1] == (int(Btn.A), int(Hat.NEUTRAL))
+
+    # 4. Suppose an unknown static unlock toast lingers after NPC_DIALOG -> 2.8s fallback clears it!
+    toast_frame = np.full((1080, 1920, 3), 65, dtype=np.uint8)
+    h.tick(MenuDetectionResult(), frame=toast_frame, dt_ms=500)
+    r_toast = h.tick(MenuDetectionResult(), frame=toast_frame, dt_ms=3000)
+    assert r_toast.acted and h.presses[-1] == (int(Btn.A), int(Hat.NEUTRAL))
+
+    # 5. Arrives on NPC_LEVEL_SELECT with Lv.2 now unlocked -> shifts RIGHT to Lv.2 -> DOWN -> A!
+    r_right = h.tick(
+        MenuDetectionResult(
+            screen=MenuScreen.NPC_LEVEL_SELECT, raw_screen=MenuScreen.NPC_LEVEL_SELECT,
+            stable_frames=4, npc_level=1, max_unlocked_level=2, level_focus="level_bar",
+            npc_name="丹尼",
+        ),
+        dt_ms=1200,
+    )
+    assert r_right.acted and h.presses[-1] == (int(Btn.NONE), int(Hat.RIGHT))
+    assert h.auto.is_post_battle_pending is False
+
+    r_down = h.tick(
+        MenuDetectionResult(
+            screen=MenuScreen.NPC_LEVEL_SELECT, raw_screen=MenuScreen.NPC_LEVEL_SELECT,
+            stable_frames=4, npc_level=2, max_unlocked_level=2, level_focus="level_bar",
+            npc_name="丹尼",
+        ),
+        dt_ms=500,
+    )
+    assert r_down.acted and h.presses[-1] == (int(Btn.NONE), int(Hat.DOWN))
+
+    r_go = h.tick(
+        MenuDetectionResult(
+            screen=MenuScreen.NPC_LEVEL_SELECT, raw_screen=MenuScreen.NPC_LEVEL_SELECT,
+            stable_frames=4, npc_level=2, max_unlocked_level=2, level_focus="start_btn",
+            npc_name="丹尼",
+        ),
+        dt_ms=1200,
+    )
+    assert r_go.acted and h.presses[-1] == (int(Btn.A), int(Hat.NEUTRAL))

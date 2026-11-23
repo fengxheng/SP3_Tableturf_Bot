@@ -34,6 +34,7 @@ import numpy as np
 from hid_serial import Btn, Hat
 from protocol import GamePhase, TableturfStatePacket
 from vision.menu_detector import (
+    DOJO_LOBBY_SCREENS,
     MatchOutcome,
     MenuDetectionResult,
     MenuScreen,
@@ -642,6 +643,11 @@ class SessionAutomator:
             if focus == "cancel":
                 if self._cooldown_ready(now_ms, self.config.confirm_cooldown_ms):
                     self._tap(btns=Btn.A, now_ms=now_ms, lock_ms=self.config.confirm_cooldown_ms)
+                    # Keep post-battle waiting active until NPC_LEVEL_SELECT / NPC_LIST arrives so
+                    # any unlock-level / sleeve popup after returning to the Dojo table is handled.
+                    self._post_battle_pending = True
+                    self._post_static_ref = None
+                    self._post_static_since_ms = None
                     return SessionStepResult(
                         acted=True,
                         log=self._log(
@@ -1144,7 +1150,10 @@ class SessionAutomator:
         if self.session_completed:
             return SessionStepResult(should_pause=True, session_completed=True)
 
-        if packet.game_phase in (GamePhase.MULLIGAN, GamePhase.TURN_HAND, GamePhase.TURN_BOARD):
+        if (
+            menu_res.screen not in DOJO_LOBBY_SCREENS
+            and packet.game_phase in (GamePhase.MULLIGAN, GamePhase.TURN_HAND, GamePhase.TURN_BOARD)
+        ):
             self.observe_battle(packet)
             return SessionStepResult()
 
