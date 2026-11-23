@@ -28,8 +28,10 @@ sp3/
 │   │   ├── configs/                  # 地图标定配置与模板文件
 │   │   │   ├── map_config_default.json      # 默认 1080p 标定配置（已对齐 Main Street）
 │   │   │   ├── map_config_main_street.json  # 正直大道 (Main Street) 精标配置
+│   │   │   ├── map_config_thunder_point.json# 闪电角 (Thunder Point) 精标配置
+│   │   │   ├── npc_templates.json           # 17 名实机采集道场 NPC 名称模板库
 │   │   │   └── turn_templates.json          # 1~12 回合 32x32 二值位图模板（uint32[32]）
-│   │   ├── vision/                   # 轻量化视觉子模块（兼容 Phase 3 嵌入式迁移）
+│   │   ├── vision/                   # 轻量化视觉与菜单子模块（兼容 Phase 3 嵌入式迁移）
 │   │   │   ├── capture_device.py     # Windows MSMF 采集设备枚举、名称匹配与启动交互选择
 │   │   │   ├── config.py             # map_config JSON 数据结构与加载/保存
 │   │   │   ├── color_utils.py        # 向量化切片采样与 6 态 Lab 最近邻色差分类
@@ -38,18 +40,27 @@ sp3/
 │   │   │   ├── hand_detector.py      # 2x2 手牌单态锁存、SP 点数、6 槽小鱿鱼光标与 Special 暖色激活态
 │   │   │   ├── board_detector.py     # 27x27 棋盘（5x5 分类 / 13x13 预览解耦）、墙掩码与 3 帧防抖 persistent_special
 │   │   │   ├── preview_tracker.py    # 干净底盘帧差 + matchTemplate + IoU 预览锚点定位
-│   │   │   ├── debug_overlay.py      # 1080p 调试覆盖层绘制（含 6 槽小鱿鱼框与预览准星）
+│   │   │   ├── map_detector.py       # 已知地图快匹配 + 未知新图在线免配提取与自动导出缓存
+│   │   │   ├── menu_detector.py      # 7 类对局外道场/结算/弹窗界面识别器与 NPC 名称模板匹配
+│   │   │   ├── session_automator.py  # 全视觉闭环多局续战、同 NPC 切级与自动切换 NPC 会话调度器
+│   │   │   ├── match_recorder.py     # 轻量异步单局数据缓存器（`s` 键永久保存）
+│   │   │   ├── debug_overlay.py      # 1080p 调试覆盖层绘制（含 6 槽光标、AI Top-4、FSM 与 Session HUD）
 │   │   │   └── transport.py          # UDP / UART(Serial) / 离线录制发送后端
 │   │   ├── CMakeLists.txt            # [Milestone 2/3] 编译 libtableturf_core.dll/.so 与 C99 核心单测
-│   │   ├── py_bridge.py              # [Milestone 3] ctypes 调用 C99 引擎
-│   │   └── tuner_sim.py              # [Milestone 3] 离线自博弈与权重调参脚本
+│   │   ├── hid_serial.py             # [Milestone 4] PC 端串口 HORI Pokken HID 驱动与 FSM 适配器
+│   │   ├── py_bridge.py              # [Milestone 3/4] ctypes 调用 C99 AI 引擎与 C99 闭环 FSM
+│   │   └── tuner_sim.py              # [Milestone 3] 离线多图并行自博弈与权重调参脚本
+│   ├── stm32f103_hid/                # [Milestone 4] STM32F103C6T6 HORI Pokken USB HID 模拟手柄固件
 │   └── stm32f407/                    # [Milestone 4] STM32F407ZGT6 嵌入式适配层
 │       ├── hal_hid_gamepad.c
 │       ├── hal_state_uart.c
 │       ├── hal_state_udp.c
 │       └── main_app.c
-└── tests/                            # 自动化单元测试（PC 视觉 + 协议 + C99 核心单测）
+└── tests/                            # 自动化单元测试（PC 视觉/菜单 + HID + 桥接调参 + C99 核心单测）
     ├── test_pc_vision.py
+    ├── test_menu_and_session.py      # 局外界面识别、多局续战/切级/切 NPC 与实机回归测试
+    ├── test_pc_bridge_and_tuner.py
+    ├── test_hid_serial.py
     └── test_core_c99.c               # [Milestone 2] C99 核心单测与跨语言协议校验
 ```
 
@@ -120,7 +131,7 @@ sp3/
 - [ ] **1.12 Milestone 1 后续增强项（非阻塞 Backlog，联调阶段按需补齐）**
   - [x] **Special Attack 发动上盘态预览框跟踪（`000810` / `015721` 场景）**：已通过双干净底盘快照（常规 `clean_board_lab` + 压暗态 `clean_special_board_lab` 自动择优对比）彻底解决 Special 上盘时整盘误亮绿框问题，同时校准碰撞银灰墙壁 Lab 色卡（`[175, 128, 128]`）。
   - [ ] **`deck_info` 牌库宏观特征记牌器**：当前按规范填 `0xFF`（未知）；后续可在 PC 端基于已出场手牌做本地记牌器，实时填充 `has_1cell_card / has_2cell_card / rem_big_cards` 以提升 AI 死穴豁免准确度。
-  - [ ] **多局连续自动挂机菜单 & 多地图配置扩展**：将「要继续对战吗？」(`001612`) 与「请选择牌组」(`001623`) 纳入连续自动挂机流程（自动按 `A` 进下一局），并按需用 `calibrate.py` 扩展其余对战地图的 `map_config_<name>.json`。
+  - [x] **多局连续自动挂机菜单 & NPC/等级自动化流程**：新增 `vision/menu_detector.py`、`vision/session_automator.py` 与 17 NPC 实机模板库 `configs/npc_templates.json`，完整闭环支持结算胜负判别、经验/升级/奖励弹窗跳过、「要继续对战吗？」续战/取消视觉确认、「请选择牌组」（含 `--deck 1..32` 翻页选组）、NPC 对话气泡推进、同 NPC 切等级（`--levels 1,2,3` + 未解锁等级 `climb/clamp/skip` 策略）、指定 NPC（索引或名称）与自动切换 NPC（列表/范围/顺序遍历 + `--loop-npcs`），支持按局数或胜场数（`--max-battles` / `--battles-per-stage` / `--count-mode`）自动停机。
 
 ### Milestone 2：平台无关 C99 核心层 (`core/`) —— 已完成并验收（Checklist Step 1）
 - [x] **2.1 `core/tableturf_types.h`**：1016B 协议结构体（`#pragma pack(push, 1)` + 编译期大小锁死）、枚举、`TT_FAST_BSS` / `TT_API` 宏、`AI_WeightsConfig_t`、`AI_Decision_t`、`Tableturf_HAL_t` 与 `Tableturf_CRC16_CCITT`
@@ -139,7 +150,7 @@ sp3/
 - [x] **4.2 PC 端串口模拟手柄驱动与 Step 4 压测工具 (`platform/pc/hid_serial.py`, `tests/test_hid_serial.py`)**：支持 `SerialHidGamepad` 编程接口（可直接对接 `Tableturf_HAL_t`）、`--status` / `--pair` / `--stress-test 100` / `--interactive` 命令行验证，27/27 pytest 全过
 - [x] **4.3 Switch 底座实机插接验收（Step 4）**：抓包修复 Switch `CLEAR_FEATURE(EP_HALT)` 死锁并逐字节对齐正版 HORI Pokken 描述符，Switch 实机已稳定 `usb=READY @ 125 Hz` 并完成操控验证
 - [x] **4.4 PC 视觉 + C99 FSM → STM32F103 HID 全自动对局闭环接入 (`py_bridge.py`, `hid_serial.py`, `debug_overlay.py`, `vision_extractor.py`)**：通过 `ctypes` 绑定 `TableturfCoreFSM`（复用同份 `core/tableturf_fsm.c`），对接限流零空转 `SerialHidFsmAdapter` 与 `PreviewTracker` 目标槽位/旋转锁定，新增实时 FSM 状态 HUD、`SPACE` 启停热键、`l` 配对、`c` 急停清队列与退出自动清队列安全保护（28/28 pytest + CTest 全过）
-- [ ] **4.5 实机全自动对局联调与打磨（Checklist Step 5）**：在 Switch 实机跑完整 12 回合占地斗士对局，按需微调时序参数与多局续战菜单
+- [x] **4.5 实机全自动对局联调与打磨（Checklist Step 5）**：已在 Switch 实机（`UVC02` + `COM6` STM32F103 HID）跑通多局完整 12 回合占地斗士对局、升级/新场地弹窗、结算续战/取消、同 NPC 切等级与自动切换 NPC（含未结识 NPC `员工` 弹窗跳过与多页对话推进）全链路闭环验收
 
 ---
 
@@ -157,9 +168,19 @@ sp3/
   ```powershell
   uv run python platform/pc/vision_extractor.py --debug --ai
   ```
-- **全自动占地斗士实机闭环（采集卡 → C99 FSM → `COM6` → STM32 模拟手柄 → Switch）**（启动默认 PAUSED，按 `SPACE` 切换启停，`l` 发 `L+R` 配对，`c` 急停清队列；加 `--auto` 直接启动自动出牌）：
+- **全自动占地斗士实机闭环（采集卡 → C99 FSM + 菜单自动化 → `COM6` → STM32 模拟手柄 → Switch）**（启动默认 PAUSED，按 `SPACE` 切换启停，`l` 发 `L+R` 配对，`c` 急停清队列；加 `--auto` 直接启动，建议显式传 `--source UVC02 --deck 1` 避免空卡组）：
   ```powershell
-  uv run python platform/pc/vision_extractor.py --debug --hid-port COM6
+  # 1) 结束后自动续战，打满 10 局后自动取消续战并暂停：
+  uv run python platform/pc/vision_extractor.py --debug --hid-port COM6 --source UVC02 --deck 1 --max-battles 10
+
+  # 2) 指定 NPC（索引或中文名），同一 NPC 自动依次刷 Lv.1 -> Lv.2 -> Lv.3（每级 3 胜）：
+  uv run python platform/pc/vision_extractor.py --debug --hid-port COM6 --source UVC02 --deck 1 --npc 独当一面水母 --levels 1,2,3 --battles-per-stage 3 --count-mode wins
+
+  # 3) 自动切换 NPC（顺序遍历道场列表，自动跳过未结识 NPC，未解锁等级 climb 爬级，可加 --loop-npcs 循环）：
+  uv run python platform/pc/vision_extractor.py --debug --hid-port COM6 --source UVC02 --deck 1 --npc-mode auto-switch --npc 1 --levels 1,2,3 --battles-per-stage 3 --count-mode wins --locked-level climb
+
+  # 4) 按指定 NPC 列表/范围轮换（如第 1、3、7 号 NPC 各打 2 局 Lv.1，或用 --locked-level skip 跳过未解锁高难度）：
+  uv run python platform/pc/vision_extractor.py --debug --hid-port COM6 --source UVC02 --deck 1 --npc-mode auto-switch --npc-list 1,3,7 --levels 1 --battles-per-stage 2
   ```
 - 离线自博弈性能基准与自动权重调参（并一键导出 STM32 权重头文件）：
   ```powershell
@@ -215,3 +236,4 @@ sp3/
 | 2026-11-22 | PC Vision (同色SP纹理差分与选定牌锁定) | 修复 `snap_20261122_220925` 大招预览 `PRV: NONE` 与左侧分数预览误检绿框的三重根因：（1）`color_utils.py` & `board_detector.py` 新增 `13×13` 补丁 BGR 纹理标准差采样与干净底盘锁存，`preview_tracker.py` 对非火焰可落子格融合 `delta_std >= 14.0` 纹理差分，彻底检出压暗黄格上的橙色点状 SP 预览（如 `(22,5)` 均值 Lab 差仅 `6.0` 而纹理 `std` 飙升至 `34.04`）；（2）`_SAFE_UI_X_MIN` 提至 `785.0`，完全屏蔽左侧合法落子分数预览（`↳ 73 / ↳ 96`）与卡组框，同时保留 17 列宽图左出墙（`Double Gemini (22,4)`）；（3）`hand_detector.py` 新增选定卡白色卡名条检测 `detect_selected_slot_ribbon`（5 组实机截图 100% 区分）并结合 `TURN_HAND` 光标记忆在 `vision_extractor.py` 全自动锁定选定槽位（即便手动/暂停 AutoPilot 亦只按选定卡固定图案匹配），同时为选定牌新增火焰遮挡唯一锚点恢复与 Debug 覆盖层 `S<slot> R<rot>` 显示（`220925` 实机原图实测 `0.57ms` 精确锁定 `PRV(19,2) S3 R3 IoU=1.00`，10/10 CTest + 32/32 pytest 全过） | `cfed3be` |
 | 2026-11-22 | PC Vision (选定牌格数形状约束与大招底盘修复) | 修复 `snap_20261122_222747`（Turn 8 闪电角 65% 空盘大招上盘时全盘 68 格亮绿框且 `PRV:NONE`、`SP_ACT:0`）：（1）`preview_tracker.py` & `vision_extractor.py` 以非火焰可落子格 `(excess_diff_count, clipped_lab_sum)` 的 `select_best_clean_reference` 取代原 `np.median`（根除前半局空盘 >50% 时中位数落入黑空格导致错选未压暗底盘的 50/50 翻转）；（2）`board_detector.py` 同回合保留 `clean_special_board_lab` 并为 `clean_board_lab` 增设压暗过渡帧保护，避免单帧切态抹除或污染底盘；（3）`preview_tracker.py` 引入基于选定牌精确格数 `K` 与固定形状的多级检查与约束恢复：异常差分熔断（`diff_count > max(2K+6, 18)` 时禁止裸连通域误匹配）、缺失/半压暗参考盘自动按类压暗自适应（`adapt_dimmed_reference`，实测 `0.81ms`）、抗色漂高纹理选定牌形状恢复（`build_texture_diff_map`，实测 `0.55ms`）、1~3 邻接杂点唯一全覆盖拟合（`_match_unique_full_recall`，严格拒绝对称多解）及精确匹配足迹 `matched_mask` 输出；（4）`hand_detector.py` 新增 `TURN_BOARD` 右下角大招横幅检测恢复 `SP_ACT:1`，`debug_overlay.py` 按选定牌精确足迹绘制绿框并区分异常差分/杂点（`222747` 实机原图实测 `0.27~0.81ms` 稳定锁定 `PRV(3,15) S1 R1 IoU=1.00`，10/10 CTest + 33/33 pytest 全过） | `b782553` |
 | 2026-11-22 | C99 AI V2.2 战术核心升级（失败局复盘改进） | 基于实机失败局 `match_20261122_230653_thunder_point`（84-98 负于 5-SP 终局大招对手；12 回合视觉/FSM 零误差，纯 AI 决策问题）定位并修复 6 项核心战术缺陷：（1）**大招评分去通胀与防自覆**：`block_hits` 仅统计新占 `CELL_EMPTY` 格（消除 Turn 5 大招在敌方墨水内凭空获得 `+1200` 虚假封墙分），并剥离覆盖我方 `MY_NORMAL` 格的 `adv`/`frontier`/`big_card` 计分；（2）**Stage 2 模式多样性 Beam（`tt_promote_diverse_beam`）**：保证普通落子、攒 SP 普通落子与大招均进入 2-Ply 搜索（根除 Turn 2/5 高分大招挤爆 8 格 Beam 导致「Turn 2 普攻→Turn 1 大招」被剪枝的缺陷），终局 Turn 2 2-Ply 折扣提至 `95%`（Turn 3 `70%`）且 `ply2_k=6`；（3）**Turn 2 大招节奏与双大招盈余判定**：`stages[2].p_sp_unit` 调优至 `240`（Turn 1 归 0，Turn 2 `my_sp>=6` 盈余按 `p/4` 放行双大招）；（4）**超大牌（`>=11` 格）同时落子碰撞优先级**：降低大牌直冲敌方 `de==1` 前沿贪婪度（避免 Turn 9 14 格大牌被敌方 10 格牌对撞吞掉 7 格）；（5）**死穴阻塞 `near_sp` 免疫（`tt_effective_near_sp_bonus`）**、**普攻解锁大招门槛奖励**及敌方 SP 近激活惩戒加强（`/6`）；经 3 轮 29 组对照消融与 18 组正交寻优同步固化权重至 `core/tableturf_ai.c`、`core/default_weights.h` 与 `tuned_weights.json`（`S0.w_territory=85, S1.w_sp_gain=760, S1.p_sp_unit=480, S2.p_sp_unit=240`）；跨双独立未见种子 2,664 局对战冻结 V2.1 DLL：对 V2.1 默认胜率 **`53.6% (+1.15)`**，对 2-Ply Lv.3 大师由 `56.7% (+2.40)` 升至 **`61.0% (+3.83)`**，对克星 `Lv3_SpNuker` 由 `48.6% (+0.53)` 跃升至 **`59.3% (+3.40)`**（+10.7% WR），失败局 T11/T9/T5/T2 关键失误全部修正（单回合均耗 `2.00 ms`，11/11 CTest + 33/33 pytest 全过） | `5a1c32d` |
+| 2026-11-23 | PC Menu & Session Auto | 新增局外界面识别器 `platform/pc/vision/menu_detector.py`、17 名实机采集道场 NPC 名称模板库 `platform/pc/configs/npc_templates.json` 与全视觉闭环会话调度器 `platform/pc/vision/session_automator.py`，在不改动 1016B 协议与 `core/` 的前提下打通对局外全界面自动化并完成 **Switch 实机全链路闭环验收**：（1）识别 7 类界面（`NPC_LIST` 含淡入过滤/右侧面板帧差步进确认与丢键重试、`NPC_DIALOG` 兼容右侧 NPC 黄色问候气泡与居中「员工」未结识提示气泡、`NPC_LEVEL_SELECT` 含左卡解锁上限+红箭头真值表精确判读 Lv.1/2/3 与焦点、`DECK_SELECT` 2 页 32 卡组定位、`RESULT_SCORE` 含单调平滑中轴条校验+WIN 墨渍判读与 `(A)` 就绪检测、`CONTINUE_DIALOG` 续战/取消焦点、`POST_BATTLE_PROMPT` 兼容右下角 `(A)` 与升级/新场地奖励弹窗卡片 `(A) OK` 徽章 + 2.8s 静态弹窗兜底）；（2）实机测试定位并根治 4 类真实边界问题：`should_session_own_tick()` 隔离举牌过渡帧防止误重置战斗 FSM、`RESULT_SCORE` 严格垂直单调+水平平滑校验消除闪电角 Turn 5 棋盘误触、淡出防抖帧新鲜度守卫（`raw_screen == screen`）与切页按键锁防误入爬级/误按方向键、以及「员工」未结识 NPC 弹回列表后在 `AUTO_SWITCH` 自动跳过与 `FIXED` 安全暂停；（3）`vision_extractor.py` 与 `debug_overlay.py` 集成 `--npc-mode` / `--max-battles` / `--battles-per-stage` / `--count-mode` / `--npc` / `--npc-list` / `--levels` / `--locked-level` / `--loop-npcs` / `--deck` 与右侧 Session HUD；已完成 Switch 实机连战（含 Rank 13→14 升级+「追加新场地」弹窗、取消续战、同 NPC Lv.1→Lv.2 切换、自动停机、以及 `#4 武器子/#5 螺螺` 未结识跳过→`#7 豆豆武器子` 对话推进→按名切回 `#3 独当一面水母` Lv.3）全部闭环通过，新增 `tests/test_menu_and_session.py` 10 项单测与回归仿真（43/43 pytest + CTest 全过） | `e198099` |
