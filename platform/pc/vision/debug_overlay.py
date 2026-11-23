@@ -410,24 +410,30 @@ def render_debug_overlay(
     if rec_status is not None:
         r_state = str(rec_status.get("state", "STANDBY"))
         r_saved = bool(rec_status.get("saved", False))
+        r_reason = str(rec_status.get("save_reason", ""))
+        r_auto_loss = bool(rec_status.get("auto_save_losses", False))
         dur_s = int(float(rec_status.get("duration_sec", 0.0)))
         mm, ss = divmod(dur_s, 60)
+        tag_hint = "[auto-loss]" if r_auto_loss else "[s=save]"
         if r_saved:
             pill_bg = (25, 110, 40)
             dot_col = (80, 255, 120)
-            pill_txt = f"MATCH SAVED {mm:02d}:{ss:02d} [s=upd]"
+            if r_reason == "auto_loss":
+                pill_txt = f"LOSS SAVED {mm:02d}:{ss:02d}"
+            else:
+                pill_txt = f"MATCH SAVED {mm:02d}:{ss:02d} [s=upd]"
         elif r_state == "RECORDING":
             pill_bg = (35, 35, 115)
             dot_col = (60, 60, 255)
-            pill_txt = f"REC {mm:02d}:{ss:02d} [s=save]"
+            pill_txt = f"REC {mm:02d}:{ss:02d} {tag_hint}"
         elif r_state == "POST_MATCH":
             pill_bg = (25, 85, 125)
             dot_col = (0, 210, 255)
-            pill_txt = f"LAST {mm:02d}:{ss:02d} [s=save]"
+            pill_txt = f"LAST {mm:02d}:{ss:02d} {tag_hint}"
         else:
             pill_bg = (45, 45, 50)
             dot_col = (140, 140, 140)
-            pill_txt = "REC STANDBY [s=save]"
+            pill_txt = f"STANDBY {tag_hint}" if r_auto_loss else "REC STANDBY [s=save]"
 
         px0, py0, px1, py1 = vis.shape[1] - 320, 4, vis.shape[1] - 10, 36
         cv2.rectangle(vis, (px0, py0), (px1, py1), pill_bg, -1)

@@ -37,7 +37,7 @@ from vision.debug_overlay import render_debug_overlay
 from vision.hand_detector import HandDetectionResult, HandDetector
 from vision.map_detector import MapAutoDetector, discover_map_configs
 from vision.match_recorder import MatchAutoRecorder
-from vision.menu_detector import MenuDetector, MenuScreen, NpcTemplateLibrary
+from vision.menu_detector import MatchOutcome, MenuDetector, MenuScreen, NpcTemplateLibrary
 from vision.phase_detector import PhaseDetector
 from vision.preview_tracker import (
     PreviewTracker,
@@ -389,7 +389,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--match-dir",
         default="",
-        help="Directory to save matches when pressing 's' (default: debug_output/matches)",
+        help="Directory to save matches when pressing 's' or via --save-losses (default: debug_output/matches)",
+    )
+    parser.add_argument(
+        "--save-losses",
+        action="store_true",
+        help="Automatically save lost matches (packets.bin, events.log, keyframes, meta.json) to --match-dir for training/replay",
     )
     parser.add_argument("--debug", action="store_true", help="Show 1080p OpenCV debug overlay window")
     parser.add_argument("--ai", action="store_true", help="Run C99 core engine live and overlay Top-4 moves")
@@ -728,16 +733,22 @@ def main(argv: Optional[List[str]] = None) -> int:
             cv2.resizeWindow(win_name, 1280, 720)
 
         match_recorder: Optional[MatchAutoRecorder] = None
-        if not args.no_auto_record:
+        if (not args.no_auto_record) or args.save_losses:
+            if args.no_auto_record and args.save_losses:
+                print("[REC] Note: --save-losses overrides --no-auto-record to cache match data")
             match_save_root = (
                 Path(args.match_dir)
                 if args.match_dir
                 else (_PC_DIR.parent.parent / "debug_output" / "matches")
             )
-            match_recorder = MatchAutoRecorder(save_root=match_save_root)
+            match_recorder = MatchAutoRecorder(
+                save_root=match_save_root,
+                auto_save_losses=bool(args.save_losses),
+            )
+            auto_loss_txt = " | auto-save LOSSES: ON" if args.save_losses else ""
             print(
-                f"[REC] Per-match data auto-cache READY (press [s] to save -> {match_save_root}; "
-                "unsaved cache auto-clears on next match)"
+                f"[REC] Per-match data auto-cache READY (press [s] to save -> {match_save_root}"
+                f"{auto_loss_txt}; unsaved cache auto-clears on next match)"
             )
 
         min_period = 1.0 / args.fps_limit if args.fps_limit > 0 else 0.0
@@ -989,6 +1000,20 @@ def main(argv: Optional[List[str]] = None) -> int:
                     )
 
                 if match_recorder is not None:
+                    if (
+                        menu_res.screen == MenuScreen.NPC_LEVEL_SELECT
+                        and menu_res.raw_screen == MenuScreen.NPC_LEVEL_SELECT
+                    ):
+                        match_recorder.set_match_context(
+                            npc_name=menu_res.npc_name, npc_level=menu_res.npc_level
+                        )
+                    elif (
+                        menu_res.screen == MenuScreen.NPC_LIST
+                        and menu_res.raw_screen == MenuScreen.NPC_LIST
+                        and menu_res.npc_name
+                    ):
+                        match_recorder.set_match_context(npc_name=menu_res.npc_name)
+
                     rec_notice = match_recorder.on_frame(
                         packet=res.packet,
                         map_name=config.map_name,
@@ -1000,6 +1025,22 @@ def main(argv: Optional[List[str]] = None) -> int:
                     )
                     if rec_notice:
                         print(rec_notice)
+
+                    if (
+                        menu_res.screen == MenuScreen.RESULT_SCORE
+                        and menu_res.raw_screen == MenuScreen.RESULT_SCORE
+                        and menu_res.result_ready
+                        and menu_res.stable_frames >= 2
+                        and menu_res.match_outcome != MatchOutcome.UNKNOWN
+                    ):
+                        res_notice = match_recorder.on_match_result(
+                            menu_res.match_outcome.name,
+                            result_ready=True,
+                            raw_frame=frame,
+                            overlay_frame=vis,
+                        )
+                        if res_notice:
+                            print(res_notice)
 
                 if args.debug and vis is not None:
                     cv2.imshow(win_name, vis)

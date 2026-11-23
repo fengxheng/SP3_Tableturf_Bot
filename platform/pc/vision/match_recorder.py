@@ -47,6 +47,7 @@ class MatchAutoRecorder:
         cache_dir: Optional[str | Path] = None,
         post_result_sec: float = 2.5,
         max_anomaly_keyframes: int = 12,
+        auto_save_losses: bool = False,
     ) -> None:
         self.save_root = Path(save_root)
         self.cache_dir = (
@@ -54,16 +55,26 @@ class MatchAutoRecorder:
         )
         self.post_result_sec = float(post_result_sec)
         self.max_anomaly_keyframes = int(max_anomaly_keyframes)
+        self.auto_save_losses: bool = bool(auto_save_losses)
 
         self.state: RecorderState = RecorderState.STANDBY
         self.map_name: str = "unknown"
         self.match_start_wall: float = 0.0
         self.match_start_ts: str = ""
         self.saved_dir: Optional[Path] = None
+        self.save_reason: str = ""
+        self.match_outcome: str = "UNKNOWN"
+        self.npc_name: str = ""
+        self.npc_level: int = 0
         self.packets_recorded: int = 0
         self.keyframes_recorded: int = 0
         self.matches_cleared: int = 0
         self.matches_saved: int = 0
+        self.losses_auto_saved: int = 0
+
+        # Pre-match lobby context (applied when the next match starts)
+        self._pending_npc_name: str = ""
+        self._pending_npc_level: int = 0
 
         # Match boundary detection state
         self._saw_active_play: bool = False
@@ -76,6 +87,8 @@ class MatchAutoRecorder:
         self._last_fsm_log_seen: str = ""
         self._last_phase_logged: Optional[GamePhase] = None
         self._last_turn_logged: int = -1
+        self._result_recorded_this_match: bool = False
+        self._auto_loss_saved_this_match: bool = False
 
         # Background I/O worker state
         self._q: "queue.Queue[Tuple[str, object]]" = queue.Queue(maxsize=256)
@@ -160,12 +173,23 @@ class MatchAutoRecorder:
     # Match Lifecycle & Rollover Logic
     # ------------------------------------------------------------------
 
+    def set_match_context(self, npc_name: str = "", npc_level: int = 0) -> None:
+        """Update known opponent NPC name / difficulty level observed on Dojo menus."""
+        if npc_name:
+            self._pending_npc_name = str(npc_name)
+        if npc_level in (1, 2, 3):
+            self._pending_npc_level = int(npc_level)
+
     def _begin_new_match(self, map_name: str, now: float) -> None:
         self.state = RecorderState.RECORDING
         self.map_name = map_name
         self.match_start_wall = now
         self.match_start_ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         self.saved_dir = None
+        self.save_reason = ""
+        self.match_outcome = "UNKNOWN"
+        self.npc_name = self._pending_npc_name
+        self.npc_level = self._pending_npc_level
         self.packets_recorded = 0
         self.keyframes_recorded = 0
 
@@ -179,9 +203,12 @@ class MatchAutoRecorder:
         self._last_fsm_log_seen = ""
         self._last_phase_logged = None
         self._last_turn_logged = -1
+        self._result_recorded_this_match = False
+        self._auto_loss_saved_this_match = False
 
         self._enqueue_reliable("START_CACHE", None)
-        self.log_event(f"MATCH_START map={map_name}")
+        ctx = f" npc={self.npc_name} lv={self.npc_level}" if self.npc_name or self.npc_level else ""
+        self.log_event(f"MATCH_START map={map_name}{ctx}")
 
     def _finish_previous_match_before_rollover(self) -> Optional[Path]:
         """Finalize saved match (if marked saved) OR wipe unsaved cache before starting a new match."""
@@ -209,7 +236,7 @@ class MatchAutoRecorder:
         return False
 
     def log_event(self, text: str) -> None:
-        if self.state != RecorderState.RECORDING:
+        if self.state == RecorderState.STANDBY:
             return
         ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
         self._enqueue_reliable("LOG", f"[{ts}] {text}")
@@ -370,8 +397,55 @@ class MatchAutoRecorder:
         return notice
 
     # ------------------------------------------------------------------
-    # Save Hotkey & Status HUD
+    # Result Outcome Hook, Save Hotkey & Status HUD
     # ------------------------------------------------------------------
+
+    def on_match_result(
+        self,
+        outcome: str,
+        result_ready: bool = True,
+        raw_frame: Optional[np.ndarray] = None,
+        overlay_frame: Optional[np.ndarray] = None,
+    ) -> Optional[str]:
+        """Record final match outcome on RESULT_SCORE and auto-save lost matches when enabled."""
+        if self._closed or self.state == RecorderState.STANDBY or self.packets_recorded == 0:
+            return None
+        norm = str(outcome).strip().upper()
+        if not result_ready or norm not in ("WIN", "LOSE", "DRAW"):
+            return None
+
+        if not self._result_recorded_this_match:
+            self._result_recorded_this_match = True
+            self.match_outcome = norm
+            ctx = f" npc={self.npc_name} lv={self.npc_level}" if self.npc_name or self.npc_level else ""
+            self.log_event(f"MATCH_RESULT outcome={norm}{ctx}")
+            if raw_frame is not None and self._q.qsize() < int(self._q.maxsize * 0.90):
+                self._enqueue_reliable(
+                    "KEYFRAME", (f"result_{norm.lower()}_raw.png", raw_frame.copy())
+                )
+                if overlay_frame is not None:
+                    self._enqueue_reliable(
+                        "KEYFRAME", (f"result_{norm.lower()}_overlay.png", overlay_frame.copy())
+                    )
+                self.keyframes_recorded += 1
+
+            # If already saved manually earlier during this match, sync outcome + result screenshot
+            if self.saved_dir is not None:
+                self._sync_cache_to_dir(self.saved_dir)
+
+        if self.auto_save_losses and norm == "LOSE" and not self._auto_loss_saved_this_match:
+            self._auto_loss_saved_this_match = True
+            already_saved = self.saved_dir is not None
+            saved_path = self.save_current_match(reason="auto_loss", tag="LOSE")
+            if saved_path is not None:
+                if not already_saved:
+                    self.losses_auto_saved += 1
+                return (
+                    f"[REC] Auto-saved LOSS match -> {saved_path} "
+                    f"(map={self.map_name}, packets={self.packets_recorded}, "
+                    f"keyframes={self.keyframes_recorded})"
+                )
+        return None
 
     def _write_meta(self, dst_dir: Path) -> None:
         meta = {
@@ -379,11 +453,17 @@ class MatchAutoRecorder:
             "match_start_ts": self.match_start_ts,
             "saved_at": datetime.now().isoformat(timespec="seconds"),
             "state": self.state.value,
+            "outcome": self.match_outcome,
+            "save_reason": self.save_reason or "manual",
+            "npc_name": self.npc_name,
+            "npc_level": self.npc_level,
             "min_turn_seen": None if self._min_turn_seen == 99 else self._min_turn_seen,
             "packets_recorded": self.packets_recorded,
             "keyframes_recorded": self.keyframes_recorded,
         }
-        (dst_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        (dst_dir / "meta.json").write_text(
+            json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
 
     def _sync_cache_to_dir(self, dst_dir: Path) -> Path:
         """Flush buffered files and copy match cache cleanly into dst_dir."""
@@ -401,23 +481,29 @@ class MatchAutoRecorder:
         self._write_meta(dst_dir)
         return dst_dir
 
-    def save_current_match(self) -> Optional[Path]:
-        """Save the current (or just-finished) match permanently to save_root (hotkey `s`)."""
+    def save_current_match(self, reason: str = "manual", tag: str = "") -> Optional[Path]:
+        """Save the current (or just-finished) match permanently to save_root (hotkey `s` or auto-loss)."""
         if self.state == RecorderState.STANDBY or self.packets_recorded == 0:
             return None
 
         if self.saved_dir is None:
             safe_map = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in self.map_name)
+            safe_tag = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in tag).strip("_")
             ts = self.match_start_ts or datetime.now().strftime("%Y%m%d_%H%M%S")
-            cand = self.save_root / f"match_{ts}_{safe_map}"
+            stem = f"match_{ts}_{safe_map}_{safe_tag}" if safe_tag else f"match_{ts}_{safe_map}"
+            cand = self.save_root / stem
             suffix = 2
             while cand.exists():
-                cand = self.save_root / f"match_{ts}_{safe_map}_{suffix}"
+                cand = self.save_root / f"{stem}_{suffix}"
                 suffix += 1
             self.saved_dir = cand
+            self.save_reason = reason or "manual"
             self.matches_saved += 1
+        elif not self.save_reason:
+            self.save_reason = reason or "manual"
 
-        self.log_event(f"USER_SAVED -> {self.saved_dir.name}")
+        log_tag = "AUTO_SAVED_LOSS" if reason == "auto_loss" else "USER_SAVED"
+        self.log_event(f"{log_tag} -> {self.saved_dir.name}")
         return self._sync_cache_to_dir(self.saved_dir)
 
     def get_hud_status(self, now: Optional[float] = None) -> Dict[str, object]:
@@ -426,6 +512,9 @@ class MatchAutoRecorder:
         return {
             "state": self.state.value,
             "saved": self.saved_dir is not None,
+            "save_reason": self.save_reason,
+            "auto_save_losses": self.auto_save_losses,
+            "outcome": self.match_outcome,
             "duration_sec": dur,
             "packets": self.packets_recorded,
             "saved_name": self.saved_dir.name if self.saved_dir is not None else "",

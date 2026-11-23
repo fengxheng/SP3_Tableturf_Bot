@@ -1907,3 +1907,112 @@ def test_match_auto_recorder_save_hotkey_and_next_match_cache_clear(tmp_path: Pa
     # On close, temporary cache_dir is completely wiped while saved_dir remains intact!
     assert not cache_dir.exists()
     assert len(list(save_root.glob("match_*_thunder_point"))) == 1
+
+
+def test_match_auto_recorder_auto_save_losses_and_cli_flag(tmp_path: Path) -> None:
+    """Verify --save-losses auto-saves only LOSE matches (never WIN/DRAW), deduplicates
+    repeated RESULT_SCORE frames, works even after POST_MATCH, and records NPC/outcome metadata."""
+    import json
+    from vision.match_recorder import MatchAutoRecorder, RecorderState
+
+    save_root = tmp_path / "matches"
+    cache_dir = tmp_path / ".match_cache"
+    raw_img = np.full((1080, 1920, 3), 45, dtype=np.uint8)
+    ov_img = np.full((1080, 1920, 3), 85, dtype=np.uint8)
+
+    def _pkt(seq: int, phase: GamePhase, turn: int) -> TableturfStatePacket:
+        return TableturfStatePacket(seq_num=seq, game_phase=phase, turn_left=turn, my_sp=3)
+
+    rec = MatchAutoRecorder(
+        save_root=save_root,
+        cache_dir=cache_dir,
+        post_result_sec=0.5,
+        auto_save_losses=True,
+    )
+    try:
+        # Context observed on NPC_LEVEL_SELECT before Match 1
+        rec.set_match_context(npc_name="独当一面水母", npc_level=3)
+
+        # Match 1: WIN -> must NOT auto-save
+        rec.on_frame(_pkt(1, GamePhase.MULLIGAN, 12), "thunder_point", raw_img, ov_img, now=1.0)
+        rec.on_frame(_pkt(2, GamePhase.TURN_HAND, 12), "thunder_point", raw_img, ov_img, hand_settled=True, now=1.2)
+        rec.on_frame(_pkt(3, GamePhase.RESULT_SKIP, 0), "thunder_point", raw_img, ov_img, now=1.4)
+        assert rec.on_match_result("WIN", result_ready=True, raw_frame=raw_img, overlay_frame=ov_img) is None
+        assert rec.saved_dir is None
+        assert rec.losses_auto_saved == 0
+        assert not save_root.exists()
+
+        # Match 2: LOSE -> auto-saved ONCE even across repeated RESULT_SCORE frames!
+        rec.on_frame(_pkt(4, GamePhase.MULLIGAN, 12), "thunder_point", raw_img, ov_img, now=3.0)
+        assert rec.matches_cleared == 1  # Match 1 WIN cache auto-cleared
+        rec.on_frame(_pkt(5, GamePhase.TURN_HAND, 12), "thunder_point", raw_img, ov_img, hand_settled=True, now=3.2)
+        rec.on_frame(_pkt(6, GamePhase.TURN_HAND, 1), "thunder_point", raw_img, ov_img, hand_settled=True, now=3.4)
+        rec.on_frame(_pkt(7, GamePhase.RESULT_SKIP, 0), "thunder_point", raw_img, ov_img, now=3.6)
+
+        # Not ready yet -> ignored
+        assert rec.on_match_result("LOSE", result_ready=False, raw_frame=raw_img) is None
+        assert rec.saved_dir is None
+
+        # Ready -> auto-saves immediately!
+        notice = rec.on_match_result("LOSE", result_ready=True, raw_frame=raw_img, overlay_frame=ov_img)
+        assert notice is not None and "Auto-saved LOSS match" in notice
+        loss_dir_1 = rec.saved_dir
+        assert loss_dir_1 is not None and loss_dir_1.name.endswith("_thunder_point_LOSE")
+        assert rec.losses_auto_saved == 1
+        assert rec.matches_saved == 1
+
+        # Repeated RESULT_SCORE frames must NOT create duplicate saves
+        assert rec.on_match_result("LOSE", result_ready=True, raw_frame=raw_img, overlay_frame=ov_img) is None
+        assert rec.losses_auto_saved == 1
+
+        # Verify saved artifacts & enriched meta.json
+        assert (loss_dir_1 / "packets.bin").is_file()
+        assert (loss_dir_1 / "events.log").is_file()
+        assert (loss_dir_1 / "keyframes" / "result_lose_raw.png").is_file()
+        assert (loss_dir_1 / "keyframes" / "result_lose_overlay.png").is_file()
+        meta1 = json.loads((loss_dir_1 / "meta.json").read_text(encoding="utf-8"))
+        assert meta1["outcome"] == "LOSE"
+        assert meta1["save_reason"] == "auto_loss"
+        assert meta1["npc_name"] == "独当一面水母"
+        assert meta1["npc_level"] == 3
+        assert meta1["map_name"] == "thunder_point"
+        ev_txt = (loss_dir_1 / "events.log").read_text(encoding="utf-8")
+        assert "MATCH_RESULT outcome=LOSE" in ev_txt
+        assert "AUTO_SAVED_LOSS" in ev_txt
+
+        # Verify HUD status renders LOSS SAVED pill cleanly
+        hud = rec.get_hud_status(now=4.0)
+        assert hud["auto_save_losses"] is True and hud["save_reason"] == "auto_loss"
+        cfg = create_default_config("hud_loss")
+        vis_hud = render_debug_overlay(raw_img, cfg, _pkt(7, GamePhase.RESULT_SKIP, 0), rec_status=hud)
+        assert vis_hud.shape == (1080, 1920, 3)
+
+        # Match 3: DRAW -> must NOT auto-save
+        rec.set_match_context(npc_name="豆豆武器子", npc_level=1)
+        rec.on_frame(_pkt(8, GamePhase.MULLIGAN, 12), "main_street", raw_img, ov_img, now=6.0)
+        rec.on_frame(_pkt(9, GamePhase.TURN_HAND, 12), "main_street", raw_img, ov_img, hand_settled=True, now=6.2)
+        rec.on_frame(_pkt(10, GamePhase.RESULT_SKIP, 0), "main_street", raw_img, ov_img, now=6.4)
+        assert rec.on_match_result("DRAW", result_ready=True, raw_frame=raw_img) is None
+        assert rec.saved_dir is None
+
+        # Match 4: LOSE arriving AFTER MatchAutoRecorder already transitioned into POST_MATCH!
+        rec.on_frame(_pkt(11, GamePhase.MULLIGAN, 12), "main_street", raw_img, ov_img, now=8.0)
+        rec.on_frame(_pkt(12, GamePhase.TURN_HAND, 12), "main_street", raw_img, ov_img, hand_settled=True, now=8.2)
+        rec.on_frame(_pkt(13, GamePhase.RESULT_SKIP, 0), "main_street", raw_img, ov_img, now=8.4)
+        rec.on_frame(_pkt(14, GamePhase.RESULT_SKIP, 0), "main_street", raw_img, ov_img, now=9.2)
+        assert rec.state == RecorderState.POST_MATCH
+        notice4 = rec.on_match_result("LOSE", result_ready=True, raw_frame=raw_img)
+        assert notice4 is not None and "Auto-saved LOSS match" in notice4
+        assert rec.losses_auto_saved == 2
+        loss_dir_2 = rec.saved_dir
+        assert loss_dir_2 is not None and (loss_dir_2 / "keyframes" / "result_lose_raw.png").is_file()
+        meta2 = json.loads((loss_dir_2 / "meta.json").read_text(encoding="utf-8"))
+        assert meta2["outcome"] == "LOSE" and meta2["npc_name"] == "豆豆武器子" and meta2["npc_level"] == 1
+    finally:
+        rec.close()
+
+    # After close: cache wiped, exactly the 2 LOSE matches preserved on disk!
+    assert not cache_dir.exists()
+    saved_dirs = sorted(p.name for p in save_root.glob("match_*"))
+    assert len(saved_dirs) == 2
+    assert all(name.endswith("_LOSE") for name in saved_dirs)
