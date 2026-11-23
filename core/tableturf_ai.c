@@ -1,17 +1,17 @@
 /**
  * @file tableturf_ai.c
- * @brief Pure C99, zero-malloc, fixed-point int32 Tableturf Battle AI engine (V2.2 Tactical Core).
+ * @brief Pure C99, zero-malloc, fixed-point int32 Tableturf Battle AI engine (V2.3 Tactical Core).
  *
- * V2.2 Tactical Upgrades over V2.1:
- *  - Special Attack cleanliness: disables fake orthogonal w_block inflation on overwritten cells
- *    and strips advance/frontier/big-card credit from self-overwritten MY_NORMAL tiles
- *  - Mode-diverse Stage 2 2-Ply beam (tt_promote_diverse_beam): guarantees Normal + SP-gaining
- *    Normal + SP candidates enter 2-Ply so Turn-2 NM -> Turn-1 SP sequences are never pruned
- *  - Turn-2 SP timing & 95% Turn-1 exactness: prefers saving single SP nukes for un-overwritable
- *    Turn 1 while auto-discounting Turn-2 surplus SP (>=6 SP double-nuke)
- *  - Simultaneous collision priority for oversized cards (>=11 cells reduce de==1 clash greed)
- *  - Dead-hole-blocked near_sp immunity (never rewards trapping 6/7-filled SP in 1-cell dead holes)
- *  - Normal-move SP-threshold unlock bonus & stronger anti-enemy-SP near-activation penalty
+ * V2.3 Tactical Upgrades over V2.2:
+ *  - Margin-weighted dual-source Voronoi (clamp(de - dm, -2, +2)) paired with 4:2 exclusive
+ *    ratio: values deep midline leads over fragile 1-step leads and suppresses fake corner seals
+ *  - Phase-aware territory conservation & turn-capacity capping: caps exclusive backyards at
+ *    paintable capacity (turns_rem * 9) and conserves owned tiles once the board is fully sealed
+ *  - Clash-exposed big-card de-greeding: strips w_big_card from de == 1 cells on >=12c normal cards
+ *  - Stage-1 frontier candidate pool (TT_FRONT_POOL_K=4, pool=36, slot_top_k=4) for BFS coverage
+ *  - Expanded endgame 2-Ply beam (width 16 on Turn 2, 12 on Turn 3) for exact final-turn SP combos
+ *  - Double-giant Mulligan guard: preserves opening hands with two >=12-cell openers without
+ *    lowering the standard 40-cell redraw threshold
  */
 
 #include "tableturf_ai.h"
@@ -25,9 +25,11 @@
 #define TT_MAX_CARD_CELLS     24
 #define TT_MAX_TRACKED_SP     32
 #define TT_MAX_BEAM_WIDTH     12
-#define TT_MAX_DIVERSE_POOL   28
-#define TT_SLOT_TOP_K         3
+#define TT_MAX_DIVERSE_POOL   36
+#define TT_SLOT_TOP_K         4
 #define TT_WALL_POOL_K        4
+#define TT_FRONT_POOL_K       4
+#define TT_EXCL_CELLS_PER_TURN 9
 
 typedef struct {
     int8_t  dr;
@@ -100,12 +102,12 @@ static const int8_t s_dr4[4] = { -1,  1,  0,  0 };
 static const int8_t s_dc4[4] = {  0,  0, -1,  1 };
 
 /* -------------------------------------------------------------------------- */
-/* Flash-Resident Default Weights (V2.2 Tactical Core Trained Baseline)       */
+/* Flash-Resident Default Weights (V2.3 Tactical Core Trained Baseline)       */
 /* -------------------------------------------------------------------------- */
 
 const AI_WeightsConfig_t g_default_ai_weights = {
     .stages = {
-        /* Stage 0: Early game (turns 12..9) — big-card tempo, SP economy, chokepoint BFS walling */
+        /* Stage 0: Early game (turns 12..9) — big-card tempo, SP economy, margin-Voronoi walling */
         {
             .w_area            = 150,
             .w_sp_gain         = 700,
@@ -116,12 +118,12 @@ const AI_WeightsConfig_t g_default_ai_weights = {
             .p_dead_hole_1     = 240,
             .p_dead_hole_2     = 120,
             .pass_threshold    = -220,
-            .w_frontier        = 60,
-            .w_territory       = 85,
+            .w_frontier        = 50,
+            .w_territory       = 60,
             .p_enemy_sp        = 800,
             .w_sp_anchor       = 20,
             .w_enemy_overwrite = 40,
-            .w_big_card        = 125
+            .w_big_card        = 135
         },
         /* Stage 1: Mid game (turns 8..3) — finish wall, farm safe SP, clean high-value SP breaches */
         {
@@ -130,12 +132,12 @@ const AI_WeightsConfig_t g_default_ai_weights = {
             .w_near_sp         = 90,
             .w_advance         = 20,
             .w_block           = 50,
-            .p_sp_unit         = 480,
+            .p_sp_unit         = 580,
             .p_dead_hole_1     = 360,
             .p_dead_hole_2     = 180,
             .pass_threshold    = -120,
             .w_frontier        = 25,
-            .w_territory       = 55,
+            .w_territory       = 35,
             .p_enemy_sp        = 700,
             .w_sp_anchor       = 30,
             .w_enemy_overwrite = 70,
@@ -374,12 +376,48 @@ static void tt_bfs_empty_distances(
     }
 }
 
-/* Returns raw open-territory metric:
- *   3 * (my_exclusive - enemy_exclusive) + voronoi_lead
- * Rewards sealing off exclusive backyards (+3/cell) & seizing contested Voronoi space,
- * while discouraging early backyard filling before the frontline is won! */
-static int32_t tt_eval_territory_bfs(const uint8_t *board) {
+/* Margin-weighted Voronoi score per contested empty cell: clamp(de - dm, -2, +2).
+ * Rewards deep territorial leads (+2) over fragile 1-step leads (+1) and prevents fake
+ * single-wing corner seals (+2 -> +4 = +2) from outscoring midfield flips (-2 -> +2 = +4). */
+static inline int32_t tt_voronoi_cell_score(uint8_t dm, uint8_t de) {
+    int32_t diff = (int32_t)de - (int32_t)dm;
+    if (diff > 2) return 2;
+    if (diff < -2) return -2;
+    return diff;
+}
+
+/* Combine dual-source BFS territory counts with paintable turn-capacity capping.
+ * While contested cells remain (count_owned==false), preserves the anti-early-backyard guard
+ * while capping unfillable excess backyards at turns_rem * 9 cells.
+ * Once the frontline is fully sealed (count_owned==true), includes owned tiles so filling our
+ * sealed backyard is 100% territory-conserving (zero artificial negative territory penalty). */
+static int32_t tt_combine_territory_metric(
+    int32_t my_owned,
+    int32_t en_owned,
+    int32_t my_excl,
+    int32_t en_excl,
+    int32_t voronoi,
+    uint8_t my_turns_rem,
+    uint8_t en_turns_rem,
+    bool count_owned
+) {
+    int32_t my_cap = (int32_t)my_turns_rem * TT_EXCL_CELLS_PER_TURN;
+    int32_t en_cap = (int32_t)en_turns_rem * TT_EXCL_CELLS_PER_TURN;
+    int32_t eff_my = tt_min_i32(my_excl, my_cap);
+    int32_t eff_en = tt_min_i32(en_excl, en_cap);
+    int32_t owned_term = count_owned ? ((my_owned - en_owned) * 4) : 0;
+    return owned_term + ((eff_my - eff_en) * 4) + voronoi;
+}
+
+static int32_t tt_eval_territory_bfs(
+    const uint8_t *board,
+    uint8_t my_turns_rem,
+    uint8_t en_turns_rem,
+    bool count_owned
+) {
     int32_t idx;
+    int32_t my_owned = 0;
+    int32_t en_owned = 0;
     int32_t my_excl = 0;
     int32_t en_excl = 0;
     int32_t voronoi = 0;
@@ -388,8 +426,17 @@ static int32_t tt_eval_territory_bfs(const uint8_t *board) {
     tt_bfs_empty_distances(board, true, s_dist_en);
 
     for (idx = 0; idx < TT_BOARD_FLAT_SIZE; ++idx) {
+        uint8_t cell = board[idx];
         uint8_t dm, de;
-        if (board[idx] != (uint8_t)CELL_EMPTY) {
+        if (cell == (uint8_t)CELL_MY_NORMAL || cell == (uint8_t)CELL_MY_SPECIAL) {
+            my_owned++;
+            continue;
+        }
+        if (cell == (uint8_t)CELL_ENEMY_NORMAL || cell == (uint8_t)CELL_ENEMY_SPECIAL) {
+            en_owned++;
+            continue;
+        }
+        if (cell != (uint8_t)CELL_EMPTY) {
             continue;
         }
         dm = s_dist_my[idx];
@@ -399,15 +446,13 @@ static int32_t tt_eval_territory_bfs(const uint8_t *board) {
         } else if (de != 0xFFu && dm == 0xFFu) {
             en_excl++;
         } else if (dm != 0xFFu && de != 0xFFu) {
-            if (dm < de) {
-                voronoi++;
-            } else if (de < dm) {
-                voronoi--;
-            }
+            voronoi += tt_voronoi_cell_score(dm, de);
         }
     }
 
-    return (my_excl * 3) - (en_excl * 3) + voronoi;
+    return tt_combine_territory_metric(
+        my_owned, en_owned, my_excl, en_excl, voronoi, my_turns_rem, en_turns_rem, count_owned
+    );
 }
 
 /* -------------------------------------------------------------------------- */
@@ -713,20 +758,32 @@ static int32_t tt_effective_near_sp_bonus(
 }
 
 /* Populate s_base_dist_my / s_base_dist_en once per turn and return raw base territory metric */
-static int32_t tt_populate_base_bfs(const uint8_t *board, BoardSummary_t *sum) {
+static int32_t tt_populate_base_bfs(const uint8_t *board, uint8_t turn_left, BoardSummary_t *sum) {
     int32_t idx;
+    int32_t my_owned = 0;
+    int32_t en_owned = 0;
     int32_t my_excl = 0;
     int32_t en_excl = 0;
     int32_t voronoi = 0;
     uint8_t best_en_d = 0xFFu;
     bool has_contested = false;
+    uint8_t eff_t = (turn_left > 0u) ? turn_left : 12u;
 
     tt_bfs_empty_distances(board, false, s_base_dist_my);
     tt_bfs_empty_distances(board, true, s_base_dist_en);
 
     for (idx = 0; idx < TT_BOARD_FLAT_SIZE; ++idx) {
+        uint8_t cell = board[idx];
         uint8_t dm, de;
-        if (board[idx] != (uint8_t)CELL_EMPTY) {
+        if (cell == (uint8_t)CELL_MY_NORMAL || cell == (uint8_t)CELL_MY_SPECIAL) {
+            my_owned++;
+            continue;
+        }
+        if (cell == (uint8_t)CELL_ENEMY_NORMAL || cell == (uint8_t)CELL_ENEMY_SPECIAL) {
+            en_owned++;
+            continue;
+        }
+        if (cell != (uint8_t)CELL_EMPTY) {
             continue;
         }
         dm = s_base_dist_my[idx];
@@ -740,18 +797,16 @@ static int32_t tt_populate_base_bfs(const uint8_t *board, BoardSummary_t *sum) {
             en_excl++;
         } else if (dm != 0xFFu && de != 0xFFu) {
             has_contested = true;
-            if (dm < de) {
-                voronoi++;
-            } else if (de < dm) {
-                voronoi--;
-            }
+            voronoi += tt_voronoi_cell_score(dm, de);
         }
     }
 
     sum->has_bfs_maps = true;
     sum->has_contested_empty = has_contested;
     sum->my_best_en_bfs_dist = best_en_d;
-    return (my_excl * 3) - (en_excl * 3) + voronoi;
+    return tt_combine_territory_metric(
+        my_owned, en_owned, my_excl, en_excl, voronoi, eff_t, eff_t, !has_contested
+    );
 }
 
 /* Score how strong a newly placed MY special tile is as a late-game Special Attack launchpad.
@@ -839,6 +894,7 @@ static int32_t tt_evaluate_move_inplace(
     int32_t cand_min_en_bfs = 255;
     int32_t forward_cells = 0;
     int32_t contest_units = 0;
+    int32_t clash_d1 = 0;
     int32_t block_hits = 0;
     int32_t sp_gained = 0;
     int32_t near_sp_delta = 0;
@@ -890,6 +946,7 @@ static int32_t tt_evaluate_move_inplace(
                             cand_min_en_bfs = (int32_t)de;
                         }
                         if (de == 1u) {
+                            clash_d1++;
                             /* Smaller cards win simultaneous collisions; giant cards (>=12) lose them! */
                             if (!use_sp && list->count >= 12u) {
                                 contest_units += 1;
@@ -1089,8 +1146,14 @@ static int32_t tt_evaluate_move_inplace(
             }
         }
 
+        int32_t big_cells = effective_cells;
+        if (!use_sp && sum->has_bfs_maps && list->count >= 12u) {
+            /* Strip w_big_card from immediate de==1 clash cells on giant normal cards (>=12c) */
+            big_cells = tt_max_i32(0, effective_cells - clash_d1);
+        }
+
         int32_t area_s = (net_area * w->w_area) + (enemy_overwritten * w->w_enemy_overwrite);
-        int32_t big_s = effective_cells * w->w_big_card;
+        int32_t big_s = big_cells * w->w_big_card;
         int32_t sp_s = sp_gained * w->w_sp_gain + sp_unlock_bonus;
         int32_t near_s = near_sp_delta * w->w_near_sp;
         int32_t adv_s = avg_adv * w->w_advance;
@@ -1290,6 +1353,9 @@ static void tt_search_ply(
     AI_Decision_t wall_pool[TT_WALL_POOL_K];
     int32_t wall_scores[TT_WALL_POOL_K];
     int32_t wall_cnt = 0;
+    AI_Decision_t front_pool[TT_FRONT_POOL_K];
+    int32_t front_scores[TT_FRONT_POOL_K];
+    int32_t front_cnt = 0;
     AI_Decision_t glob_pool[TT_MAX_BEAM_WIDTH];
     int32_t glob_cnt = 0;
     int32_t glob_cap = tt_min_i32(max_k, TT_MAX_BEAM_WIDTH);
@@ -1427,6 +1493,27 @@ static void tt_search_ply(
                                         wall_pool[wpos] = cand;
                                     }
                                 }
+                                if (cand.breakdown.frontier_score > 0) {
+                                    int32_t fsc = (cand.breakdown.frontier_score * 3) +
+                                                  cand.breakdown.area_score -
+                                                  cand.breakdown.dead_hole_penalty -
+                                                  cand.breakdown.enemy_sp_penalty;
+                                    int32_t fpos = front_cnt;
+                                    if (fpos < TT_FRONT_POOL_K || fsc > front_scores[TT_FRONT_POOL_K - 1]) {
+                                        if (fpos < TT_FRONT_POOL_K) {
+                                            front_cnt++;
+                                        } else {
+                                            fpos = TT_FRONT_POOL_K - 1;
+                                        }
+                                        while (fpos > 0 && fsc > front_scores[fpos - 1]) {
+                                            front_scores[fpos] = front_scores[fpos - 1];
+                                            front_pool[fpos] = front_pool[fpos - 1];
+                                            fpos--;
+                                        }
+                                        front_scores[fpos] = fsc;
+                                        front_pool[fpos] = cand;
+                                    }
+                                }
                             } else {
                                 tt_insert_beam(slot_sp[slot], &slot_sp_cnt[slot], TT_SLOT_TOP_K, &cand);
                             }
@@ -1444,6 +1531,9 @@ static void tt_search_ply(
         }
         for (i = 0; i < wall_cnt; ++i) {
             tt_merge_unique(out_pool, out_count, max_k, &wall_pool[i]);
+        }
+        for (i = 0; i < front_cnt; ++i) {
+            tt_merge_unique(out_pool, out_count, max_k, &front_pool[i]);
         }
         for (slot = 0; slot < TT_HAND_CARD_COUNT; ++slot) {
             for (k = 0; k < slot_norm_cnt[slot]; ++k) {
@@ -1592,13 +1682,13 @@ static int32_t tt_compute_ranked_moves(
 
     /* Precompute exact wall-aware BFS distance maps ONCE per turn for Stage 1 frontier/contest scoring */
     if (sum1.has_enemy_tile) {
-        base_terr = tt_populate_base_bfs(s_work_board, &sum1);
+        base_terr = tt_populate_base_bfs(s_work_board, state->turn_left, &sum1);
     }
     if (out_sum != NULL) {
         *out_sum = sum1;
     }
 
-    /* Stage 1: Diverse 1-Ply candidate collection (up to 28 candidates across slots, SP & wall pool) */
+    /* Stage 1: Diverse 1-Ply candidate collection (up to 36 candidates across slots, SP, wall & front pools) */
     tt_search_ply(
         s_work_board,
         state,
@@ -1618,8 +1708,11 @@ static int32_t tt_compute_ranked_moves(
         return 0;
     }
 
-    /* Stage 1.5: Dual-Source BFS Territory Control (sealed backyards + Voronoi center lead) */
+    /* Stage 1.5: Dual-Source BFS Territory Control (capacity-capped backyards + Voronoi center lead) */
     if (sum1.has_enemy_tile && stage1_w->w_territory > 0) {
+        uint8_t eff_t1 = (state->turn_left > 0u) ? state->turn_left : 12u;
+        uint8_t my_rem1 = (eff_t1 > 1u) ? (uint8_t)(eff_t1 - 1u) : 0u;
+        bool count_owned1 = !sum1.has_contested_empty;
         for (i = 0; i < pool_count; ++i) {
             AI_Decision_t *cand = &s_diverse_pool[i];
             const CardCellList_t *list = &s_rot_cells[cand->card_slot][cand->rotation];
@@ -1628,7 +1721,7 @@ static int32_t tt_compute_ranked_moves(
 
             memcpy(s_ply2_board, s_work_board, sizeof(s_ply2_board));
             tt_apply_card_to_board(s_ply2_board, list, (int32_t)cand->anchor_row, (int32_t)cand->anchor_col);
-            cand_terr = tt_eval_territory_bfs(s_ply2_board);
+            cand_terr = tt_eval_territory_bfs(s_ply2_board, my_rem1, eff_t1, count_owned1);
             terr_score = ((cand_terr - base_terr) * stage1_w->w_territory) / 8;
 
             cand->breakdown.territory_score = terr_score;
@@ -1638,13 +1731,16 @@ static int32_t tt_compute_ranked_moves(
         tt_sort_desc(s_diverse_pool, pool_count);
     }
 
-    /* Stage 2: 2-Ply Beam Search on mode-diverse Top beam_w candidates */
+    /* Stage 2: 2-Ply Beam Search on mode-diverse Top beam_w candidates (expanded on Turns 3..2) */
     if (state->turn_left != 1u && w->ply2_discount_pct > 0) {
         uint8_t next_turn = (state->turn_left > 1u) ? (uint8_t)(state->turn_left - 1u) : 1u;
         const AI_StageWeights_t *stage2_w = tt_select_stage_weights(w, next_turn);
         int32_t eff_discount = tt_effective_ply2_discount(w, state->turn_left);
         int32_t ply2_k = (state->turn_left <= 3u) ? 6 : 2;
-        int32_t eval_n = tt_min_i32(pool_count, beam_w);
+        int32_t target_beam = (state->turn_left == 2u)
+                                  ? 16
+                                  : ((state->turn_left == 3u) ? tt_max_i32(beam_w, 12) : beam_w);
+        int32_t eval_n = tt_min_i32(pool_count, target_beam);
 
         tt_promote_diverse_beam(s_diverse_pool, pool_count, eval_n);
 
@@ -1709,8 +1805,10 @@ static int32_t tt_compute_ranked_moves(
                 int32_t p2_idx;
                 int32_t base_terr2 = 0;
                 bool do_bfs2 = (sum2.has_enemy_tile && stage2_w->w_territory > 0);
+                bool count_owned2 = !sum1.has_contested_empty;
+                uint8_t my_rem2 = (next_turn > 1u) ? (uint8_t)(next_turn - 1u) : 0u;
                 if (do_bfs2) {
-                    base_terr2 = tt_eval_territory_bfs(s_ply2_board);
+                    base_terr2 = tt_eval_territory_bfs(s_ply2_board, next_turn, next_turn, count_owned2);
                 }
                 for (p2_idx = 0; p2_idx < ply2_found; ++p2_idx) {
                     int32_t sc2 = best_ply2_arr[p2_idx].total_score;
@@ -1725,7 +1823,7 @@ static int32_t tt_compute_ranked_moves(
                             (int32_t)best_ply2_arr[p2_idx].anchor_row,
                             (int32_t)best_ply2_arr[p2_idx].anchor_col
                         );
-                        terr2 = tt_eval_territory_bfs(s_ply2_after);
+                        terr2 = tt_eval_territory_bfs(s_ply2_after, my_rem2, next_turn, count_owned2);
                         sc2 += ((terr2 - base_terr2) * stage2_w->w_territory) / 8;
                     }
                     if (sc2 > best_ply2_score) {
@@ -1764,6 +1862,9 @@ static AI_Decision_t tt_evaluate_mulligan(
     int32_t total_cells = 0;
     int32_t big_cards = 0;
     int32_t valid_cnt = 0;
+    int32_t max_card = 0;
+    int32_t second_card = 0;
+    bool strong_top2;
     int32_t s;
 
     memset(&dec, 0, sizeof(dec));
@@ -1771,13 +1872,21 @@ static AI_Decision_t tt_evaluate_mulligan(
     dec.anchor_col = TT_PREVIEW_NONE;
 
     for (s = 0; s < TT_HAND_CARD_COUNT; ++s) {
+        int32_t cnt;
         if (!state->hand[s].valid) {
             continue;
         }
         valid_cnt++;
-        total_cells += (int32_t)state->hand[s].cell_count;
-        if (state->hand[s].cell_count >= 10u) {
+        cnt = (int32_t)state->hand[s].cell_count;
+        total_cells += cnt;
+        if (cnt >= 10) {
             big_cards++;
+        }
+        if (cnt >= max_card) {
+            second_card = max_card;
+            max_card = cnt;
+        } else if (cnt > second_card) {
+            second_card = cnt;
         }
     }
 
@@ -1786,7 +1895,9 @@ static AI_Decision_t tt_evaluate_mulligan(
         return dec;
     }
 
-    if (total_cells < w->mulligan_min_total_cells ||
+    /* Double-giant opener guard: never redraw hands holding two >=12-cell giant openers */
+    strong_top2 = (max_card >= 12 && second_card >= 12);
+    if ((!strong_top2 && total_cells < w->mulligan_min_total_cells) ||
         total_cells > w->mulligan_max_total_cells ||
         big_cards < w->mulligan_min_big_cards ||
         big_cards > w->mulligan_max_big_cards) {

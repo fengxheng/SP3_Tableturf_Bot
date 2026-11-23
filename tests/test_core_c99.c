@@ -1050,6 +1050,87 @@ static void test_fsm_preview_none_relocate_and_replan(void) {
     ASSERT_EQ(g_mock_q[0].btns, TT_BTN_B);
 }
 
+/* -------------------------------------------------------------------------- */
+/* Test 13: V2.3 Margin Voronoi, Sealed Conservation, Clash & Double-Giant    */
+/* -------------------------------------------------------------------------- */
+
+static void test_v23_margin_voronoi_capacity_clash_and_mulligan(void) {
+    AI_WeightsConfig_t w = *Tableturf_AI_GetDefaultWeights();
+    AI_Decision_t dec;
+    AI_Decision_t moves[4];
+    int32_t n;
+
+    /* 1. Sealed-board territory conservation: when our backyard is completely sealed off
+     * from enemy (has_contested_empty == false) and fits within turn capacity, painting a
+     * 2x3 card inside my_excl MUST conserve territory (territory_score == 0, NOT negative!). */
+    init_empty_packet(&g_pkt);
+    fill_playable_rect(&g_pkt, 2, 5, 4, 8);   /* Enemy sealed pocket (20 cells) */
+    fill_playable_rect(&g_pkt, 8, 12, 4, 8);  /* Our sealed backyard (25 cells) */
+    g_pkt.board[3][6] = (uint8_t)CELL_ENEMY_NORMAL;
+    g_pkt.board[10][6] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.turn_left = 6u; /* my_rem = 5 -> cap = 45 >= 24 empty cells */
+    set_card_rect(&g_pkt.hand[0], 0, 0, 2, 3, 2u);
+    w.ply2_discount_pct = 0;
+    dec = Tableturf_AI_ComputeBestMove(&g_pkt, &w);
+    ASSERT_EQ(dec.action_type, AI_ACTION_PLACE);
+    ASSERT_EQ(dec.breakdown.territory_score, 0);
+
+    /* 2. Clash-exposed big-card de-greeding: isolate w_big_card on a 12-cell (3x4) normal card.
+     * Placing away from de==1 gets full 12 * w_big_card, whereas touching de==1 strips
+     * w_big_card from those clash-exposed cells so the safer placement strictly outscores! */
+    w = *Tableturf_AI_GetDefaultWeights();
+    w.ply2_discount_pct = 0;
+    w.stages[0].w_area = 0;
+    w.stages[0].w_advance = 0;
+    w.stages[0].w_block = 0;
+    w.stages[0].w_frontier = 0;
+    w.stages[0].w_territory = 0;
+    w.stages[0].w_sp_gain = 0;
+    w.stages[0].w_near_sp = 0;
+    w.stages[0].p_dead_hole_1 = 0;
+    w.stages[0].p_dead_hole_2 = 0;
+    w.stages[0].p_enemy_sp = 0;
+    w.stages[0].w_sp_anchor = 0;
+    w.stages[0].w_big_card = 100;
+    w.stages[0].pass_threshold = -10000;
+
+    init_empty_packet(&g_pkt);
+    fill_playable_rect(&g_pkt, 2, 16, 4, 10);
+    g_pkt.turn_left = 11u;
+    g_pkt.board[3][7] = (uint8_t)CELL_ENEMY_NORMAL; /* de==1 at rows 2..4, cols 6..8 */
+    g_pkt.board[8][7] = (uint8_t)CELL_MY_NORMAL;    /* Can place 3x4 UP into row 4 (clash) or DOWN into rows 9..11 (safe) */
+    set_card_rect(&g_pkt.hand[0], 0, 0, 3, 4, 4u);  /* 12-cell card */
+
+    n = Tableturf_AI_ComputeTopMoves(&g_pkt, &w, moves, 2);
+    ASSERT_TRUE(n >= 1);
+    ASSERT_EQ(moves[0].total_score, 1200); /* 12 safe cells * 100 = 1200 */
+    ASSERT_TRUE(moves[0].anchor_row >= 5); /* Avoids de==1 row 4! */
+
+    /* 3. Double-giant Mulligan guard: keep two >=12-cell giants even when sum < 40,
+     * while still redrawing sum < 40 hands that lack two >=12-cell openers. */
+    init_empty_packet(&g_pkt);
+    g_pkt.game_phase = (uint8_t)PHASE_MULLIGAN;
+    set_card_rect(&g_pkt.hand[0], 0, 0, 2, 7, 5u); /* 14 */
+    set_card_rect(&g_pkt.hand[1], 0, 0, 1, 2, 1u); /* 2 */
+    set_card_rect(&g_pkt.hand[2], 0, 0, 3, 4, 4u); /* 12 */
+    set_card_rect(&g_pkt.hand[3], 0, 0, 2, 4, 3u); /* 8  -> sum = 36 < 40, TWO >=12 giants! */
+    dec = Tableturf_AI_ComputeBestMove(&g_pkt, NULL);
+    ASSERT_EQ(dec.action_type, AI_ACTION_MULLIGAN_KEEP);
+
+    /* Replace second 12c with 10c -> sum = 34 < 40, only ONE >=12 giant -> REDRAW! */
+    set_card_rect(&g_pkt.hand[2], 0, 0, 2, 5, 4u); /* 10 */
+    dec = Tableturf_AI_ComputeBestMove(&g_pkt, NULL);
+    ASSERT_EQ(dec.action_type, AI_ACTION_MULLIGAN_REDRAW);
+
+    /* [11, 10, 9, 8] -> sum = 38 < 40, ZERO >=12 giants -> REDRAW! */
+    set_card_rect(&g_pkt.hand[0], 0, 0, 2, 5, 4u); /* 10 */
+    set_card_rect(&g_pkt.hand[1], 0, 0, 2, 5, 4u); /* 10 */
+    set_card_rect(&g_pkt.hand[2], 0, 0, 3, 3, 4u); /* 9 */
+    set_card_rect(&g_pkt.hand[3], 0, 0, 2, 4, 3u); /* 8 -> sum = 37 */
+    dec = Tableturf_AI_ComputeBestMove(&g_pkt, NULL);
+    ASSERT_EQ(dec.action_type, AI_ACTION_MULLIGAN_REDRAW);
+}
+
 int main(void) {
     printf("Running Tableturf C99 Core Unit Tests...\n");
     RUN_TEST(test_protocol_layout_and_crc16);
@@ -1064,6 +1145,7 @@ int main(void) {
     RUN_TEST(test_v21_anti_enemy_sp_chokepoint_wall_and_endgame);
     RUN_TEST(test_v22_sp_cleanliness_diverse_beam_and_near_sp);
     RUN_TEST(test_fsm_preview_none_relocate_and_replan);
+    RUN_TEST(test_v23_margin_voronoi_capacity_clash_and_mulligan);
 
     printf("\nSummary: %d/%d tests passed.\n", g_tests_run - g_tests_failed, g_tests_run);
     return (g_tests_failed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;

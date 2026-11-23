@@ -17,12 +17,12 @@ static const AI_WeightsConfig_t g_tuned_ai_weights = {
             .p_dead_hole_1     = 240,
             .p_dead_hole_2     = 120,
             .pass_threshold    = -220,
-            .w_frontier        = 60,
-            .w_territory       = 85,
+            .w_frontier        = 50,
+            .w_territory       = 60,
             .p_enemy_sp        = 800,
             .w_sp_anchor       = 20,
             .w_enemy_overwrite = 40,
-            .w_big_card        = 125
+            .w_big_card        = 135
         },
         /* Stage 1: Mid game (turns 8..3) */
         {
@@ -31,12 +31,12 @@ static const AI_WeightsConfig_t g_tuned_ai_weights = {
             .w_near_sp      = 90,
             .w_advance      = 20,
             .w_block        = 50,
-            .p_sp_unit      = 480,
+            .p_sp_unit      = 580,
             .p_dead_hole_1     = 360,
             .p_dead_hole_2     = 180,
             .pass_threshold    = -120,
             .w_frontier        = 25,
-            .w_territory       = 55,
+            .w_territory       = 35,
             .p_enemy_sp        = 700,
             .w_sp_anchor       = 30,
             .w_enemy_overwrite = 70,
