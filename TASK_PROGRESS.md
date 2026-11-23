@@ -164,9 +164,13 @@ sp3/
   ```powershell
   uv run python platform/pc/calibrate.py --config platform/pc/configs/map_config_default.json
   ```
-- 实时视觉提取与 Debug 叠加（默认自动扫描 `configs/map_config_*.json` 并在换图时热切换；加 `--ai` 开启实时 C99 Top-4 推荐叠加，窗口内按 `p` 截图、`r` 热重载权重、`m` 手动切图；如需锁定单图可加 `--no-auto-map`）：
+- 实时视觉提取与视频窗口（**默认直接打开纯净原画视频窗口**，按 `d` 键可随时热切换调试叠加层，传 `--debug` 默认开启叠加，传 `--headless` / `--no-window` 无窗口静默后台运行；默认自动扫描 `configs/map_config_*.json` 并在换图时热切换；加 `--ai` 开启实时 C99 Top-4 推荐叠加，窗口内按 `p` 截图、`r` 热重载权重、`m` 手动切图；如需锁定单图可加 `--no-auto-map`）：
   ```powershell
-  uv run python platform/pc/vision_extractor.py --debug --ai
+  # 纯净游戏视频窗口（按 d 切换调试叠加）
+  uv run python platform/pc/vision_extractor.py --source UVC02
+
+  # 启动即带调试叠加 + 实时 C99 Top-4 推荐
+  uv run python platform/pc/vision_extractor.py --debug --ai --source UVC02
   ```
 - **全自动占地斗士实机闭环（采集卡 → C99 FSM + 菜单自动化 → `COM6` → STM32 模拟手柄 → Switch）**（启动默认 PAUSED，按 `SPACE` 切换启停，`l` 发 `L+R` 配对，`c` 急停清队列；加 `--auto` 直接启动，加 `--save-losses` 自动保存所有失败对局到 `debug_output/matches/` 供后续训练与复盘，建议显式传 `--source UVC02 --deck 1` 避免空卡组）：
   ```powershell
@@ -240,3 +244,4 @@ sp3/
 | 2026-11-23 | C99 FSM (易识别区重定位与路径重规划) | 解决 `snap_20261123_092007`（Turn 5 闪电角 3 格斯普拉炸弹开环偏落至左下角燃烧 `MY_SPECIAL (23,5)` 及正上方 `(22,5)` 火焰遮挡区导致 2/3 格被火焰抑制、`PRV:NONE` 后按 `B` 重试死循环）：（1）在纯 C99 `core/tableturf_fsm.h/.c` 新增无 `malloc` 的易识别空旷区搜索 `tt_find_clear_zone_anchor()`（综合避开 `WALL` / 特殊格火焰及正上方 / 近火环，优先高对比黑空格 `CELL_EMPTY` + `5×5` 邻域安全余量，并记录历史尝试位置确保 3 次重定位覆盖不同空旷区）；（2）新增 Bresenham 交错斜移 `tt_push_dpad_interleaved()`（避免在闪电角等 Z/L 形凹槽地图长斜移时横向顶墙丢步）；（3）在 `CTRL_VISUAL_VERIFY` 收到 `PHASE_TURN_BOARD` 下 `PREVIEW_NONE` 超时时，先最多执行 `max_relocate_retries=3` 次移往易识别区重新识别，视觉锁定实测锚点后立刻基于最新坐标重新规划精确差值路径直达目标并确认 `A`，仅在非 `TURN_BOARD` 或 3 次重定位均失败时才按 `B` 退回手牌区；（4）同步 `py_bridge.py` ctypes 结构体（新增 `max_relocate_retries` / `relocate_retries`）、`vision_extractor.py` FSM HUD 展示与 `Doc/V2_04` 规范；实机 `092007` 棋盘闭环仿真 6 步脱困 + 6 步精准归位确认 `A`，新增 C99 单测 `test_fsm_preview_none_relocate_and_replan` 与 Python 端到端测试 `test_c99_fsm_relocate_to_clear_zone_and_replan`（12/12 CTest + 44/44 pytest 全过） | `38af6e2` |
 | 2026-11-23 | Preview & FSM (未点燃SP免抑制、平分IoU防偏移与拒按A防死锁) | 根治 `snap_20261123_131655` / `131735`（`1×5` 雨刷刮水刀在未点燃 `MY_SPECIAL (17,16)` 及正上方空黑格 `(16,16)` 被误抑制导致 4/5 格 `IoU=0.80` 平分错选上移 1 行锚点，诱发误按无效位 `A` 后 `WAIT_NEXT_TURN` 8s 超时未按 `B` 永久卡死在 `TURN_BOARD`）：（1）`preview_tracker.py` 新增 `_find_confirmed_unlit_specials()`，依据官方 8 邻域点燃规则与未点燃 Lab 色域区分未点燃/已点燃特殊格，不再对未点燃特殊格正上方做火焰抑制，并在未点燃特殊格自身启用 `delta_std >= 22.0` 纹理差分（`131655` 与 `131735` 实机原图均以 `0.49~0.69ms` 精确全中 5/5 格、`IoU=1.00`）；（2）`_match_single_diff_map()` 收集所有最高分不同棋盘足迹，当多足迹平分（如长条缺 1 格 `IoU=0.80`）时严禁行优先 `argmax` 盲猜上移格，仅在连续证据 `Lab + delta_std` 显著胜出（`>=18.0`）时消歧，否则严格返回 `PREVIEW_NONE` 交由易识别区重定位处理；（3）`core/tableturf_fsm.c` 为 `CTRL_WAIT_NEXT_TURN` 新增无效 `A` 拒收快检（按键队列清空后仍滞留 `PHASE_TURN_BOARD` 达 `1.5s` 或超时均自动按 `B` 退回 `TURN_HAND` 再归 `CTRL_IDLE`），彻底消除卡死在选位界面的死锁（纳入 `map_config_auto_16x16_240c_4ce1cb.json`，12/12 CTest + 45/45 pytest 全过） | `461feea` |
 | 2026-11-23 | PC Vision (失败对局自动保存 `--save-losses`) | 为 `vision_extractor.py`、`vision/match_recorder.py` 与 `vision/debug_overlay.py` 新增 `--save-losses` 参数：在 `RESULT_SCORE` 结算就绪识别到 `LOSE` 时自动将本局完整复盘/训练数据（`packets.bin`、`events.log`、每回合及终局结算 `keyframes/result_lose_*.png`、`meta.json` 含 `outcome`/`save_reason`/`npc_name`/`npc_level`）永久保存至 `debug_output/matches/match_<时间>_<地图>_LOSE/`，胜局/平局仍自动清缓存、单局去重且兼容已进入 `POST_MATCH` 与无 `--hid-port` 监控模式，HUD 状态胶囊同步显示 `[auto-loss]` / `LOSS SAVED`；新增单测 `test_match_auto_recorder_auto_save_losses_and_cli_flag`（12/12 CTest + 46/46 pytest 全过） | `d250c36` |
+| 2026-11-23 | PC Vision (默认纯净视频窗口) | 将 [vision_extractor.py](platform/pc/vision_extractor.py) 的“打开视频窗口”与“绘制调试叠加层”解耦：不传 `--debug` 默认直接打开无遮挡纯净原画视频窗口（窗口标题栏实时展示 `CLEAN/DEBUG` 与 `AUTO:ON/PAUSED` 状态，全部快捷键均生效，按 `d` 可随时热切换调试叠加层，`p` 键纯净态仍同时保存原始+叠加图），新增 `--headless` / `--no-window` 供纯后台无窗口挂机（12/12 CTest + 46/46 pytest 全过） | `a35791b` |
