@@ -396,7 +396,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="store_true",
         help="Automatically save lost matches (packets.bin, events.log, keyframes, meta.json) to --match-dir for training/replay",
     )
-    parser.add_argument("--debug", action="store_true", help="Show 1080p OpenCV debug overlay window")
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Start with 1080p diagnostic debug overlay enabled (press 'd' in the video window to toggle anytime)",
+    )
+    parser.add_argument(
+        "--headless",
+        "--no-window",
+        action="store_true",
+        dest="headless",
+        help="Disable the OpenCV video window completely for silent background / headless runs",
+    )
     parser.add_argument("--ai", action="store_true", help="Run C99 core engine live and overlay Top-4 moves")
     parser.add_argument("--weights", default="", help="Optional JSON weights file for --ai (press 'r' to hot-reload)")
     parser.add_argument(
@@ -408,7 +419,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--auto",
         action="store_true",
-        help="Start autopilot enabled immediately (otherwise starts PAUSED; press SPACE in --debug window to toggle)",
+        help="Start autopilot enabled immediately (otherwise starts PAUSED; press SPACE in video window to toggle)",
     )
     parser.add_argument("--pair", action="store_true", help="Send one L+R pairing pulse to Switch on startup")
     parser.add_argument("--hold-ms", type=int, default=48, help="FSM button hold ms (default: 48)")
@@ -504,6 +515,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"采集设备选择失败: {exc}", file=sys.stderr)
         return 1
 
+    show_window = not bool(args.headless)
+    debug_overlay = bool(args.debug) and show_window
+
     ai_bridge = None
     ai_weights = None
     need_core = bool(args.ai or args.hid_port)
@@ -598,7 +612,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
 
         auto_enabled = bool(args.auto)
-        if not args.debug and not auto_enabled:
+        if not show_window and not auto_enabled:
             print("[AUTO] Headless mode without --auto: enabling autopilot automatically.")
             auto_enabled = True
         print(
@@ -697,12 +711,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                     f"sp={res.packet.my_sp} cur={res.packet.cursor_slot} "
                     f"prv=({res.packet.preview_row},{res.packet.preview_col}){menu_part}"
                 )
-                if args.debug:
+                if debug_overlay:
                     ai_moves = _compute_ai_moves(res.packet)
                     vis = render_debug_overlay(
                         frame, config, res.packet, res.preview_result, fps=0.0, ai_moves=ai_moves
                     )
-                    cv2.imshow("Tableturf Vision Debug", vis)
+                    cv2.imshow("Tableturf Vision", vis)
                     cv2.waitKey(0)
                     cv2.destroyAllWindows()
                 if hid_gamepad is not None:
@@ -727,8 +741,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, config.resolution[1])
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
-        win_name = "Tableturf Vision Debug"
-        if args.debug:
+        win_name = "Tableturf Vision"
+        last_win_title = ""
+        if show_window:
             cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
             cv2.resizeWindow(win_name, 1280, 720)
 
@@ -917,7 +932,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                                     f"[SESSION] Auto-paused: "
                                     f"{sres.log or session_automator.format_summary()}"
                                 )
-                                if not args.debug:
+                                if not show_window:
                                     headless_finished = True
 
                     cur_fsm_state = auto_fsm.state
@@ -949,7 +964,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     }
                     if session_automator is not None:
                         session_hud = session_automator.get_hud_status(menu_res)
-                elif args.debug and menu_res.screen != MenuScreen.NONE:
+                elif debug_overlay and menu_res.screen != MenuScreen.NONE:
                     # Show live detected menu screen in debug-only mode (no --hid-port)
                     session_hud = {
                         "mode": "MONITOR",
@@ -986,7 +1001,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
                 rec_hud = match_recorder.get_hud_status() if match_recorder is not None else None
                 vis = None
-                if args.debug:
+                if debug_overlay:
                     vis = render_debug_overlay(
                         frame,
                         config,
@@ -1042,11 +1057,26 @@ def main(argv: Optional[List[str]] = None) -> int:
                         if res_notice:
                             print(res_notice)
 
-                if args.debug and vis is not None:
-                    cv2.imshow(win_name, vis)
+                if show_window:
+                    display_frame = vis if (debug_overlay and vis is not None) else frame
+                    if hasattr(cv2, "setWindowTitle"):
+                        mode_tag = "DEBUG" if debug_overlay else "CLEAN"
+                        auto_tag = (
+                            f" | AUTO:{'ON' if auto_enabled else 'PAUSED'}"
+                            if auto_fsm is not None
+                            else ""
+                        )
+                        title = f"{win_name} [{mode_tag}]{auto_tag} | [d]=Debug [SPACE]=Auto [q]=Quit"
+                        if title != last_win_title:
+                            cv2.setWindowTitle(win_name, title)
+                            last_win_title = title
+                    cv2.imshow(win_name, display_frame)
                     raw_key = cv2.waitKeyEx(1)
                     key = raw_key & 0xFF if raw_key >= 0 else -1
-                    if key == ord(" ") and auto_fsm is not None:
+                    if key == ord("d"):
+                        debug_overlay = not debug_overlay
+                        print(f"[UI] Debug overlay {'ON' if debug_overlay else 'OFF (clean video)'}")
+                    elif key == ord(" ") and auto_fsm is not None:
                         auto_enabled = not auto_enabled
                         if not auto_enabled:
                             auto_fsm.reset()
@@ -1104,9 +1134,24 @@ def main(argv: Optional[List[str]] = None) -> int:
                         snap_dir = _PC_DIR.parent.parent / "debug_output"
                         snap_dir.mkdir(parents=True, exist_ok=True)
                         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-                        cv2.imwrite(str(snap_dir / f"snap_{ts}_overlay.png"), vis)
+                        snap_vis = (
+                            vis
+                            if vis is not None
+                            else render_debug_overlay(
+                                frame,
+                                config,
+                                res.packet,
+                                res.preview_result,
+                                fps=ema_fps,
+                                ai_moves=cached_ai_moves,
+                                fsm_status=fsm_hud,
+                                rec_status=rec_hud,
+                                session_status=session_hud,
+                            )
+                        )
+                        cv2.imwrite(str(snap_dir / f"snap_{ts}_overlay.png"), snap_vis)
                         cv2.imwrite(str(snap_dir / f"snap_{ts}_raw.png"), frame)
-                        cv2.imwrite(str(snap_dir / "latest_overlay.png"), vis)
+                        cv2.imwrite(str(snap_dir / "latest_overlay.png"), snap_vis)
                         cv2.imwrite(str(snap_dir / "latest_raw.png"), frame)
                         print(f"Saved snapshot -> debug_output/snap_{ts}_overlay.png (+ raw)")
                     elif key == ord("m") and len(map_candidates) >= 2:
@@ -1149,7 +1194,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             if hid_gamepad is not None:
                 hid_gamepad.close()
             cap.release()
-            if args.debug:
+            if show_window:
                 cv2.destroyAllWindows()
 
     return 0
