@@ -124,6 +124,9 @@ class _CHAL(ctypes.Structure):
     ]
 
 
+_FSM_MAX_RELOCATE_HISTORY = 4
+
+
 class _CFSMTimingConfig(ctypes.Structure):
     _fields_ = [
         ("btn_hold_ms", ctypes.c_uint16),
@@ -135,6 +138,7 @@ class _CFSMTimingConfig(ctypes.Structure):
         ("next_turn_timeout_ms", ctypes.c_uint32),
         ("modal_cooldown_ms", ctypes.c_uint16),
         ("max_verify_retries", ctypes.c_uint8),
+        ("max_relocate_retries", ctypes.c_uint8),
     ]
 
 
@@ -151,6 +155,11 @@ class _CFSM(ctypes.Structure):
         ("preview_none_since_ms", ctypes.c_uint32),
         ("last_modal_action_ms", ctypes.c_uint32),
         ("verify_retries", ctypes.c_uint8),
+        ("relocate_retries", ctypes.c_uint8),
+        ("est_anchor_row", ctypes.c_int8),
+        ("est_anchor_col", ctypes.c_int8),
+        ("relocate_hist_r", ctypes.c_int8 * _FSM_MAX_RELOCATE_HISTORY),
+        ("relocate_hist_c", ctypes.c_int8 * _FSM_MAX_RELOCATE_HISTORY),
         ("preview_none_tracking", ctypes.c_bool),
     ]
 
@@ -591,6 +600,7 @@ class FSMTimingConfig:
     next_turn_timeout_ms: int = 8000
     modal_cooldown_ms: int = 500
     max_verify_retries: int = 5
+    max_relocate_retries: int = 3
 
     @classmethod
     def for_capture_card(cls) -> "FSMTimingConfig":
@@ -605,6 +615,7 @@ class FSMTimingConfig:
             next_turn_timeout_ms=10000,
             modal_cooldown_ms=700,
             max_verify_retries=6,
+            max_relocate_retries=3,
         )
 
     def to_c(self) -> _CFSMTimingConfig:
@@ -618,6 +629,7 @@ class FSMTimingConfig:
             int(self.next_turn_timeout_ms),
             int(self.modal_cooldown_ms),
             int(self.max_verify_retries),
+            int(self.max_relocate_retries),
         )
 
 
@@ -699,6 +711,10 @@ class TableturfCoreFSM:
     @property
     def verify_retries(self) -> int:
         return int(self._c_fsm.verify_retries)
+
+    @property
+    def relocate_retries(self) -> int:
+        return int(self._c_fsm.relocate_retries)
 
     def set_weights(self, weights: Optional[WeightsConfig]) -> None:
         """Hot-swap the AI weights pointer used by the C99 FSM."""

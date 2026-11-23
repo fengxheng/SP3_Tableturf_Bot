@@ -845,6 +845,178 @@ static void test_v22_sp_cleanliness_diverse_beam_and_near_sp(void) {
     ASSERT_TRUE(dec.breakdown.near_sp_score <= 0);
 }
 
+/* -------------------------------------------------------------------------- */
+/* Test 12: PREVIEW_NONE Clear-Zone Relocation & Re-Planning (snap_092007)    */
+/* -------------------------------------------------------------------------- */
+
+static void test_fsm_preview_none_relocate_and_replan(void) {
+    Tableturf_HAL_t hal = make_mock_hal();
+    Tableturf_FSM_t fsm;
+    int32_t i;
+    int32_t card_r, card_c;
+    int8_t target_r, target_c;
+    int32_t dr, dc;
+
+    Tableturf_FSM_Init(&fsm, &hal, NULL, NULL);
+    ASSERT_EQ(fsm.timing.max_relocate_retries, 3);
+
+    /* Build a Z-shaped Thunder-Point-like board:
+     * - Bottom-left block: rows 8..23, cols 5..12 (with burning MY_SPECIAL at (23,5)!)
+     * - Top-right block:   rows 1..16, cols 13..20 (wide EMPTY clear zone)
+     * Place our territory near bottom-left and give a 3-cell L-card (Splat Bomb) in slot 0. */
+    init_empty_packet(&g_pkt);
+    fill_playable_rect(&g_pkt, 8, 23, 5, 12);
+    fill_playable_rect(&g_pkt, 1, 16, 13, 20);
+    g_pkt.seq_num = 100u;
+    g_pkt.turn_left = 5u;
+    g_pkt.my_sp = 1u;
+    g_pkt.cursor_slot = 0;
+    g_pkt.board_center_row = 13;
+    g_pkt.board_center_col = 13;
+    g_pkt.board[20][8] = (uint8_t)CELL_MY_SPECIAL;
+    g_pkt.board[21][8] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.board[22][5] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.board[22][6] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.board[23][5] = (uint8_t)CELL_MY_SPECIAL;
+    g_pkt.board[23][6] = (uint8_t)CELL_MY_NORMAL;
+
+    g_pkt.hand[0].valid = 1u;
+    g_pkt.hand[0].sp_cost = 1u;
+    g_pkt.hand[0].cell_count = 3u;
+    g_pkt.hand[0].grid[3][4] = (uint8_t)CARD_CELL_SPECIAL;
+    g_pkt.hand[0].grid[4][3] = (uint8_t)CARD_CELL_NORMAL;
+    g_pkt.hand[0].grid[4][4] = (uint8_t)CARD_CELL_NORMAL;
+
+    /* 1. TURN_HAND -> computes placement & pushes initial open-loop macro */
+    Tableturf_FSM_Step(&fsm, &g_pkt);
+    ASSERT_EQ(fsm.state, CTRL_EXEC_MACRO);
+    ASSERT_EQ(fsm.active_decision.action_type, AI_ACTION_PLACE);
+    target_r = fsm.active_decision.anchor_row;
+    target_c = fsm.active_decision.anchor_col;
+
+    /* Simulate open-loop slamming into bottom-left burning special corner (19, 2) -> PREVIEW_NONE */
+    card_r = 19;
+    card_c = 2;
+    g_mock_q_len = 0;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* EXEC_MACRO -> WAIT_SETTLE */
+    g_mock_tick += 150u;
+    g_pkt.game_phase = (uint8_t)PHASE_TURN_BOARD;
+    g_pkt.preview_row = TT_PREVIEW_NONE;
+    g_pkt.preview_col = TT_PREVIEW_NONE;
+    g_pkt.seq_num = 101u;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* WAIT_SETTLE -> VISUAL_VERIFY */
+    ASSERT_EQ(fsm.state, CTRL_VISUAL_VERIFY);
+
+    /* 2. PREVIEW_NONE persists for preview_timeout_ms (300ms) in PHASE_TURN_BOARD:
+     *    FSM MUST relocate to a clear zone (D-pad only, NO B cancel!) */
+    g_pkt.seq_num = 102u;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* starts preview_none timer */
+    g_mock_tick += 300u;
+    g_pkt.seq_num = 103u;
+    g_mock_q_len = 0;
+    Tableturf_FSM_Step(&fsm, &g_pkt);
+    ASSERT_EQ(fsm.state, CTRL_EXEC_MACRO);
+    ASSERT_EQ(fsm.relocate_retries, 1);
+    ASSERT_TRUE(g_mock_q_len >= 2);
+    dr = 0;
+    dc = 0;
+    for (i = 0; i < g_mock_q_len; ++i) {
+        ASSERT_EQ(g_mock_q[i].btns, TT_BTN_NONE); /* must NOT press B or A */
+        if (g_mock_q[i].hat == TT_HAT_DOWN) dr++;
+        if (g_mock_q[i].hat == TT_HAT_UP) dr--;
+        if (g_mock_q[i].hat == TT_HAT_RIGHT) dc++;
+        if (g_mock_q[i].hat == TT_HAT_LEFT) dc--;
+    }
+    card_r += dr;
+    card_c += dc;
+
+    /* 3. Settle in clear zone -> Vision locks exact (card_r, card_c) -> FSM replans directly to target! */
+    g_mock_q_len = 0;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* EXEC_MACRO -> WAIT_SETTLE */
+    g_mock_tick += 150u;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* WAIT_SETTLE -> VISUAL_VERIFY */
+    g_pkt.seq_num = 104u;
+    g_pkt.preview_row = (int8_t)card_r;
+    g_pkt.preview_col = (int8_t)card_c;
+    Tableturf_FSM_Step(&fsm, &g_pkt);
+    ASSERT_EQ(fsm.state, CTRL_EXEC_MACRO);
+    ASSERT_EQ(fsm.verify_retries, 1);
+    dr = 0;
+    dc = 0;
+    for (i = 0; i < g_mock_q_len; ++i) {
+        ASSERT_EQ(g_mock_q[i].btns, TT_BTN_NONE);
+        if (g_mock_q[i].hat == TT_HAT_DOWN) dr++;
+        if (g_mock_q[i].hat == TT_HAT_UP) dr--;
+        if (g_mock_q[i].hat == TT_HAT_RIGHT) dc++;
+        if (g_mock_q[i].hat == TT_HAT_LEFT) dc--;
+    }
+    card_r += dr;
+    card_c += dc;
+    ASSERT_EQ(card_r, (int32_t)target_r);
+    ASSERT_EQ(card_c, (int32_t)target_c);
+
+    /* 4. Arrive at exact target -> Vision confirms match -> FSM pushes A -> CTRL_WAIT_NEXT_TURN! */
+    g_mock_q_len = 0;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* EXEC_MACRO -> WAIT_SETTLE */
+    g_mock_tick += 150u;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* WAIT_SETTLE -> VISUAL_VERIFY */
+    g_pkt.seq_num = 105u;
+    g_pkt.preview_row = target_r;
+    g_pkt.preview_col = target_c;
+    Tableturf_FSM_Step(&fsm, &g_pkt);
+    ASSERT_EQ(fsm.state, CTRL_WAIT_NEXT_TURN);
+    ASSERT_EQ(g_mock_q_len, 1);
+    ASSERT_EQ(g_mock_q[0].btns, TT_BTN_A);
+
+    /* 5. Exhaustion check: 3 persistent PREVIEW_NONE timeouts visit 3 distinct clear zones,
+     *    then the 4th cleanly falls back to B cancel -> CTRL_IDLE! */
+    Tableturf_FSM_Reset(&fsm);
+    g_pkt.game_phase = (uint8_t)PHASE_TURN_HAND;
+    g_pkt.seq_num = 200u;
+    g_pkt.preview_row = TT_PREVIEW_NONE;
+    g_pkt.preview_col = TT_PREVIEW_NONE;
+    Tableturf_FSM_Step(&fsm, &g_pkt);
+    ASSERT_EQ(fsm.state, CTRL_EXEC_MACRO);
+    g_pkt.game_phase = (uint8_t)PHASE_TURN_BOARD;
+
+    for (i = 0; i < 3; ++i) {
+        g_mock_q_len = 0;
+        Tableturf_FSM_Step(&fsm, &g_pkt); /* -> WAIT_SETTLE */
+        g_mock_tick += 150u;
+        Tableturf_FSM_Step(&fsm, &g_pkt); /* -> VISUAL_VERIFY */
+        g_pkt.seq_num++;
+        Tableturf_FSM_Step(&fsm, &g_pkt); /* start timer */
+        g_mock_tick += 300u;
+        g_pkt.seq_num++;
+        Tableturf_FSM_Step(&fsm, &g_pkt); /* relocate! */
+        ASSERT_EQ(fsm.state, CTRL_EXEC_MACRO);
+        ASSERT_EQ(fsm.relocate_retries, i + 1);
+        ASSERT_TRUE(g_mock_q_len >= 2);
+        ASSERT_EQ(g_mock_q[0].btns, TT_BTN_NONE);
+    }
+    /* All 3 tried clear-zone anchors must be pairwise distinct */
+    ASSERT_TRUE(!(fsm.relocate_hist_r[0] == fsm.relocate_hist_r[1] &&
+                  fsm.relocate_hist_c[0] == fsm.relocate_hist_c[1]));
+    ASSERT_TRUE(!(fsm.relocate_hist_r[1] == fsm.relocate_hist_r[2] &&
+                  fsm.relocate_hist_c[1] == fsm.relocate_hist_c[2]));
+    ASSERT_TRUE(!(fsm.relocate_hist_r[0] == fsm.relocate_hist_r[2] &&
+                  fsm.relocate_hist_c[0] == fsm.relocate_hist_c[2]));
+
+    /* 4th timeout -> relocate retries exhausted -> B cancel -> CTRL_IDLE */
+    g_mock_q_len = 0;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* -> WAIT_SETTLE */
+    g_mock_tick += 150u;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* -> VISUAL_VERIFY */
+    g_pkt.seq_num++;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* start timer */
+    g_mock_tick += 300u;
+    g_pkt.seq_num++;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* B cancel! */
+    ASSERT_EQ(fsm.state, CTRL_IDLE);
+    ASSERT_EQ(g_mock_q_len, 1);
+    ASSERT_EQ(g_mock_q[0].btns, TT_BTN_B);
+}
+
 int main(void) {
     printf("Running Tableturf C99 Core Unit Tests...\n");
     RUN_TEST(test_protocol_layout_and_crc16);
@@ -858,6 +1030,7 @@ int main(void) {
     RUN_TEST(test_fsm_special_and_pass_flows);
     RUN_TEST(test_v21_anti_enemy_sp_chokepoint_wall_and_endgame);
     RUN_TEST(test_v22_sp_cleanliness_diverse_beam_and_near_sp);
+    RUN_TEST(test_fsm_preview_none_relocate_and_replan);
 
     printf("\nSummary: %d/%d tests passed.\n", g_tests_run - g_tests_failed, g_tests_run);
     return (g_tests_failed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;

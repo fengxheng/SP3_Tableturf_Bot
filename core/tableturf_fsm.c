@@ -59,6 +59,317 @@ static void tt_push_dpad_steps(
     }
 }
 
+static void tt_push_dpad_interleaved(
+    const Tableturf_HAL_t *hal,
+    int32_t dr,
+    int32_t dc,
+    uint16_t hold_ms,
+    uint16_t release_ms
+) {
+    int32_t abs_r = (dr < 0) ? -dr : dr;
+    int32_t abs_c = (dc < 0) ? -dc : dc;
+    uint8_t hat_r = (dr > 0) ? TT_HAT_DOWN : TT_HAT_UP;
+    uint8_t hat_c = (dc > 0) ? TT_HAT_RIGHT : TT_HAT_LEFT;
+    int32_t rem_r = abs_r;
+    int32_t rem_c = abs_c;
+    int32_t err = 0;
+
+    if (hal == NULL || hal->push_btn == NULL) {
+        return;
+    }
+    if (abs_r == 0 || abs_c == 0) {
+        tt_push_dpad_steps(hal, dr, dc, hold_ms, release_ms);
+        return;
+    }
+
+    /* Bresenham-style interleaving moves diagonally across Z/L-shaped maps (e.g. Thunder Point)
+     * without slamming sideways into concave map cutout walls. */
+    if (abs_r >= abs_c) {
+        err = abs_r / 2;
+        while (rem_r > 0 || rem_c > 0) {
+            if (rem_r > 0) {
+                hal->push_btn(TT_BTN_NONE, hat_r, hold_ms, release_ms);
+                rem_r--;
+                err -= abs_c;
+            }
+            if (rem_c > 0 && (err < 0 || rem_r == 0)) {
+                hal->push_btn(TT_BTN_NONE, hat_c, hold_ms, release_ms);
+                rem_c--;
+                err += abs_r;
+            }
+        }
+    } else {
+        err = abs_c / 2;
+        while (rem_r > 0 || rem_c > 0) {
+            if (rem_c > 0) {
+                hal->push_btn(TT_BTN_NONE, hat_c, hold_ms, release_ms);
+                rem_c--;
+                err -= abs_r;
+            }
+            if (rem_r > 0 && (err < 0 || rem_c == 0)) {
+                hal->push_btn(TT_BTN_NONE, hat_r, hold_ms, release_ms);
+                rem_r--;
+                err += abs_c;
+            }
+        }
+    }
+}
+
+static void tt_push_board_dpad(
+    const Tableturf_HAL_t *hal,
+    int32_t dr,
+    int32_t dc,
+    uint16_t hold_ms,
+    uint16_t release_ms
+) {
+    int32_t abs_r = (dr < 0) ? -dr : dr;
+    int32_t abs_c = (dc < 0) ? -dc : dc;
+    if (abs_r >= 3 && abs_c >= 3) {
+        tt_push_dpad_interleaved(hal, dr, dc, hold_ms, release_ms);
+    } else {
+        tt_push_dpad_steps(hal, dr, dc, hold_ms, release_ms);
+    }
+}
+
+static void tt_clear_relocate_state(Tableturf_FSM_t *fsm, int8_t est_r, int8_t est_c) {
+    uint32_t i;
+    fsm->relocate_retries = 0u;
+    fsm->est_anchor_row = est_r;
+    fsm->est_anchor_col = est_c;
+    for (i = 0u; i < TT_FSM_MAX_RELOCATE_HISTORY; ++i) {
+        fsm->relocate_hist_r[i] = TT_PREVIEW_NONE;
+        fsm->relocate_hist_c[i] = TT_PREVIEW_NONE;
+    }
+}
+
+static bool tt_find_clear_zone_anchor(
+    const TableturfStatePacket_t *state,
+    uint8_t card_slot,
+    uint8_t rotation,
+    int8_t est_r,
+    int8_t est_c,
+    uint8_t attempt,
+    const int8_t *hist_r,
+    const int8_t *hist_c,
+    uint8_t hist_len,
+    int8_t *out_r,
+    int8_t *out_c
+) {
+    const HandCardInfo_t *card;
+    int8_t rot_r[TT_CARD_GRID_SIZE * TT_CARD_GRID_SIZE];
+    int8_t rot_c[TT_CARD_GRID_SIZE * TT_CARD_GRID_SIZE];
+    int32_t n_cells = 0;
+    int32_t min_r = TT_CARD_GRID_SIZE;
+    int32_t max_r = -1;
+    int32_t min_c = TT_CARD_GRID_SIZE;
+    int32_t max_c = -1;
+    uint8_t flame_level[TT_BOARD_MAX_SIZE][TT_BOARD_MAX_SIZE];
+    int16_t cell_score[TT_BOARD_MAX_SIZE][TT_BOARD_MAX_SIZE];
+    int16_t buf_score[TT_BOARD_MAX_SIZE][TT_BOARD_MAX_SIZE];
+    int32_t r, c, dr, dc, i;
+    int32_t best_score = -2000000000;
+    int8_t best_r = TT_PREVIEW_NONE;
+    int8_t best_c = TT_PREVIEW_NONE;
+
+    if (state == NULL || out_r == NULL || out_c == NULL || card_slot >= TT_HAND_CARD_COUNT) {
+        return false;
+    }
+    card = &state->hand[card_slot];
+    if (!card->valid) {
+        return false;
+    }
+
+    for (r = 0; r < TT_CARD_GRID_SIZE; ++r) {
+        for (c = 0; c < TT_CARD_GRID_SIZE; ++c) {
+            int32_t rr = r;
+            int32_t cc = c;
+            if (card->grid[r][c] == (uint8_t)CARD_CELL_EMPTY) {
+                continue;
+            }
+            if (rotation == 1u) {
+                rr = c;
+                cc = (TT_CARD_GRID_SIZE - 1) - r;
+            } else if (rotation == 2u) {
+                rr = (TT_CARD_GRID_SIZE - 1) - r;
+                cc = (TT_CARD_GRID_SIZE - 1) - c;
+            } else if (rotation == 3u) {
+                rr = (TT_CARD_GRID_SIZE - 1) - c;
+                cc = r;
+            }
+            rot_r[n_cells] = (int8_t)rr;
+            rot_c[n_cells] = (int8_t)cc;
+            n_cells++;
+            if (rr < min_r) min_r = rr;
+            if (rr > max_r) max_r = rr;
+            if (cc < min_c) min_c = cc;
+            if (cc > max_c) max_c = cc;
+        }
+    }
+    if (n_cells == 0) {
+        return false;
+    }
+
+    /* 1. Mark flame-occluded cells (SPECIAL + directly above SPECIAL) and near-flame ring */
+    memset(flame_level, 0, sizeof(flame_level));
+    for (r = 0; r < TT_BOARD_MAX_SIZE; ++r) {
+        for (c = 0; c < TT_BOARD_MAX_SIZE; ++c) {
+            uint8_t v = state->board[r][c];
+            if (v == (uint8_t)CELL_MY_SPECIAL || v == (uint8_t)CELL_ENEMY_SPECIAL) {
+                flame_level[r][c] = 1u;
+                if (r > 0) {
+                    flame_level[r - 1][c] = 1u;
+                }
+            }
+        }
+    }
+    for (r = 0; r < TT_BOARD_MAX_SIZE; ++r) {
+        for (c = 0; c < TT_BOARD_MAX_SIZE; ++c) {
+            uint8_t v = state->board[r][c];
+            if (v == (uint8_t)CELL_MY_SPECIAL || v == (uint8_t)CELL_ENEMY_SPECIAL) {
+                static const int8_t kRing[4][2] = {{-2, 0}, {1, 0}, {0, -1}, {0, 1}};
+                for (i = 0; i < 4; ++i) {
+                    int32_t rr = r + (int32_t)kRing[i][0];
+                    int32_t cc = c + (int32_t)kRing[i][1];
+                    if (rr >= 0 && rr < TT_BOARD_MAX_SIZE && cc >= 0 && cc < TT_BOARD_MAX_SIZE &&
+                        flame_level[rr][cc] == 0u) {
+                        flame_level[rr][cc] = 2u;
+                    }
+                }
+            }
+        }
+    }
+
+    /* 2. Per-cell visual recognizability score (EMPTY non-flame tiles give maximum Lab & texture contrast) */
+    for (r = 0; r < TT_BOARD_MAX_SIZE; ++r) {
+        for (c = 0; c < TT_BOARD_MAX_SIZE; ++c) {
+            uint8_t v = state->board[r][c];
+            if (v == (uint8_t)CELL_WALL) {
+                cell_score[r][c] = -120;
+            } else if (flame_level[r][c] == 1u) {
+                cell_score[r][c] = -220;
+            } else if (flame_level[r][c] == 2u) {
+                cell_score[r][c] = (v == (uint8_t)CELL_EMPTY) ? 15 : -35;
+            } else if (v == (uint8_t)CELL_EMPTY) {
+                cell_score[r][c] = 65;
+            } else if (v == (uint8_t)CELL_ENEMY_NORMAL) {
+                cell_score[r][c] = 35;
+            } else {
+                cell_score[r][c] = 25;
+            }
+        }
+    }
+
+    /* 3. 5x5 neighborhood margin score so even +-3..4 cell position drift lands in a clear zone */
+    for (r = 0; r < TT_BOARD_MAX_SIZE; ++r) {
+        for (c = 0; c < TT_BOARD_MAX_SIZE; ++c) {
+            int32_t s = 0;
+            for (dr = -2; dr <= 2; ++dr) {
+                int32_t rr = r + dr;
+                for (dc = -2; dc <= 2; ++dc) {
+                    int32_t cc = c + dc;
+                    if (rr < 0 || rr >= TT_BOARD_MAX_SIZE || cc < 0 || cc >= TT_BOARD_MAX_SIZE ||
+                        state->board[rr][cc] == (uint8_t)CELL_WALL) {
+                        s -= 8;
+                    } else if (flame_level[rr][cc] == 1u) {
+                        s -= 14;
+                    } else if (flame_level[rr][cc] == 2u) {
+                        s -= 3;
+                    } else if (state->board[rr][cc] == (uint8_t)CELL_EMPTY) {
+                        s += 4;
+                    } else {
+                        s += 2;
+                    }
+                }
+            }
+            buf_score[r][c] = (int16_t)s;
+        }
+    }
+
+    /* 4. Score every fully in-bounds playable anchor (zero wall overhang) */
+    for (r = -min_r; r <= (TT_BOARD_MAX_SIZE - 1) - max_r; ++r) {
+        for (c = -min_c; c <= (TT_BOARD_MAX_SIZE - 1) - max_c; ++c) {
+            int32_t d_est_r = r - (int32_t)est_r;
+            int32_t d_est_c = c - (int32_t)est_c;
+            int32_t d_est = ((d_est_r < 0) ? -d_est_r : d_est_r) +
+                            ((d_est_c < 0) ? -d_est_c : d_est_c);
+            int32_t flame_hits = 0;
+            int32_t sum_cell = 0;
+            int32_t sum_buf = 0;
+            int32_t score;
+            bool ok = true;
+
+            if (d_est < 2) {
+                continue;
+            }
+            for (i = 0; i < n_cells; ++i) {
+                int32_t br = r + (int32_t)rot_r[i];
+                int32_t bc = c + (int32_t)rot_c[i];
+                if (br < 0 || br >= TT_BOARD_MAX_SIZE || bc < 0 || bc >= TT_BOARD_MAX_SIZE ||
+                    state->board[br][bc] == (uint8_t)CELL_WALL) {
+                    ok = false;
+                    break;
+                }
+                if (flame_level[br][bc] == 1u) {
+                    flame_hits++;
+                }
+                sum_cell += (int32_t)cell_score[br][bc];
+                sum_buf += (int32_t)buf_score[br][bc];
+            }
+            if (!ok) {
+                continue;
+            }
+
+            score = (sum_cell / n_cells) * 4 + (sum_buf / n_cells) * 2 - flame_hits * 800;
+            if (d_est < 4) {
+                score -= (4 - d_est) * 80;
+            }
+
+            /* Diversify across all previously tried clear-zone targets */
+            if (hist_r != NULL && hist_c != NULL && hist_len > 0u) {
+                int32_t min_d_hist = 1000;
+                uint8_t h;
+                for (h = 0u; h < hist_len; ++h) {
+                    if (hist_r[h] == TT_PREVIEW_NONE || hist_c[h] == TT_PREVIEW_NONE) {
+                        continue;
+                    }
+                    int32_t hr = r - (int32_t)hist_r[h];
+                    int32_t hc = c - (int32_t)hist_c[h];
+                    int32_t hd = ((hr < 0) ? -hr : hr) + ((hc < 0) ? -hc : hc);
+                    if (hd < min_d_hist) {
+                        min_d_hist = hd;
+                    }
+                }
+                if (min_d_hist < 1000) {
+                    int32_t capped = (min_d_hist > 12) ? 12 : min_d_hist;
+                    score += capped * 15;
+                    if (min_d_hist < 4) {
+                        score -= 450;
+                    }
+                }
+            }
+
+            if (attempt == 0u) {
+                score -= 2 * d_est;
+            } else if (attempt >= 2u) {
+                score += 6 * d_est;
+            }
+
+            if (score > best_score) {
+                best_score = score;
+                best_r = (int8_t)r;
+                best_c = (int8_t)c;
+            }
+        }
+    }
+
+    if (best_r == TT_PREVIEW_NONE) {
+        return false;
+    }
+    *out_r = best_r;
+    *out_c = best_c;
+    return true;
+}
+
 static void tt_card_rotated_center(
     const HandCardInfo_t *card,
     uint8_t rotation,
@@ -145,7 +456,7 @@ static void tt_push_placement_macro(
     }
     init_dr = ((int32_t)dec->anchor_row + mid_r) - (int32_t)state->board_center_row;
     init_dc = ((int32_t)dec->anchor_col + mid_c) - (int32_t)state->board_center_col;
-    tt_push_dpad_steps(&fsm->hal, init_dr, init_dc, hold, rel);
+    tt_push_board_dpad(&fsm->hal, init_dr, init_dc, hold, rel);
 }
 
 static bool tt_is_valid_preview(const TableturfStatePacket_t *state) {
@@ -173,6 +484,7 @@ TT_API void Tableturf_FSM_GetDefaultTiming(FSM_TimingConfig_t *timing) {
     timing->next_turn_timeout_ms   = 8000u;
     timing->modal_cooldown_ms      = 500u;
     timing->max_verify_retries     = 5u;
+    timing->max_relocate_retries   = 3u;
 }
 
 TT_API void Tableturf_FSM_Init(
@@ -195,6 +507,7 @@ TT_API void Tableturf_FSM_Init(
     fsm->state = CTRL_IDLE;
     fsm->active_decision.anchor_row = TT_PREVIEW_NONE;
     fsm->active_decision.anchor_col = TT_PREVIEW_NONE;
+    tt_clear_relocate_state(fsm, TT_PREVIEW_NONE, TT_PREVIEW_NONE);
 }
 
 TT_API void Tableturf_FSM_Reset(Tableturf_FSM_t *fsm) {
@@ -211,6 +524,7 @@ TT_API void Tableturf_FSM_Reset(Tableturf_FSM_t *fsm) {
     memset(&fsm->active_decision, 0, sizeof(fsm->active_decision));
     fsm->active_decision.anchor_row = TT_PREVIEW_NONE;
     fsm->active_decision.anchor_col = TT_PREVIEW_NONE;
+    tt_clear_relocate_state(fsm, TT_PREVIEW_NONE, TT_PREVIEW_NONE);
 }
 
 TT_API int32_t Tableturf_FSM_PushNav2D(
@@ -309,6 +623,9 @@ TT_API void Tableturf_FSM_Step(
             fsm->active_turn = state->turn_left;
             fsm->verify_retries = 0u;
             fsm->preview_none_tracking = false;
+            tt_clear_relocate_state(
+                fsm, fsm->active_decision.anchor_row, fsm->active_decision.anchor_col
+            );
 
             cur_slot = (state->cursor_slot >= 0 && state->cursor_slot <= 5)
                            ? state->cursor_slot
@@ -403,13 +720,53 @@ TT_API void Tableturf_FSM_Step(
                 break;
             }
 
-            /* V2-04 §3.1 rule 1: Strictly guard PREVIEW_NONE (-128) */
+            /* V2-04 §3.1 rule 1: Strictly guard PREVIEW_NONE (-128).
+             * When confirmed on TURN_BOARD, first try relocating the card to an easy-to-recognize
+             * flame-free/wall-free clear zone and re-planning from the verified position before
+             * falling back to B-cancel! */
             if (!tt_is_valid_preview(state)) {
                 if (!fsm->preview_none_tracking) {
                     fsm->preview_none_tracking = true;
                     fsm->preview_none_since_ms = now_ms;
                 } else if ((uint32_t)(now_ms - fsm->preview_none_since_ms) >=
                            fsm->timing.preview_timeout_ms) {
+                    if (state->game_phase == (uint8_t)PHASE_TURN_BOARD &&
+                        fsm->active_decision.action_type == (uint8_t)AI_ACTION_PLACE &&
+                        fsm->relocate_retries < fsm->timing.max_relocate_retries) {
+                        int8_t clear_r = TT_PREVIEW_NONE;
+                        int8_t clear_c = TT_PREVIEW_NONE;
+                        uint8_t hist_len = (fsm->relocate_retries < TT_FSM_MAX_RELOCATE_HISTORY)
+                                               ? fsm->relocate_retries
+                                               : (uint8_t)TT_FSM_MAX_RELOCATE_HISTORY;
+                        if (tt_find_clear_zone_anchor(
+                                state,
+                                fsm->active_decision.card_slot,
+                                fsm->active_decision.rotation,
+                                fsm->est_anchor_row,
+                                fsm->est_anchor_col,
+                                fsm->relocate_retries,
+                                fsm->relocate_hist_r,
+                                fsm->relocate_hist_c,
+                                hist_len,
+                                &clear_r,
+                                &clear_c)) {
+                            int32_t dr = (int32_t)clear_r - (int32_t)fsm->est_anchor_row;
+                            int32_t dc = (int32_t)clear_c - (int32_t)fsm->est_anchor_col;
+                            tt_push_dpad_interleaved(&fsm->hal, dr, dc, hold, rel);
+                            if (fsm->relocate_retries < TT_FSM_MAX_RELOCATE_HISTORY) {
+                                fsm->relocate_hist_r[fsm->relocate_retries] = clear_r;
+                                fsm->relocate_hist_c[fsm->relocate_retries] = clear_c;
+                            }
+                            fsm->est_anchor_row = clear_r;
+                            fsm->est_anchor_col = clear_c;
+                            fsm->relocate_retries++;
+                            fsm->preview_none_tracking = false;
+                            fsm->state = CTRL_EXEC_MACRO;
+                            fsm->state_enter_ms = now_ms;
+                            tt_fsm_log(fsm, "FSM: PREVIEW_NONE -> relocate to clear zone");
+                            break;
+                        }
+                    }
                     fsm->hal.push_btn(TT_BTN_B, TT_HAT_NEUTRAL, hold, fsm->timing.ui_menu_wait_ms);
                     fsm->state = CTRL_IDLE;
                     fsm->preview_none_tracking = false;
@@ -419,6 +776,8 @@ TT_API void Tableturf_FSM_Step(
             }
 
             fsm->preview_none_tracking = false;
+            fsm->est_anchor_row = state->preview_row;
+            fsm->est_anchor_col = state->preview_col;
 
             if (state->preview_row == fsm->active_decision.anchor_row &&
                 state->preview_col == fsm->active_decision.anchor_col) {
@@ -430,11 +789,17 @@ TT_API void Tableturf_FSM_Step(
             } else if (fsm->verify_retries < fsm->timing.max_verify_retries) {
                 int32_t dr = (int32_t)fsm->active_decision.anchor_row - (int32_t)state->preview_row;
                 int32_t dc = (int32_t)fsm->active_decision.anchor_col - (int32_t)state->preview_col;
-                tt_push_dpad_steps(&fsm->hal, dr, dc, hold, rel);
+                tt_push_board_dpad(&fsm->hal, dr, dc, hold, rel);
+                fsm->est_anchor_row = fsm->active_decision.anchor_row;
+                fsm->est_anchor_col = fsm->active_decision.anchor_col;
                 fsm->verify_retries++;
                 fsm->state = CTRL_EXEC_MACRO;
                 fsm->state_enter_ms = now_ms;
-                tt_fsm_log(fsm, "FSM: preview delta adjustment");
+                if (fsm->relocate_retries > 0u) {
+                    tt_fsm_log(fsm, "FSM: clear-zone lock -> replan to target");
+                } else {
+                    tt_fsm_log(fsm, "FSM: preview delta adjustment");
+                }
             } else {
                 /* Exceeded max retries -> cancel with B and retry cleanly from hand */
                 fsm->hal.push_btn(TT_BTN_B, TT_HAT_NEUTRAL, hold, fsm->timing.ui_menu_wait_ms);

@@ -316,3 +316,132 @@ def test_c99_fsm_closed_loop_with_serial_hid_adapter_and_overlay() -> None:
         )
         assert vis.shape == frame.shape
         assert len(logs) >= 3
+
+
+def test_c99_fsm_relocate_to_clear_zone_and_replan() -> None:
+    """Verify Python ctypes TableturfCoreFSM relocates out of PREVIEW_NONE occlusion and replans."""
+    from protocol import PREVIEW_NONE
+
+    bridge = TableturfCoreBridge()
+    mock_ser = _FakeStm32Serial()
+
+    # Z-shaped Thunder-Point-like board with burning MY_SPECIAL at bottom-left corner (23, 5)
+    board = np.full((BOARD_MAX_SIZE, BOARD_MAX_SIZE), int(BoardCell.WALL), dtype=np.uint8)
+    board[8:24, 5:13] = int(BoardCell.EMPTY)
+    board[1:17, 13:21] = int(BoardCell.EMPTY)
+    board[20, 8] = int(BoardCell.MY_SPECIAL)
+    board[21, 8] = int(BoardCell.MY_NORMAL)
+    board[22, 5] = int(BoardCell.MY_NORMAL)
+    board[22, 6] = int(BoardCell.MY_NORMAL)
+    board[23, 5] = int(BoardCell.MY_SPECIAL)
+    board[23, 6] = int(BoardCell.MY_NORMAL)
+
+    # 3-cell Splat Bomb in slot 0
+    g = np.zeros((8, 8), dtype=np.uint8)
+    g[3, 4] = int(CardCell.SPECIAL)
+    g[4, 3] = int(CardCell.NORMAL)
+    g[4, 4] = int(CardCell.NORMAL)
+    hand = [HandCardInfo(valid=1, sp_cost=1, cell_count=3, grid=g)] + [HandCardInfo() for _ in range(3)]
+
+    pkt = TableturfStatePacket(
+        seq_num=1,
+        game_phase=GamePhase.TURN_HAND,
+        turn_left=5,
+        my_sp=1,
+        special_active=0,
+        cursor_slot=0,
+        board_center_row=13,
+        board_center_col=13,
+        hand=hand,
+        board=board,
+    )
+
+    now_ms = [1000]
+    logs: list[str] = []
+
+    with SerialHidGamepad(serial_obj=mock_ser, timeout=0.5) as pad:
+        adapter = SerialHidFsmAdapter(pad, poll_interval_s=0.0)
+        timing = FSMTimingConfig.for_capture_card()
+        fsm = TableturfCoreFSM(
+            bridge,
+            push_btn=adapter.push_btn,
+            is_queue_empty=adapter.is_queue_empty,
+            clear_queue=adapter.clear_queue,
+            get_tick_ms=lambda: now_ms[0],
+            on_log=logs.append,
+            timing=timing,
+        )
+
+        # 1. Start placement -> initial open-loop macro
+        assert fsm.step(pkt) == CtrlState.EXEC_MACRO
+        dec = fsm.active_decision
+        assert dec.action_type == AIActionType.PLACE
+
+        # Simulate card landing at occluded bottom-left corner (19, 2) -> PREVIEW_NONE
+        card_r, card_c = 19, 2
+        mock_ser.queue_count = 0
+        assert fsm.step(pkt) == CtrlState.WAIT_SETTLE
+        now_ms[0] += timing.settle_wait_ms + 10
+        pkt.seq_num = 2
+        pkt.game_phase = GamePhase.TURN_BOARD
+        pkt.preview_row = PREVIEW_NONE
+        pkt.preview_col = PREVIEW_NONE
+        assert fsm.step(pkt) == CtrlState.VISUAL_VERIFY
+
+        # 2. PREVIEW_NONE timeout -> relocates to clear zone (D-pad only, NO B cancel!)
+        pkt.seq_num = 3
+        assert fsm.step(pkt) == CtrlState.VISUAL_VERIFY
+        cmd_before = len(mock_ser.received_cmds)
+        now_ms[0] += timing.preview_timeout_ms + 10
+        pkt.seq_num = 4
+        assert fsm.step(pkt) == CtrlState.EXEC_MACRO
+        assert fsm.relocate_retries == 1
+        assert "relocate" in fsm.last_log
+
+        reloc_cmds = mock_ser.received_cmds[cmd_before:]
+        assert len(reloc_cmds) >= 2
+        assert all(c[1] == 0 for c in reloc_cmds)
+        dr = sum(1 for c in reloc_cmds if c[2] == int(Hat.DOWN)) - sum(
+            1 for c in reloc_cmds if c[2] == int(Hat.UP)
+        )
+        dc = sum(1 for c in reloc_cmds if c[2] == int(Hat.RIGHT)) - sum(
+            1 for c in reloc_cmds if c[2] == int(Hat.LEFT)
+        )
+        card_r += dr
+        card_c += dc
+
+        # 3. Settle in clear zone -> Vision locks (card_r, card_c) -> FSM replans to exact target!
+        mock_ser.queue_count = 0
+        assert fsm.step(pkt) == CtrlState.WAIT_SETTLE
+        now_ms[0] += timing.settle_wait_ms + 10
+        assert fsm.step(pkt) == CtrlState.VISUAL_VERIFY
+
+        cmd_before = len(mock_ser.received_cmds)
+        pkt.seq_num = 5
+        pkt.preview_row = card_r
+        pkt.preview_col = card_c
+        assert fsm.step(pkt) == CtrlState.EXEC_MACRO
+        assert fsm.verify_retries == 1
+        assert "replan" in fsm.last_log
+
+        replan_cmds = mock_ser.received_cmds[cmd_before:]
+        dr2 = sum(1 for c in replan_cmds if c[2] == int(Hat.DOWN)) - sum(
+            1 for c in replan_cmds if c[2] == int(Hat.UP)
+        )
+        dc2 = sum(1 for c in replan_cmds if c[2] == int(Hat.RIGHT)) - sum(
+            1 for c in replan_cmds if c[2] == int(Hat.LEFT)
+        )
+        card_r += dr2
+        card_c += dc2
+        assert (card_r, card_c) == (dec.anchor_row, dec.anchor_col)
+
+        # 4. Arrive at exact target -> Vision verifies -> FSM confirms A!
+        mock_ser.queue_count = 0
+        assert fsm.step(pkt) == CtrlState.WAIT_SETTLE
+        now_ms[0] += timing.settle_wait_ms + 10
+        assert fsm.step(pkt) == CtrlState.VISUAL_VERIFY
+        pkt.seq_num = 6
+        pkt.preview_row = card_r
+        pkt.preview_col = card_c
+        assert fsm.step(pkt) == CtrlState.WAIT_NEXT_TURN
+        assert mock_ser.received_cmds[-1][1] == int(Btn.A)

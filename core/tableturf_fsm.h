@@ -21,16 +21,19 @@ typedef enum {
     CTRL_WAIT_NEXT_TURN   = 5
 } CtrlState_e;
 
+#define TT_FSM_MAX_RELOCATE_HISTORY 4u
+
 typedef struct {
-    uint16_t btn_hold_ms;          /* Default 40 ms */
-    uint16_t btn_release_ms;       /* Default 48 ms */
-    uint16_t ui_menu_wait_ms;      /* Wait after pressing Pass/Special (default 120 ms) */
-    uint16_t settle_wait_ms;       /* Wait after queue empties before verify (default 150 ms) */
-    uint16_t preview_timeout_ms;   /* Max PREVIEW_NONE duration before B-cancel (default 300 ms) */
+    uint16_t btn_hold_ms;           /* Default 40 ms */
+    uint16_t btn_release_ms;        /* Default 48 ms */
+    uint16_t ui_menu_wait_ms;       /* Wait after pressing Pass/Special (default 120 ms) */
+    uint16_t settle_wait_ms;        /* Wait after queue empties before verify (default 150 ms) */
+    uint16_t preview_timeout_ms;    /* Max PREVIEW_NONE wait before relocate/B-cancel (default 300 ms) */
     uint16_t special_ack_timeout_ms;/* Max wait for special_active==1 (default 800 ms) */
-    uint32_t next_turn_timeout_ms; /* Anti-stall timeout in WAIT_NEXT_TURN (default 8000 ms) */
-    uint16_t modal_cooldown_ms;    /* Cooldown between Mulligan/Result A presses (default 500 ms) */
-    uint8_t  max_verify_retries;   /* Max visual delta adjustments before B-cancel (default 5) */
+    uint32_t next_turn_timeout_ms;  /* Anti-stall timeout in WAIT_NEXT_TURN (default 8000 ms) */
+    uint16_t modal_cooldown_ms;     /* Cooldown between Mulligan/Result A presses (default 500 ms) */
+    uint8_t  max_verify_retries;    /* Max visual delta adjustments before B-cancel (default 5) */
+    uint8_t  max_relocate_retries;  /* Max PREVIEW_NONE relocations to clear zone before B-cancel (default 3) */
 } FSM_TimingConfig_t;
 
 typedef struct {
@@ -46,6 +49,11 @@ typedef struct {
     uint32_t                  preview_none_since_ms;
     uint32_t                  last_modal_action_ms;
     uint8_t                   verify_retries;
+    uint8_t                   relocate_retries;
+    int8_t                    est_anchor_row;
+    int8_t                    est_anchor_col;
+    int8_t                    relocate_hist_r[TT_FSM_MAX_RELOCATE_HISTORY];
+    int8_t                    relocate_hist_c[TT_FSM_MAX_RELOCATE_HISTORY];
     bool                      preview_none_tracking;
 } Tableturf_FSM_t;
 

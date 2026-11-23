@@ -912,10 +912,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                     cur_fsm_state = auto_fsm.state
                     adec = auto_fsm.active_decision
                     if cur_fsm_state != CtrlState.IDLE and adec.action_type == AIActionType.PLACE:
+                        reloc_str = (
+                            f" reloc={auto_fsm.relocate_retries}"
+                            if auto_fsm.relocate_retries > 0
+                            else ""
+                        )
                         tgt_str = (
                             f"Target: S{adec.card_slot} R{adec.rotation} "
                             f"{'SP' if adec.use_sp else 'NM'} @({adec.anchor_row},{adec.anchor_col}) "
-                            f"retry={auto_fsm.verify_retries}"
+                            f"retry={auto_fsm.verify_retries}{reloc_str}"
                         )
                     elif cur_fsm_state != CtrlState.IDLE and adec.action_type == AIActionType.PASS:
                         tgt_str = f"Target: PASS (discard S{adec.card_slot})"
