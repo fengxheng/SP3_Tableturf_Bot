@@ -44,6 +44,7 @@ def render_debug_overlay(
     ai_moves: Optional[Sequence[Any]] = None,
     fsm_status: Optional[dict[str, Any]] = None,
     rec_status: Optional[dict[str, Any]] = None,
+    session_status: Optional[dict[str, Any]] = None,
 ) -> np.ndarray:
     """Return a copy of frame_bgr annotated with board, hand, cursor, preview, optional AI Top-4, and HUD."""
     vis = frame_bgr.copy()
@@ -219,6 +220,35 @@ def render_debug_overlay(
         cv2.putText(vis, line1, (fx0 + 10, fy0 + 50), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (230, 235, 245), 1, cv2.LINE_AA)
         cv2.putText(vis, line2, (fx0 + 10, fy0 + 74), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (180, 245, 210), 1, cv2.LINE_AA)
         cv2.putText(vis, line3, (fx0 + 10, fy0 + 98), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (170, 185, 200), 1, cv2.LINE_AA)
+
+    # 1d. Session / Menu automation HUD (when multi-battle / NPC automation is active)
+    if session_status is not None:
+        sx0 = 1365
+        sy0 = 396 if fsm_status is not None else 272
+        sw, sh = 540, 114
+        completed = bool(session_status.get("completed", False))
+        s_border = (0, 220, 255) if completed else (210, 165, 60)
+        cv2.rectangle(vis, (sx0, sy0), (sx0 + sw, sy0 + sh), (18, 20, 28), -1)
+        cv2.rectangle(vis, (sx0, sy0), (sx0 + sw, sy0 + sh), s_border, 2)
+
+        hdr_tag = "DONE [SPACE=restart]" if completed else f"MENU: {session_status.get('screen', 'NONE')}"
+        hdr = f"SESSION [{session_status.get('mode', 'REMATCH')}] | {hdr_tag}"
+        s_line1 = str(session_status.get("progress", ""))[:68]
+        s_line2 = str(session_status.get("target", ""))[:68]
+        s_line3 = str(session_status.get("last_log", ""))[:68]
+        cv2.putText(
+            vis,
+            hdr[:62],
+            (sx0 + 10, sy0 + 24),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.52,
+            (0, 235, 255) if completed else (255, 220, 120),
+            2 if completed else 1,
+            cv2.LINE_AA,
+        )
+        cv2.putText(vis, s_line1, (sx0 + 10, sy0 + 50), cv2.FONT_HERSHEY_SIMPLEX, 0.47, (230, 235, 245), 1, cv2.LINE_AA)
+        cv2.putText(vis, s_line2, (sx0 + 10, sy0 + 74), cv2.FONT_HERSHEY_SIMPLEX, 0.47, (180, 235, 255), 1, cv2.LINE_AA)
+        cv2.putText(vis, s_line3, (sx0 + 10, sy0 + 98), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (170, 185, 200), 1, cv2.LINE_AA)
 
     # 2. Draw preview diff cells (constrained to matched card footprint when locked) and IoU anchor
     half_x = max(4, int(sx * 0.42))

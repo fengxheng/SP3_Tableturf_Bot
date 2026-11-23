@@ -1,0 +1,1265 @@
+"""Closed-loop multi-battle, multi-level, and multi-NPC session automator.
+
+Drives all out-of-battle UI screens using MenuDetector visual feedback and the
+same HAL interface (push_btn, is_queue_empty, clear_queue, get_tick_ms) used by
+the C99 battle FSM, while keeping the 1016-byte TableturfStatePacket untouched.
+
+Supported automation workflows:
+  1. Rematch loop (`NpcMode.REMATCH`):
+     Battle -> Result (WIN/LOSE/DRAW) -> EXP/Reward -> "要继续对战吗？" -> "继续！"
+     -> "请选择牌组" -> next battle, up to `--max-battles` (0 = unlimited).
+  2. Fixed NPC & Same-NPC Level Switching (`NpcMode.FIXED`):
+     Navigate to a target NPC (by 1-based index or name, or stay on current NPC),
+     play configured `--levels` (e.g. `3` or `1,2,3`), cancel rematch between
+     levels to stay on NPC_LEVEL_SELECT and switch difficulty cleanly without
+     exiting to NPC_LIST, and stop once all configured levels/battles finish.
+  3. Automatic NPC Switching (`NpcMode.AUTO_SWITCH`):
+     Automatically progress through either an explicit NPC list/range
+     (e.g. `1,3,7` / `1-10` / `新手水母,独当一面水母`) or sequentially down the
+     entire unlocked Dojo NPC list, playing `--levels` x `--battles-per-stage`
+     on each NPC, handling NPC greeting/farewell dialogue bubbles, locked levels
+     (`climb` / `clamp` / `skip`), optional `--deck 1..32`, and `--loop-npcs`.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from hid_serial import Btn, Hat
+from protocol import GamePhase, TableturfStatePacket
+from vision.menu_detector import (
+    MatchOutcome,
+    MenuDetectionResult,
+    MenuScreen,
+    NpcTemplateLibrary,
+    panel_signature_diff,
+)
+
+
+class NpcMode(Enum):
+    REMATCH = "rematch"
+    FIXED = "fixed"
+    AUTO_SWITCH = "auto-switch"
+
+
+class CountMode(Enum):
+    BATTLES = "battles"
+    WINS = "wins"
+
+
+class LockedLevelPolicy(Enum):
+    CLIMB = "climb"   # Fight highest unlocked level until target unlocks
+    CLAMP = "clamp"   # Play highest unlocked level for this stage's quota
+    SKIP = "skip"     # Skip locked levels (advance to next level / next NPC)
+
+
+class PostBattleAction(Enum):
+    REMATCH = "REMATCH"
+    SWITCH_LEVEL = "SWITCH_LEVEL"
+    SWITCH_NPC = "SWITCH_NPC"
+    STOP = "STOP"
+
+
+@dataclass(frozen=True)
+class NpcTarget:
+    """Target NPC specifier: either a 1-based list index or a canonical/substring name."""
+
+    index: Optional[int] = None   # 1-based position in NPC_LIST (1 = top)
+    name: str = ""                # Registered name or substring query
+
+    @property
+    def label(self) -> str:
+        if self.name and self.index is not None:
+            return f"#{self.index}({self.name})"
+        if self.name:
+            return self.name
+        if self.index is not None:
+            return f"#{self.index}"
+        return "current"
+
+
+def parse_levels(spec: str) -> List[int]:
+    """Parse level specification like '', '0', '3', '1,2,3', or '1-3' into list of ints."""
+    raw = spec.strip()
+    if not raw:
+        return [0]
+    levels: List[int] = []
+    for part in raw.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            a_s, b_s = tok.split("-", 1)
+            a, b = int(a_s.strip()), int(b_s.strip())
+            if not (1 <= a <= 3 and 1 <= b <= 3):
+                raise ValueError(f"Level range must be within 1..3, got '{tok}'")
+            step = 1 if b >= a else -1
+            levels.extend(range(a, b + step, step))
+        else:
+            v = int(tok)
+            if v not in (0, 1, 2, 3):
+                raise ValueError(f"Level must be 0 (keep current) or 1..3, got {v}")
+            levels.append(v)
+    return levels or [0]
+
+
+def parse_npc_spec(
+    spec: str, npc_library: Optional[NpcTemplateLibrary] = None
+) -> List[NpcTarget]:
+    """Parse NPC specification such as '3', '1,3,7', '1-5', or '新手水母,独当一面水母'."""
+    raw = spec.strip()
+    if not raw:
+        return []
+    targets: List[NpcTarget] = []
+    for part in raw.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if tok.isdigit():
+            idx = int(tok)
+            if idx < 1:
+                raise ValueError(f"NPC index must be >= 1 (1-based), got {idx}")
+            targets.append(NpcTarget(index=idx))
+            continue
+        if "-" in tok:
+            left, right = tok.split("-", 1)
+            if left.strip().isdigit() and right.strip().isdigit():
+                a, b = int(left.strip()), int(right.strip())
+                if a < 1 or b < 1:
+                    raise ValueError(f"NPC index range must be >= 1, got '{tok}'")
+                step = 1 if b >= a else -1
+                for i in range(a, b + step, step):
+                    targets.append(NpcTarget(index=i))
+                continue
+        resolved = npc_library.resolve_query_name(tok) if npc_library is not None else None
+        targets.append(NpcTarget(name=resolved or tok))
+    return targets
+
+
+@dataclass
+class SessionConfig:
+    """Configuration for multi-battle / multi-level / multi-NPC session automation."""
+
+    npc_mode: NpcMode = NpcMode.REMATCH
+    max_battles: int = 0          # Global cap (battles or wins per count_mode); 0 = unlimited
+    battles_per_stage: int = 0    # Per (NPC, Level) quota; 0 = auto default based on mode
+    count_mode: CountMode = CountMode.BATTLES
+    start_npc: Optional[NpcTarget] = None  # Initial NPC to jump to in open-ended AUTO_SWITCH
+    npc_targets: List[NpcTarget] = field(default_factory=list)
+    levels: List[int] = field(default_factory=lambda: [0])
+    locked_level_policy: LockedLevelPolicy = LockedLevelPolicy.CLIMB
+    loop_npcs: bool = False
+    deck_slot: int = 0            # 0 = keep highlighted deck; 1..32 = select exact slot
+
+    # Button & closed-loop menu timing (ms)
+    btn_hold_ms: int = 56
+    btn_release_ms: int = 64
+    dpad_cooldown_ms: int = 380
+    confirm_cooldown_ms: int = 1000
+    back_cooldown_ms: int = 1200
+    dialog_cooldown_ms: int = 650
+    list_step_timeout_ms: int = 450
+    list_step_settle_ms: int = 140
+    result_tally_timeout_ms: int = 6000
+    post_battle_static_ms: int = 2800
+    post_battle_fallback_cooldown_ms: int = 1500
+
+    def effective_battles_per_stage(self) -> int:
+        """Resolve effective per-(NPC,Level) quota when battles_per_stage == 0."""
+        if self.battles_per_stage > 0:
+            return int(self.battles_per_stage)
+        multi_stage = (
+            self.npc_mode == NpcMode.AUTO_SWITCH
+            or len(self.levels) > 1
+            or len(self.npc_targets) > 1
+        )
+        if not multi_stage:
+            return 0  # Unlimited per stage (bounded only by max_battles)
+        return 3 if self.count_mode == CountMode.WINS else 1
+
+
+@dataclass
+class SessionStats:
+    total_battles: int = 0
+    total_wins: int = 0
+    total_losses: int = 0
+    total_draws: int = 0
+    stage_battles: int = 0
+    stage_wins: int = 0
+    npcs_completed: int = 0
+    last_outcome: MatchOutcome = MatchOutcome.UNKNOWN
+
+    @property
+    def total_progress(self) -> int:
+        return self.total_battles
+
+    def progress_for(self, count_mode: CountMode) -> Tuple[int, int]:
+        """Return (global_progress, stage_progress) according to count_mode."""
+        if count_mode == CountMode.WINS:
+            return self.total_wins, self.stage_wins
+        return self.total_battles, self.stage_battles
+
+
+@dataclass
+class SessionStepResult:
+    """Return value of SessionAutomator.step()."""
+
+    acted: bool = False
+    should_pause: bool = False
+    session_completed: bool = False
+    log: str = ""
+
+
+class SessionAutomator:
+    """Visual closed-loop controller for post-battle, level select, NPC list, and deck select."""
+
+    def __init__(
+        self,
+        config: SessionConfig,
+        *,
+        push_btn: Callable[[int, int, int, int], bool],
+        is_queue_empty: Callable[[], bool],
+        clear_queue: Callable[[], None],
+        get_tick_ms: Optional[Callable[[], int]] = None,
+        on_log: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        self.config = config
+        self._push_btn = push_btn
+        self._is_queue_empty = is_queue_empty
+        self._clear_queue = clear_queue
+        self._get_tick_ms = get_tick_ms or (lambda: int(time.monotonic_ns() // 1_000_000) & 0xFFFFFFFF)
+        self._on_log = on_log
+
+        self.stats = SessionStats()
+        self.last_log: str = ""
+        self.session_completed: bool = False
+
+        # Schedule cursors
+        self._levels: List[int] = list(config.levels) if config.levels else [0]
+        self._level_idx: int = 0
+        self._npc_targets: List[NpcTarget] = list(config.npc_targets)
+        self._npc_target_idx: int = 0
+
+        # Active post-battle / menu transition intent
+        self._post_action: PostBattleAction = PostBattleAction.REMATCH
+        self._in_battle: bool = False
+        self._match_outcome_recorded: bool = False
+        self._post_battle_pending: bool = False
+        self._climbing_to_unlock: bool = False
+
+        # NPC selection tracking
+        self._pending_start_npc: Optional[NpcTarget] = (
+            config.start_npc if not self._npc_targets else None
+        )
+        self._confirmed_on_target_npc: bool = self._initial_npc_confirmed()
+        self._want_next_sequential_npc: bool = False
+        self._want_wrap_to_top: bool = False
+        self._known_list_idx: Optional[int] = None
+        self._current_npc_name: str = ""
+
+        # NPC_LIST closed-loop step state
+        self._list_nav_mode: str = ""        # "" | "TO_TOP" | "TO_INDEX" | "FIND_NAME" | "STEP_NEXT"
+        self._list_step_pending: bool = False
+        self._list_step_dir: str = ""        # "UP" | "DOWN"
+        self._list_step_ref_sig: Optional[np.ndarray] = None
+        self._list_step_sent_ms: int = 0
+        self._list_step_retries: int = 0
+        self._list_settled_until_ms: int = 0
+        self._entering_npc_from_list: bool = False
+        self._left_list_after_enter: bool = False
+        self._enter_list_sent_ms: int = 0
+
+        # Cooldowns & timers
+        self._last_action_ms: int = 0
+        self._action_lock_ms: int = 0
+        self._action_lock_screen: MenuScreen = MenuScreen.NONE
+        self._result_enter_ms: Optional[int] = None
+        self._post_static_ref: Optional[np.ndarray] = None
+        self._post_static_since_ms: Optional[int] = None
+        self._last_screen_seen: MenuScreen = MenuScreen.NONE
+
+    def _initial_npc_confirmed(self) -> bool:
+        """True if no specific initial NPC target needs to be navigated to."""
+        return len(self._npc_targets) == 0 and self._pending_start_npc is None
+
+    def _log(self, msg: str) -> str:
+        self.last_log = msg
+        if self._on_log is not None:
+            self._on_log(msg)
+        return msg
+
+    def _now_ms(self) -> int:
+        return int(self._get_tick_ms()) & 0xFFFFFFFF
+
+    @staticmethod
+    def _elapsed_ms(now_ms: int, since_ms: int) -> int:
+        return (now_ms - since_ms) & 0xFFFFFFFF
+
+    def _cooldown_ready(self, now_ms: int, cooldown_ms: int) -> bool:
+        if self._last_action_ms == 0:
+            return True
+        lock = self._action_lock_ms if self._last_screen_seen == self._action_lock_screen else 0
+        eff = max(int(cooldown_ms), int(lock))
+        return self._elapsed_ms(now_ms, self._last_action_ms) >= eff
+
+    def _tap(
+        self,
+        btns: int = Btn.NONE,
+        hat: int = Hat.NEUTRAL,
+        now_ms: Optional[int] = None,
+        lock_ms: int = 0,
+    ) -> bool:
+        ok = bool(
+            self._push_btn(
+                int(btns),
+                int(hat),
+                int(self.config.btn_hold_ms),
+                int(self.config.btn_release_ms),
+            )
+        )
+        if ok:
+            t = self._now_ms() if now_ms is None else now_ms
+            self._last_action_ms = t
+            self._action_lock_ms = max(0, int(lock_ms))
+            self._action_lock_screen = self._last_screen_seen if lock_ms > 0 else MenuScreen.NONE
+        return ok
+
+    # ------------------------------------------------------------------
+    # Schedule & Target Helpers
+    # ------------------------------------------------------------------
+
+    @property
+    def is_post_battle_pending(self) -> bool:
+        """True between RESULT_SCORE confirmation and reaching CONTINUE_DIALOG / Dojo menu."""
+        return self._post_battle_pending
+
+    @property
+    def current_target_level(self) -> int:
+        if 0 <= self._level_idx < len(self._levels):
+            return self._levels[self._level_idx]
+        return self._levels[-1] if self._levels else 0
+
+    @property
+    def current_npc_target(self) -> Optional[NpcTarget]:
+        if self._npc_targets and 0 <= self._npc_target_idx < len(self._npc_targets):
+            return self._npc_targets[self._npc_target_idx]
+        if self._pending_start_npc is not None:
+            return self._pending_start_npc
+        return None
+
+    def _matches_target_name(self, detected_name: str, target_name: str) -> bool:
+        if not detected_name or not target_name:
+            return False
+        dn = detected_name.strip().lower()
+        tn = target_name.strip().lower()
+        return dn == tn or tn in dn
+
+    def _reset_list_nav(self) -> None:
+        self._list_nav_mode = ""
+        self._list_step_pending = False
+        self._list_step_dir = ""
+        self._list_step_ref_sig = None
+        self._list_step_retries = 0
+
+    def reset(self) -> None:
+        """Reset transient menu navigation state on PAUSE / emergency stop (preserves stats)."""
+        self._reset_list_nav()
+        self._entering_npc_from_list = False
+        self._left_list_after_enter = False
+        self._enter_list_sent_ms = 0
+        self._result_enter_ms = None
+        self._post_static_ref = None
+        self._post_static_since_ms = None
+        self._last_action_ms = 0
+        self._action_lock_ms = 0
+        self._action_lock_screen = MenuScreen.NONE
+
+    def reset_session(self) -> None:
+        """Reset all counters and schedule cursors for a brand-new run."""
+        self.reset()
+        self.stats = SessionStats()
+        self.session_completed = False
+        self._level_idx = 0
+        self._npc_target_idx = 0
+        self._post_action = PostBattleAction.REMATCH
+        self._in_battle = False
+        self._match_outcome_recorded = False
+        self._post_battle_pending = False
+        self._climbing_to_unlock = False
+        self._pending_start_npc = self.config.start_npc if not self._npc_targets else None
+        self._confirmed_on_target_npc = self._initial_npc_confirmed()
+        self._want_next_sequential_npc = False
+        self._want_wrap_to_top = False
+        self._known_list_idx = None
+
+    def observe_battle(self, packet: TableturfStatePacket) -> None:
+        """Notify automator that the C99 battle FSM is actively playing a match."""
+        if packet.game_phase in (GamePhase.MULLIGAN, GamePhase.TURN_HAND, GamePhase.TURN_BOARD):
+            if not self._in_battle:
+                self._in_battle = True
+                self._match_outcome_recorded = False
+                self._post_battle_pending = False
+                self._result_enter_ms = None
+                self._post_static_ref = None
+                self._post_static_since_ms = None
+                self._reset_list_nav()
+
+    # ------------------------------------------------------------------
+    # Post-battle decision & schedule advancement
+    # ------------------------------------------------------------------
+
+    def _global_limit_reached(self) -> bool:
+        if self.config.max_battles <= 0:
+            return False
+        g_prog, _ = self.stats.progress_for(self.config.count_mode)
+        return g_prog >= self.config.max_battles
+
+    def _advance_schedule_after_stage(self) -> PostBattleAction:
+        """Advance to next level on same NPC, next NPC, or STOP once a stage finishes."""
+        self.stats.stage_battles = 0
+        self.stats.stage_wins = 0
+        self._climbing_to_unlock = False
+
+        # 1. More levels configured on the SAME NPC? -> Stay on NPC_LEVEL_SELECT & switch level!
+        if self._level_idx + 1 < len(self._levels):
+            self._level_idx += 1
+            self._log(
+                f"Stage done -> switching SAME NPC to Lv.{self.current_target_level}"
+            )
+            return PostBattleAction.SWITCH_LEVEL
+
+        # Finished all levels for this NPC
+        self.stats.npcs_completed += 1
+
+        # 2. Explicit NPC target list: advance to next target (or loop)
+        if self._npc_targets:
+            if self._npc_target_idx + 1 < len(self._npc_targets):
+                self._npc_target_idx += 1
+                self._level_idx = 0
+                self._confirmed_on_target_npc = False
+                self._log(
+                    f"NPC done -> switching to target {self.current_npc_target.label} "
+                    f"Lv.{self.current_target_level}"
+                )
+                return PostBattleAction.SWITCH_NPC
+            if self.config.npc_mode == NpcMode.AUTO_SWITCH and self.config.loop_npcs:
+                self._npc_target_idx = 0
+                self._level_idx = 0
+                self._confirmed_on_target_npc = False
+                self._log(
+                    f"NPC list cycle complete -> looping to {self.current_npc_target.label}"
+                )
+                return PostBattleAction.SWITCH_NPC
+            self._log("All configured NPC targets & levels completed -> STOP")
+            return PostBattleAction.STOP
+
+        # 3. Open-ended AUTO_SWITCH mode: exit to NPC_LIST and step DOWN 1 row
+        if self.config.npc_mode == NpcMode.AUTO_SWITCH:
+            self._level_idx = 0
+            self._confirmed_on_target_npc = False
+            self._want_next_sequential_npc = True
+            self._log("NPC done -> returning to NPC_LIST for next opponent")
+            return PostBattleAction.SWITCH_NPC
+
+        # 4. Fixed single NPC (no explicit next NPC) finished its level sequence -> STOP
+        self._log("All configured levels completed -> STOP")
+        return PostBattleAction.STOP
+
+    def _record_match_result_and_decide(self, outcome: MatchOutcome) -> PostBattleAction:
+        """Record match outcome once and decide REMATCH / SWITCH_LEVEL / SWITCH_NPC / STOP."""
+        self._match_outcome_recorded = True
+        self._in_battle = False
+        self.stats.total_battles += 1
+        self.stats.last_outcome = outcome
+
+        if outcome == MatchOutcome.WIN:
+            self.stats.total_wins += 1
+        elif outcome == MatchOutcome.LOSE:
+            self.stats.total_losses += 1
+        elif outcome == MatchOutcome.DRAW:
+            self.stats.total_draws += 1
+
+        if not self._climbing_to_unlock:
+            self.stats.stage_battles += 1
+            if outcome == MatchOutcome.WIN:
+                self.stats.stage_wins += 1
+
+        # 1. Check global battle/win cap first
+        if self._global_limit_reached():
+            self._log(
+                f"Match #{self.stats.total_battles} ({outcome.name}) -> global target "
+                f"{self.config.max_battles} {self.config.count_mode.value} reached -> STOP"
+            )
+            return PostBattleAction.STOP
+
+        # 2. If started mid-battle on an unconfirmed specific target NPC, cancel & go find it
+        if not self._confirmed_on_target_npc and self.current_npc_target is not None:
+            self._log(
+                f"Match #{self.stats.total_battles} ({outcome.name}) -> switching to "
+                f"configured NPC {self.current_npc_target.label}"
+            )
+            return PostBattleAction.SWITCH_NPC
+
+        # 3. If climbing a locked level: on WIN return to NPC_LEVEL_SELECT to check unlock!
+        if self._climbing_to_unlock:
+            if outcome == MatchOutcome.WIN:
+                self._log(
+                    f"Climb WIN (#{self.stats.total_battles}) -> checking unlock on NPC_LEVEL_SELECT"
+                )
+                return PostBattleAction.SWITCH_LEVEL
+            self._log(
+                f"Climb {outcome.name} (#{self.stats.total_battles}) -> rematching to unlock Lv.{self.current_target_level}"
+            )
+            return PostBattleAction.REMATCH
+
+        # 4. Check per-stage quota
+        stage_quota = self.config.effective_battles_per_stage()
+        _, s_prog = self.stats.progress_for(self.config.count_mode)
+        if stage_quota > 0 and s_prog >= stage_quota:
+            return self._advance_schedule_after_stage()
+
+        self._log(
+            f"Match #{self.stats.total_battles} ({outcome.name}) "
+            f"[stage {s_prog}/{stage_quota or 'inf'}] -> REMATCH"
+        )
+        return PostBattleAction.REMATCH
+
+    # ------------------------------------------------------------------
+    # Per-Screen Closed-Loop Handlers
+    # ------------------------------------------------------------------
+
+    def _step_result_score(
+        self, menu_res: MenuDetectionResult, now_ms: int
+    ) -> SessionStepResult:
+        if menu_res.raw_screen != MenuScreen.RESULT_SCORE:
+            return SessionStepResult()
+        if self._result_enter_ms is None:
+            self._result_enter_ms = now_ms
+
+        ready = menu_res.result_ready and menu_res.stable_frames >= 2
+        timed_out = self._elapsed_ms(now_ms, self._result_enter_ms) >= self.config.result_tally_timeout_ms
+
+        if not ready and not timed_out:
+            return SessionStepResult()
+
+        if not self._match_outcome_recorded:
+            self._post_action = self._record_match_result_and_decide(menu_res.match_outcome)
+            self._post_battle_pending = True
+
+        if self._cooldown_ready(now_ms, self.config.confirm_cooldown_ms):
+            self._tap(btns=Btn.A, now_ms=now_ms, lock_ms=self.config.confirm_cooldown_ms)
+            self._post_static_ref = None
+            self._post_static_since_ms = None
+            return SessionStepResult(acted=True, log=self.last_log)
+        return SessionStepResult()
+
+    def _step_post_battle_waiting(
+        self, frame_bgr: np.ndarray, menu_res: MenuDetectionResult, now_ms: int
+    ) -> SessionStepResult:
+        """Advance EXP bar / Rank Up / Reward screens safely until CONTINUE_DIALOG appears."""
+        if (
+            menu_res.screen == MenuScreen.POST_BATTLE_PROMPT
+            and menu_res.raw_screen == MenuScreen.POST_BATTLE_PROMPT
+            and menu_res.stable_frames >= 3
+        ):
+            if self._cooldown_ready(now_ms, self.config.confirm_cooldown_ms):
+                self._tap(btns=Btn.A, now_ms=now_ms, lock_ms=self.config.confirm_cooldown_ms)
+                self._post_static_ref = None
+                self._post_static_since_ms = None
+                return SessionStepResult(
+                    acted=True, log=self._log("Post-battle (A) prompt -> press A")
+                )
+            return SessionStepResult()
+
+        # Guard: if an unrecognized static reward/rank-up modal sits idle (raw_screen == NONE),
+        # wait post_battle_static_ms of zero motion before tapping A cautiously.
+        if menu_res.raw_screen != MenuScreen.NONE:
+            self._post_static_ref = None
+            self._post_static_since_ms = None
+            return SessionStepResult()
+
+        thumb = cv2.resize(
+            cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA
+        ).astype(np.float32)
+        if self._post_static_ref is None:
+            self._post_static_ref = thumb
+            self._post_static_since_ms = now_ms
+            return SessionStepResult()
+
+        diff = float(np.mean(np.abs(thumb - self._post_static_ref)))
+        if diff >= 1.8:
+            self._post_static_ref = thumb
+            self._post_static_since_ms = now_ms
+            return SessionStepResult()
+
+        if (
+            self._post_static_since_ms is not None
+            and self._elapsed_ms(now_ms, self._post_static_since_ms) >= self.config.post_battle_static_ms
+            and self._cooldown_ready(now_ms, self.config.post_battle_fallback_cooldown_ms)
+        ):
+            self._tap(btns=Btn.A, now_ms=now_ms, lock_ms=self.config.confirm_cooldown_ms)
+            self._post_static_ref = None
+            self._post_static_since_ms = None
+            return SessionStepResult(
+                acted=True, log=self._log("Post-battle static modal fallback -> press A")
+            )
+        return SessionStepResult()
+
+    def _step_continue_dialog(
+        self, menu_res: MenuDetectionResult, now_ms: int
+    ) -> SessionStepResult:
+        if menu_res.raw_screen != MenuScreen.CONTINUE_DIALOG:
+            return SessionStepResult()
+        self._post_battle_pending = False
+        self._result_enter_ms = None
+        if menu_res.stable_frames < 3:
+            return SessionStepResult()
+
+        want_continue = self._post_action == PostBattleAction.REMATCH
+        focus = menu_res.continue_focus
+
+        if want_continue:
+            if focus == "continue":
+                if self._cooldown_ready(now_ms, self.config.confirm_cooldown_ms):
+                    self._tap(btns=Btn.A, now_ms=now_ms, lock_ms=self.config.confirm_cooldown_ms)
+                    return SessionStepResult(
+                        acted=True, log=self._log("CONTINUE_DIALOG -> confirm '继续！'")
+                    )
+            elif focus == "cancel":
+                if self._cooldown_ready(now_ms, self.config.dpad_cooldown_ms):
+                    self._tap(hat=Hat.RIGHT, now_ms=now_ms)
+                    return SessionStepResult(
+                        acted=True, log=self._log("CONTINUE_DIALOG -> move RIGHT to '继续！'")
+                    )
+        else:
+            # SWITCH_LEVEL, SWITCH_NPC, or STOP -> visually confirm '取消' BEFORE pressing A!
+            if focus == "cancel":
+                if self._cooldown_ready(now_ms, self.config.confirm_cooldown_ms):
+                    self._tap(btns=Btn.A, now_ms=now_ms, lock_ms=self.config.confirm_cooldown_ms)
+                    return SessionStepResult(
+                        acted=True,
+                        log=self._log(
+                            f"CONTINUE_DIALOG -> confirm '取消' ({self._post_action.value})"
+                        ),
+                    )
+            elif focus == "continue":
+                if self._cooldown_ready(now_ms, self.config.dpad_cooldown_ms):
+                    self._tap(hat=Hat.LEFT, now_ms=now_ms)
+                    return SessionStepResult(
+                        acted=True, log=self._log("CONTINUE_DIALOG -> move LEFT to '取消'")
+                    )
+        return SessionStepResult()
+
+    def _step_npc_dialog(
+        self, menu_res: MenuDetectionResult, now_ms: int
+    ) -> SessionStepResult:
+        if menu_res.raw_screen != MenuScreen.NPC_DIALOG:
+            return SessionStepResult()
+        if menu_res.stable_frames < 2:
+            return SessionStepResult()
+        if self._cooldown_ready(now_ms, self.config.dialog_cooldown_ms):
+            self._tap(btns=Btn.A, now_ms=now_ms)
+            return SessionStepResult(
+                acted=True, log=self._log("NPC_DIALOG -> advance dialogue (A)")
+            )
+        return SessionStepResult()
+
+    def _step_npc_level_select(
+        self, menu_res: MenuDetectionResult, now_ms: int
+    ) -> SessionStepResult:
+        # Guard against debounce-out fade frames where MenuDetector strips screen details
+        if menu_res.raw_screen != MenuScreen.NPC_LEVEL_SELECT:
+            return SessionStepResult()
+        self._entering_npc_from_list = False
+        self._left_list_after_enter = False
+        self._post_battle_pending = False
+        self._result_enter_ms = None
+        if menu_res.stable_frames < 3:
+            return SessionStepResult()
+
+        if menu_res.npc_name:
+            self._current_npc_name = menu_res.npc_name
+
+        # 1. Session finished? Pause cleanly right here!
+        if self._post_action == PostBattleAction.STOP or self._global_limit_reached():
+            self.session_completed = True
+            msg = self._log(self.format_summary("Session complete on NPC_LEVEL_SELECT"))
+            return SessionStepResult(should_pause=True, session_completed=True, log=msg)
+
+        # 2. Check if we need to exit to NPC_LIST to pick a different NPC
+        need_exit_to_list = False
+        if self._post_action == PostBattleAction.SWITCH_NPC:
+            need_exit_to_list = True
+        elif not self._confirmed_on_target_npc and self.current_npc_target is not None:
+            tgt = self.current_npc_target
+            if tgt.name and self._matches_target_name(menu_res.npc_name, tgt.name):
+                self._confirmed_on_target_npc = True
+                self._pending_start_npc = None
+                self._log(f"Confirmed already on target NPC '{menu_res.npc_name}'")
+            else:
+                need_exit_to_list = True
+
+        if need_exit_to_list:
+            if self._cooldown_ready(now_ms, self.config.back_cooldown_ms):
+                self._tap(btns=Btn.B, now_ms=now_ms, lock_ms=self.config.back_cooldown_ms)
+                return SessionStepResult(
+                    acted=True, log=self._log("NPC_LEVEL_SELECT -> press B to return to NPC_LIST")
+                )
+            return SessionStepResult()
+
+        # 3. Determine desired level vs max_unlocked_level (require valid readout 1..3)
+        if menu_res.max_unlocked_level not in (1, 2, 3):
+            return SessionStepResult()
+        cur_lv = menu_res.npc_level
+        max_lv = menu_res.max_unlocked_level
+        target_lv = self.current_target_level
+
+        if target_lv == 0:
+            desired_lv = cur_lv if cur_lv in (1, 2, 3) else 1
+            self._climbing_to_unlock = False
+        elif target_lv <= max_lv:
+            desired_lv = target_lv
+            self._climbing_to_unlock = False
+        else:
+            # Target level is currently LOCKED on this NPC!
+            pol = self.config.locked_level_policy
+            if pol == LockedLevelPolicy.CLIMB:
+                desired_lv = max_lv
+                self._climbing_to_unlock = True
+            elif pol == LockedLevelPolicy.CLAMP:
+                desired_lv = max_lv
+                self._climbing_to_unlock = False
+            else:  # LockedLevelPolicy.SKIP
+                self._log(
+                    f"Lv.{target_lv} locked (max unlocked Lv.{max_lv}) -> skipping per policy"
+                )
+                self._post_action = self._advance_schedule_after_stage()
+                if self._post_action == PostBattleAction.STOP:
+                    self.session_completed = True
+                    return SessionStepResult(
+                        should_pause=True,
+                        session_completed=True,
+                        log=self._log(self.format_summary("No remaining unlocked targets")),
+                    )
+                if self._post_action == PostBattleAction.SWITCH_NPC:
+                    if self._cooldown_ready(now_ms, self.config.back_cooldown_ms):
+                        self._tap(btns=Btn.B, now_ms=now_ms, lock_ms=self.config.back_cooldown_ms)
+                        return SessionStepResult(acted=True, log=self.last_log)
+                return SessionStepResult()
+
+        # 4. Closed-loop align level bar -> desired_lv -> DOWN to '开始对战!' -> A
+        if cur_lv in (1, 2, 3) and cur_lv != desired_lv:
+            if menu_res.level_focus != "level_bar":
+                if self._cooldown_ready(now_ms, self.config.dpad_cooldown_ms):
+                    self._tap(hat=Hat.UP, now_ms=now_ms)
+                    return SessionStepResult(
+                        acted=True,
+                        log=self._log("NPC_LEVEL_SELECT -> move UP to level bar"),
+                    )
+                return SessionStepResult()
+
+            if self._cooldown_ready(now_ms, self.config.dpad_cooldown_ms):
+                hat = Hat.RIGHT if desired_lv > cur_lv else Hat.LEFT
+                dir_txt = "RIGHT" if desired_lv > cur_lv else "LEFT"
+                self._tap(hat=hat, now_ms=now_ms)
+                return SessionStepResult(
+                    acted=True,
+                    log=self._log(
+                        f"NPC_LEVEL_SELECT -> Lv.{cur_lv} -> Lv.{desired_lv} ({dir_txt})"
+                    ),
+                )
+            return SessionStepResult()
+
+        # Level aligned -> move focus to '开始对战!' and press A
+        if menu_res.level_focus != "start_btn":
+            if self._cooldown_ready(now_ms, self.config.dpad_cooldown_ms):
+                self._tap(hat=Hat.DOWN, now_ms=now_ms)
+                return SessionStepResult(
+                    acted=True,
+                    log=self._log(
+                        f"NPC_LEVEL_SELECT -> Lv.{desired_lv} ready, move DOWN to '开始对战!'"
+                    ),
+                )
+            return SessionStepResult()
+
+        if self._cooldown_ready(now_ms, self.config.confirm_cooldown_ms):
+            self._tap(btns=Btn.A, now_ms=now_ms, lock_ms=self.config.confirm_cooldown_ms)
+            self._post_action = PostBattleAction.REMATCH
+            climb_tag = " [climbing]" if self._climbing_to_unlock else ""
+            return SessionStepResult(
+                acted=True,
+                log=self._log(
+                    f"NPC_LEVEL_SELECT -> start battle (Lv.{desired_lv}{climb_tag})"
+                ),
+            )
+        return SessionStepResult()
+
+    def _begin_list_step(
+        self, direction: str, sig: Optional[np.ndarray], now_ms: int
+    ) -> SessionStepResult:
+        hat = Hat.UP if direction == "UP" else Hat.DOWN
+        self._list_step_pending = True
+        self._list_step_dir = direction
+        self._list_step_ref_sig = sig.copy() if sig is not None else None
+        self._list_step_sent_ms = now_ms
+        self._list_step_retries = 0
+        self._tap(hat=hat, now_ms=now_ms)
+        return SessionStepResult(
+            acted=True, log=self._log(f"NPC_LIST [{self._list_nav_mode}] -> step {direction}")
+        )
+
+    def _enter_current_list_npc(
+        self, menu_res: MenuDetectionResult, now_ms: int
+    ) -> SessionStepResult:
+        if not self._cooldown_ready(now_ms, self.config.confirm_cooldown_ms):
+            return SessionStepResult()
+        self._tap(btns=Btn.A, now_ms=now_ms, lock_ms=self.config.confirm_cooldown_ms)
+        self._entering_npc_from_list = True
+        self._left_list_after_enter = False
+        self._enter_list_sent_ms = now_ms
+        self._confirmed_on_target_npc = True
+        self._pending_start_npc = None
+        self._want_next_sequential_npc = False
+        self._want_wrap_to_top = False
+        self._post_action = PostBattleAction.REMATCH
+        self._reset_list_nav()
+        who = menu_res.npc_name or (f"#{self._known_list_idx}" if self._known_list_idx else "current")
+        self._current_npc_name = menu_res.npc_name
+        return SessionStepResult(
+            acted=True, log=self._log(f"NPC_LIST -> enter opponent {who} (A)")
+        )
+
+    def _handle_bounced_unmet_npc(
+        self, menu_res: MenuDetectionResult, now_ms: int
+    ) -> SessionStepResult:
+        """Handle returning to NPC_LIST after pressing A (Dojo staff 'unmet/locked NPC' rejection)."""
+        who = menu_res.npc_name or (
+            f"#{self._known_list_idx}" if self._known_list_idx else "current NPC"
+        )
+        self._entering_npc_from_list = False
+        self._left_list_after_enter = False
+        self._reset_list_nav()
+
+        # 1. Explicit NPC target list: advance to next target (or loop/stop)
+        if self._npc_targets:
+            if self._npc_target_idx + 1 < len(self._npc_targets):
+                self._npc_target_idx += 1
+                self._level_idx = 0
+                self._confirmed_on_target_npc = False
+                self._log(
+                    f"NPC_LIST -> '{who}' is locked/unmet -> skipping to {self.current_npc_target.label}"
+                )
+                return SessionStepResult()
+            if self.config.npc_mode == NpcMode.AUTO_SWITCH and self.config.loop_npcs and len(self._npc_targets) > 1:
+                self._npc_target_idx = 0
+                self._level_idx = 0
+                self._confirmed_on_target_npc = False
+                self._log(
+                    f"NPC_LIST -> '{who}' is locked/unmet -> looping to {self.current_npc_target.label}"
+                )
+                return SessionStepResult()
+            self.session_completed = True
+            msg = self._log(f"Target NPC '{who}' is locked/unmet in Dojo -> PAUSED")
+            return SessionStepResult(should_pause=True, session_completed=True, log=msg)
+
+        # 2. Open-ended AUTO_SWITCH: immediately step DOWN past this unmet NPC!
+        if self.config.npc_mode == NpcMode.AUTO_SWITCH:
+            self._level_idx = 0
+            self._confirmed_on_target_npc = False
+            self._want_next_sequential_npc = True
+            self._list_nav_mode = "STEP_NEXT"
+            self._log(f"NPC_LIST -> '{who}' is locked/unmet -> skipping to next opponent")
+            return self._begin_list_step("DOWN", menu_res.list_panel_sig, now_ms)
+
+        # 3. Single FIXED/REMATCH target is unmet -> pause cleanly rather than looping forever
+        self.session_completed = True
+        msg = self._log(f"Selected NPC '{who}' is locked/unmet in Dojo -> PAUSED")
+        return SessionStepResult(should_pause=True, session_completed=True, log=msg)
+
+    def _step_npc_list(
+        self, menu_res: MenuDetectionResult, now_ms: int
+    ) -> SessionStepResult:
+        if menu_res.raw_screen != MenuScreen.NPC_LIST or menu_res.list_panel_sig is None:
+            return SessionStepResult()
+        self._post_battle_pending = False
+        self._result_enter_ms = None
+        if menu_res.stable_frames < 4:
+            return SessionStepResult()
+
+        if menu_res.npc_name:
+            self._current_npc_name = menu_res.npc_name
+
+        # 0. Check if we just pressed A to enter an NPC from NPC_LIST
+        if self._entering_npc_from_list:
+            if self._left_list_after_enter:
+                if not self._cooldown_ready(now_ms, self.config.dpad_cooldown_ms):
+                    return SessionStepResult()
+                # Left NPC_LIST (e.g. '员工' unmet-NPC dialog) and bounced right back!
+                return self._handle_bounced_unmet_npc(menu_res, now_ms)
+            # Still fading out of NPC_LIST after pressing A; retry only if A was dropped (>2.5s)
+            if self._elapsed_ms(now_ms, self._enter_list_sent_ms) < 2500:
+                return SessionStepResult()
+            self._entering_npc_from_list = False
+            self._left_list_after_enter = False
+
+        # 1. Session finished?
+        if self._post_action == PostBattleAction.STOP or self._global_limit_reached():
+            self.session_completed = True
+            msg = self._log(self.format_summary("Session complete on NPC_LIST"))
+            return SessionStepResult(should_pause=True, session_completed=True, log=msg)
+
+        # 2. Wait for an in-flight UP/DOWN step to confirm visually via right-panel diff
+        if self._list_step_pending:
+            diff = panel_signature_diff(menu_res.list_panel_sig, self._list_step_ref_sig)
+            if diff >= 2.0:
+                # Visually confirmed the list cursor moved!
+                if self._known_list_idx is not None:
+                    if self._list_step_dir == "DOWN":
+                        self._known_list_idx += 1
+                    elif self._list_step_dir == "UP":
+                        self._known_list_idx = max(1, self._known_list_idx - 1)
+                self._list_step_pending = False
+                self._list_settled_until_ms = now_ms + self.config.list_step_settle_ms
+                if self._list_nav_mode == "STEP_NEXT" and self._list_step_dir == "DOWN":
+                    # Single sequential step succeeded -> enter this next NPC after settle!
+                    self._want_next_sequential_npc = False
+                    self._list_nav_mode = "ENTER_READY"
+                return SessionStepResult()
+
+            if self._elapsed_ms(now_ms, self._list_step_sent_ms) < self.config.list_step_timeout_ms:
+                return SessionStepResult()
+
+            # No visual change within timeout -> retry once to rule out a dropped HID tap
+            if self._list_step_retries == 0:
+                self._list_step_retries = 1
+                self._list_step_sent_ms = now_ms
+                hat = Hat.UP if self._list_step_dir == "UP" else Hat.DOWN
+                self._tap(hat=hat, now_ms=now_ms)
+                return SessionStepResult(
+                    acted=True,
+                    log=self._log(f"NPC_LIST -> retry {self._list_step_dir} (boundary check)"),
+                )
+
+            # Confirmed boundary (TOP on UP, BOTTOM on DOWN)!
+            hit_dir = self._list_step_dir
+            self._list_step_pending = False
+            if hit_dir == "UP":
+                self._known_list_idx = 1
+                self._log("NPC_LIST -> confirmed TOP of list (#1)")
+                if self._want_wrap_to_top:
+                    self._want_wrap_to_top = False
+                    self._list_nav_mode = "ENTER_READY"
+                    return SessionStepResult()
+                # Transition from TO_TOP to actual target search
+                tgt = self.current_npc_target
+                if tgt is not None and tgt.index is not None:
+                    self._list_nav_mode = "TO_INDEX"
+                elif tgt is not None and tgt.name:
+                    self._list_nav_mode = "FIND_NAME"
+                else:
+                    self._list_nav_mode = "ENTER_READY"
+                return SessionStepResult()
+            else:
+                # Hit BOTTOM of list!
+                if self._list_nav_mode == "STEP_NEXT":
+                    if self.config.loop_npcs and not self._global_limit_reached():
+                        self._want_next_sequential_npc = False
+                        self._want_wrap_to_top = True
+                        self._list_nav_mode = "TO_TOP"
+                        self._log("NPC_LIST -> reached bottom, looping back to top (#1)")
+                        return SessionStepResult()
+                    self.session_completed = True
+                    msg = self._log(self.format_summary("Reached end of unlocked NPC list"))
+                    return SessionStepResult(should_pause=True, session_completed=True, log=msg)
+                elif self._list_nav_mode == "FIND_NAME":
+                    tgt = self.current_npc_target
+                    tlabel = tgt.label if tgt is not None else "?"
+                    self.session_completed = True
+                    msg = self._log(f"Target NPC '{tlabel}' not found before end of list -> PAUSED")
+                    return SessionStepResult(should_pause=True, session_completed=True, log=msg)
+                elif self._list_nav_mode == "TO_INDEX":
+                    # Clamp cleanly if user requested an index larger than total unlocked NPCs
+                    self._log("NPC_LIST -> reached bottom before target index, entering last NPC")
+                    self._list_nav_mode = "ENTER_READY"
+                    return SessionStepResult()
+                return SessionStepResult()
+
+        # Brief visual settle after a confirmed step so name template matches cleanly
+        if now_ms < self._list_settled_until_ms:
+            return SessionStepResult()
+
+        # 3. Choose navigation mode if none active yet
+        if not self._list_nav_mode:
+            if self._want_wrap_to_top:
+                self._list_nav_mode = "TO_TOP"
+            elif self._want_next_sequential_npc:
+                self._list_nav_mode = "STEP_NEXT"
+            elif self.current_npc_target is not None:
+                tgt = self.current_npc_target
+                if tgt.name:
+                    if self._matches_target_name(menu_res.npc_name, tgt.name):
+                        self._list_nav_mode = "ENTER_READY"
+                    else:
+                        self._list_nav_mode = "TO_TOP"
+                elif tgt.index is not None:
+                    if self._known_list_idx is None:
+                        self._list_nav_mode = "TO_TOP"
+                    else:
+                        self._list_nav_mode = "TO_INDEX"
+                else:
+                    self._list_nav_mode = "ENTER_READY"
+            else:
+                self._list_nav_mode = "ENTER_READY"
+
+        # 4. Execute active navigation mode
+        if self._list_nav_mode == "ENTER_READY":
+            # Fast-skip fully locked NPCs directly on NPC_LIST in open-ended AUTO_SWITCH + SKIP
+            if (
+                self.config.npc_mode == NpcMode.AUTO_SWITCH
+                and not self._npc_targets
+                and self.config.locked_level_policy == LockedLevelPolicy.SKIP
+                and menu_res.list_max_unlocked_level > 0
+                and all(lv > menu_res.list_max_unlocked_level for lv in self._levels if lv > 0)
+            ):
+                who = menu_res.npc_name or (
+                    f"#{self._known_list_idx}" if self._known_list_idx else "NPC"
+                )
+                self._log(
+                    f"NPC_LIST -> skipping {who} (max unlocked Lv.{menu_res.list_max_unlocked_level})"
+                )
+                self._list_nav_mode = "STEP_NEXT"
+                return self._begin_list_step("DOWN", menu_res.list_panel_sig, now_ms)
+            return self._enter_current_list_npc(menu_res, now_ms)
+
+        if self._list_nav_mode == "STEP_NEXT":
+            return self._begin_list_step("DOWN", menu_res.list_panel_sig, now_ms)
+
+        if self._list_nav_mode == "TO_TOP":
+            return self._begin_list_step("UP", menu_res.list_panel_sig, now_ms)
+
+        if self._list_nav_mode == "TO_INDEX":
+            tgt = self.current_npc_target
+            if tgt is None or tgt.index is None or self._known_list_idx is None:
+                self._list_nav_mode = "TO_TOP"
+                return SessionStepResult()
+            if self._known_list_idx == tgt.index:
+                return self._enter_current_list_npc(menu_res, now_ms)
+            direction = "DOWN" if tgt.index > self._known_list_idx else "UP"
+            return self._begin_list_step(direction, menu_res.list_panel_sig, now_ms)
+
+        if self._list_nav_mode == "FIND_NAME":
+            tgt = self.current_npc_target
+            if tgt is None or not tgt.name:
+                return self._enter_current_list_npc(menu_res, now_ms)
+            if self._matches_target_name(menu_res.npc_name, tgt.name):
+                return self._enter_current_list_npc(menu_res, now_ms)
+            return self._begin_list_step("DOWN", menu_res.list_panel_sig, now_ms)
+
+        return SessionStepResult()
+
+    def _step_deck_select(
+        self, menu_res: MenuDetectionResult, now_ms: int
+    ) -> SessionStepResult:
+        if menu_res.raw_screen != MenuScreen.DECK_SELECT:
+            return SessionStepResult()
+        self._post_battle_pending = False
+        self._result_enter_ms = None
+        if menu_res.stable_frames < 3:
+            return SessionStepResult()
+
+        target_deck = int(self.config.deck_slot)
+        if target_deck <= 0:
+            if self._cooldown_ready(now_ms, self.config.confirm_cooldown_ms):
+                self._tap(btns=Btn.A, now_ms=now_ms, lock_ms=self.config.confirm_cooldown_ms)
+                return SessionStepResult(
+                    acted=True, log=self._log("DECK_SELECT -> confirm current deck (A)")
+                )
+            return SessionStepResult()
+
+        clamped = max(1, min(32, target_deck))
+        target_page = (clamped - 1) // 16
+        target_slot = (clamped - 1) % 16
+        tgt_col = target_slot // 8
+        tgt_row = target_slot % 8
+
+        # 1. Align page (L / R)
+        if menu_res.deck_page in (0, 1) and menu_res.deck_page != target_page:
+            if self._cooldown_ready(now_ms, self.config.dpad_cooldown_ms):
+                btn = Btn.R if target_page > menu_res.deck_page else Btn.L
+                self._tap(btns=btn, now_ms=now_ms)
+                return SessionStepResult(
+                    acted=True,
+                    log=self._log(f"DECK_SELECT -> switch to page {target_page + 1}"),
+                )
+            return SessionStepResult()
+
+        # 2. Align 2x8 deck cursor visually
+        if 0 <= menu_res.deck_slot <= 15:
+            cur_col = menu_res.deck_slot // 8
+            cur_row = menu_res.deck_slot % 8
+            if cur_col != tgt_col:
+                if self._cooldown_ready(now_ms, self.config.dpad_cooldown_ms):
+                    hat = Hat.RIGHT if tgt_col > cur_col else Hat.LEFT
+                    self._tap(hat=hat, now_ms=now_ms)
+                    return SessionStepResult(
+                        acted=True,
+                        log=self._log(f"DECK_SELECT -> align col {cur_col}->{tgt_col}"),
+                    )
+                return SessionStepResult()
+            if cur_row != tgt_row:
+                if self._cooldown_ready(now_ms, self.config.dpad_cooldown_ms):
+                    hat = Hat.DOWN if tgt_row > cur_row else Hat.UP
+                    self._tap(hat=hat, now_ms=now_ms)
+                    return SessionStepResult(
+                        acted=True,
+                        log=self._log(f"DECK_SELECT -> align row {cur_row}->{tgt_row}"),
+                    )
+                return SessionStepResult()
+
+        # 3. Aligned (or cursor unknown fallback) -> confirm with A
+        if self._cooldown_ready(now_ms, self.config.confirm_cooldown_ms):
+            self._tap(btns=Btn.A, now_ms=now_ms, lock_ms=self.config.confirm_cooldown_ms)
+            return SessionStepResult(
+                acted=True, log=self._log(f"DECK_SELECT -> confirm Deck #{clamped} (A)")
+            )
+        return SessionStepResult()
+
+    # ------------------------------------------------------------------
+    # Public Main Loop Tick
+    # ------------------------------------------------------------------
+
+    def step(
+        self,
+        frame_bgr: np.ndarray,
+        packet: TableturfStatePacket,
+        menu_res: MenuDetectionResult,
+    ) -> SessionStepResult:
+        """Advance outer menu automation by one frame when outside active card play."""
+        if self.session_completed:
+            return SessionStepResult(should_pause=True, session_completed=True)
+
+        if packet.game_phase in (GamePhase.MULLIGAN, GamePhase.TURN_HAND, GamePhase.TURN_BOARD):
+            self.observe_battle(packet)
+            return SessionStepResult()
+
+        if not self._is_queue_empty():
+            return SessionStepResult()
+
+        now_ms = self._now_ms()
+        screen = menu_res.screen
+        if screen != self._last_screen_seen:
+            if self._last_screen_seen == MenuScreen.NPC_LIST and screen != MenuScreen.NPC_LIST:
+                self._reset_list_nav()
+                if self._entering_npc_from_list:
+                    self._left_list_after_enter = True
+            if self._last_screen_seen == MenuScreen.RESULT_SCORE and screen != MenuScreen.RESULT_SCORE:
+                self._result_enter_ms = None
+            self._last_screen_seen = screen
+
+        if screen == MenuScreen.RESULT_SCORE or packet.game_phase == GamePhase.RESULT_SKIP:
+            if packet.turn_left > 0:
+                self._result_enter_ms = None
+                return SessionStepResult()
+            return self._step_result_score(menu_res, now_ms)
+
+        if screen == MenuScreen.CONTINUE_DIALOG:
+            return self._step_continue_dialog(menu_res, now_ms)
+
+        if screen == MenuScreen.NPC_DIALOG:
+            return self._step_npc_dialog(menu_res, now_ms)
+
+        if screen == MenuScreen.NPC_LEVEL_SELECT:
+            return self._step_npc_level_select(menu_res, now_ms)
+
+        if screen == MenuScreen.NPC_LIST:
+            return self._step_npc_list(menu_res, now_ms)
+
+        if screen == MenuScreen.DECK_SELECT:
+            return self._step_deck_select(menu_res, now_ms)
+
+        if self._post_battle_pending or screen == MenuScreen.POST_BATTLE_PROMPT:
+            return self._step_post_battle_waiting(frame_bgr, menu_res, now_ms)
+
+        return SessionStepResult()
+
+    # ------------------------------------------------------------------
+    # HUD & Summary Reporting
+    # ------------------------------------------------------------------
+
+    def format_summary(self, prefix: str = "Session Summary") -> str:
+        s = self.stats
+        return (
+            f"{prefix}: battles={s.total_battles} "
+            f"(W={s.total_wins} L={s.total_losses} D={s.total_draws}), "
+            f"npcs_done={s.npcs_completed}"
+        )
+
+    @staticmethod
+    def _hud_ascii(text: str, fallback: str = "NPC") -> str:
+        """OpenCV cv2.putText only renders ASCII; sanitize non-ASCII names cleanly."""
+        if text.isascii():
+            return text
+        cleaned = "".join(ch for ch in text if 32 <= ord(ch) < 127).strip()
+        return cleaned if cleaned else fallback
+
+    def get_hud_status(self, menu_res: Optional[MenuDetectionResult] = None) -> Dict[str, Any]:
+        g_prog, s_prog = self.stats.progress_for(self.config.count_mode)
+        g_cap = self.config.max_battles
+        s_cap = self.config.effective_battles_per_stage()
+        unit = "W" if self.config.count_mode == CountMode.WINS else "B"
+
+        g_str = f"{unit}:{g_prog}/{g_cap}" if g_cap > 0 else f"{unit}:{g_prog}"
+        s_str = f"Stage:{s_prog}/{s_cap}" if s_cap > 0 else f"Stage:{s_prog}"
+
+        tgt = self.current_npc_target
+        if tgt is not None:
+            if tgt.index is not None:
+                tgt_npc = f"NPC#{tgt.index}"
+            else:
+                tgt_npc = self._hud_ascii(tgt.name, fallback="named-NPC")
+        elif self._known_list_idx is not None:
+            tgt_npc = f"NPC#{self._known_list_idx}"
+        elif self._current_npc_name:
+            tgt_npc = self._hud_ascii(self._current_npc_name, fallback="current")
+        else:
+            tgt_npc = "current"
+
+        tgt_lv = f"Lv.{self.current_target_level}" if self.current_target_level > 0 else "Lv.cur"
+        if self._climbing_to_unlock:
+            tgt_lv += "(climb)"
+
+        screen_str = "NONE"
+        if menu_res is not None:
+            sc = menu_res.screen
+            if sc == MenuScreen.NPC_LEVEL_SELECT:
+                screen_str = (
+                    f"NPC_LVL {menu_res.npc_level}/{menu_res.max_unlocked_level} "
+                    f"[{menu_res.level_focus}]"
+                )
+            elif sc == MenuScreen.CONTINUE_DIALOG:
+                screen_str = f"CONTINUE [{menu_res.continue_focus}]"
+            elif sc == MenuScreen.NPC_LIST:
+                idx_tag = f"#{self._known_list_idx}" if self._known_list_idx else "list"
+                screen_str = f"NPC_LIST [{idx_tag}]"
+            elif sc == MenuScreen.DECK_SELECT:
+                screen_str = f"DECK p{menu_res.deck_page + 1} s{menu_res.deck_slot + 1}"
+            elif sc == MenuScreen.RESULT_SCORE:
+                screen_str = f"RESULT {menu_res.match_outcome.name} rdy={int(menu_res.result_ready)}"
+            else:
+                screen_str = sc.name
+
+        log_ascii = self._hud_ascii(self.last_log, fallback="Menu action in progress...")
+        return {
+            "mode": self.config.npc_mode.value.upper(),
+            "completed": self.session_completed,
+            "progress": f"{g_str} {s_str} | W:{self.stats.total_wins} L:{self.stats.total_losses} D:{self.stats.total_draws}",
+            "target": f"Target: {tgt_npc} {tgt_lv} | Next: {self._post_action.value}",
+            "screen": screen_str,
+            "last_log": log_ascii if self.last_log else "Waiting for menu or match result...",
+        }

@@ -37,11 +37,21 @@ from vision.debug_overlay import render_debug_overlay
 from vision.hand_detector import HandDetectionResult, HandDetector
 from vision.map_detector import MapAutoDetector, discover_map_configs
 from vision.match_recorder import MatchAutoRecorder
+from vision.menu_detector import MenuDetector, MenuScreen, NpcTemplateLibrary
 from vision.phase_detector import PhaseDetector
 from vision.preview_tracker import (
     PreviewTracker,
     PreviewTrackResult,
     select_best_clean_reference,
+)
+from vision.session_automator import (
+    CountMode,
+    LockedLevelPolicy,
+    NpcMode,
+    SessionAutomator,
+    SessionConfig,
+    parse_levels,
+    parse_npc_spec,
 )
 from vision.transport import (
     FileRecorderSender,
@@ -277,6 +287,72 @@ def _build_sender(args: argparse.Namespace) -> PacketSender:
     return MultiSender(senders)
 
 
+def should_session_own_tick(
+    battle_phase: GamePhase,
+    menu_screen: MenuScreen,
+    fsm_is_idle: bool,
+    post_battle_pending: bool,
+) -> bool:
+    """Decide whether SessionAutomator owns the current tick instead of the C99 battle FSM.
+
+    Crucially returns False on transient in-match IDLE_OR_LOADING frames (e.g. card-lift or
+    turn-resolution animations) so an active battle FSM is NEVER reset mid-turn.
+    """
+    if battle_phase == GamePhase.RESULT_SKIP:
+        return True
+    if battle_phase == GamePhase.IDLE_OR_LOADING:
+        if menu_screen != MenuScreen.NONE:
+            return True
+        if fsm_is_idle and post_battle_pending:
+            return True
+    return False
+
+
+def build_session_config(
+    args: argparse.Namespace,
+    npc_library: Optional[NpcTemplateLibrary] = None,
+) -> SessionConfig:
+    """Resolve CLI arguments into a validated SessionConfig."""
+    levels = parse_levels(getattr(args, "levels", "") or "")
+    npc_list_targets = parse_npc_spec(getattr(args, "npc_list", "") or "", npc_library)
+    single_npc_targets = parse_npc_spec(getattr(args, "npc", "") or "", npc_library)
+
+    raw_mode = (getattr(args, "npc_mode", "") or "").strip().lower()
+    if raw_mode:
+        npc_mode = NpcMode(raw_mode)
+    else:
+        if npc_list_targets or getattr(args, "loop_npcs", False):
+            npc_mode = NpcMode.AUTO_SWITCH
+        elif single_npc_targets or len(levels) > 1:
+            npc_mode = NpcMode.FIXED
+        else:
+            npc_mode = NpcMode.REMATCH
+
+    start_npc = None
+    npc_targets = list(npc_list_targets)
+    if not npc_targets and single_npc_targets:
+        if npc_mode == NpcMode.AUTO_SWITCH and len(single_npc_targets) == 1:
+            # In open-ended AUTO_SWITCH, `--npc <X>` specifies where to start before stepping onward
+            start_npc = single_npc_targets[0]
+        else:
+            npc_targets = list(single_npc_targets)
+
+    return SessionConfig(
+        npc_mode=npc_mode,
+        max_battles=max(0, int(getattr(args, "max_battles", 0))),
+        battles_per_stage=max(0, int(getattr(args, "battles_per_stage", 0))),
+        count_mode=CountMode(getattr(args, "count_mode", "battles")),
+        start_npc=start_npc,
+        npc_targets=npc_targets,
+        levels=levels,
+        locked_level_policy=LockedLevelPolicy(getattr(args, "locked_level", "climb")),
+        loop_npcs=bool(getattr(args, "loop_npcs", False)),
+        deck_slot=max(0, min(32, int(getattr(args, "deck", 0)))),
+        btn_hold_ms=max(40, int(getattr(args, "hold_ms", 48))),
+        btn_release_ms=max(48, int(getattr(args, "release_ms", 56))),
+    )
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Tableturf PC Vision Extractor (V2-02)")
     parser.add_argument(
@@ -339,6 +415,72 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=600,
         help="FSM max PREVIEW_NONE wait before B-cancel retry (default: 600)",
     )
+    parser.add_argument(
+        "--npc-mode",
+        choices=["", "rematch", "fixed", "auto-switch"],
+        default="",
+        help="Outer menu automation mode: rematch, fixed (specified NPC/levels), or auto-switch (default: auto-inferred)",
+    )
+    parser.add_argument(
+        "--max-battles",
+        type=int,
+        default=0,
+        help="Total battle/win target across the session before auto-pausing (0 = unlimited)",
+    )
+    parser.add_argument(
+        "--battles-per-stage",
+        type=int,
+        default=0,
+        help="Battles/wins per (NPC, Level) stage before switching level/NPC (0 = auto: 1 in battles / 3 in wins for multi-stage)",
+    )
+    parser.add_argument(
+        "--count-mode",
+        choices=["battles", "wins"],
+        default="battles",
+        help="Count total completed battles or only wins for --max-battles / --battles-per-stage (default: battles)",
+    )
+    parser.add_argument(
+        "--npc",
+        default="",
+        help="Target NPC by 1-based index (e.g. 3) or name (e.g. 独当一面水母); in auto-switch mode sets the starting NPC",
+    )
+    parser.add_argument(
+        "--npc-list",
+        default="",
+        help="Comma-separated NPC indices/ranges/names for auto-switch (e.g. 1,3,7 or 1-5 or 新手水母,独当一面水母)",
+    )
+    parser.add_argument(
+        "--levels",
+        default="",
+        help="Difficulty levels to play per NPC (e.g. 3, 1,2,3, or 1-3; omit or 0 = keep current level)",
+    )
+    parser.add_argument(
+        "--locked-level",
+        choices=["climb", "clamp", "skip"],
+        default="climb",
+        help="Policy when target level is still locked on an NPC: climb (unlock via wins), clamp, or skip (default: climb)",
+    )
+    parser.add_argument(
+        "--loop-npcs",
+        action="store_true",
+        help="Wrap back to the first NPC in auto-switch mode until --max-battles is reached",
+    )
+    parser.add_argument(
+        "--deck",
+        type=int,
+        default=0,
+        help="Target deck slot 1..32 on deck select screen (0 = keep currently highlighted deck)",
+    )
+    parser.add_argument(
+        "--no-menu-auto",
+        action="store_true",
+        help="Disable outer menu/session automation and use battle-only C99 FSM",
+    )
+    parser.add_argument(
+        "--npc-templates",
+        default="",
+        help="Path to npc_templates.json for NPC name recognition (default: platform/pc/configs/npc_templates.json)",
+    )
     parser.add_argument("--fps-limit", type=float, default=30.0, help="Max processing rate in Hz")
     args = parser.parse_args(argv)
 
@@ -378,9 +520,20 @@ def main(argv: Optional[List[str]] = None) -> int:
             ai_weights = ai_bridge.get_default_weights()
         print(f"Loaded C99 core library: {ai_bridge.lib_path}")
 
+    npc_tmpl_path = (
+        Path(args.npc_templates)
+        if args.npc_templates
+        else (_PC_DIR / "configs" / "npc_templates.json")
+    )
+    npc_library = NpcTemplateLibrary.load(npc_tmpl_path)
+    menu_detector = MenuDetector(debounce_frames=3, npc_library=npc_library)
+    if npc_library.entries:
+        print(f"[Menu] Loaded {len(npc_library.entries)} NPC name template(s) from {npc_tmpl_path}")
+
     hid_gamepad = None
     hid_adapter = None
     auto_fsm = None
+    session_automator: Optional[SessionAutomator] = None
     auto_enabled = False
     if args.hid_port:
         from hid_serial import Btn, Hat, SerialHidFsmAdapter, SerialHidGamepad, UsbState
@@ -415,6 +568,30 @@ def main(argv: Optional[List[str]] = None) -> int:
             weights=ai_weights,
             timing=fsm_timing,
         )
+        if not args.no_menu_auto:
+            session_cfg = build_session_config(args, npc_library=npc_library)
+            session_automator = SessionAutomator(
+                session_cfg,
+                push_btn=hid_adapter.push_btn,
+                is_queue_empty=hid_adapter.is_queue_empty,
+                clear_queue=hid_adapter.clear_queue,
+                get_tick_ms=hid_adapter.get_tick_ms,
+                on_log=lambda msg: print(f"[SESSION {datetime.now().strftime('%H:%M:%S')}] {msg}"),
+            )
+            tgt_desc = (
+                ",".join(t.label for t in session_cfg.npc_targets)
+                if session_cfg.npc_targets
+                else (session_cfg.start_npc.label + "->" if session_cfg.start_npc else "current")
+            )
+            lv_desc = ",".join(f"Lv.{lv}" if lv > 0 else "cur" for lv in session_cfg.levels)
+            print(
+                f"[SESSION] Menu automation READY (mode={session_cfg.npc_mode.value}, "
+                f"npcs={tgt_desc}, levels={lv_desc}, "
+                f"max={session_cfg.max_battles or 'inf'} {session_cfg.count_mode.value}, "
+                f"per_stage={session_cfg.effective_battles_per_stage() or 'inf'}, "
+                f"locked={session_cfg.locked_level_policy.value}, deck={session_cfg.deck_slot or 'cur'})"
+            )
+
         auto_enabled = bool(args.auto)
         if not args.debug and not auto_enabled:
             print("[AUTO] Headless mode without --auto: enabling autopilot automatically.")
@@ -497,11 +674,23 @@ def main(argv: Optional[List[str]] = None) -> int:
                         else:
                             print(f"[AutoMap] Detected map -> {config.map_name}")
                 res = extractor.process_frame(frame)
+                menu_img = menu_detector.detect_once(frame, battle_phase=res.packet.game_phase)
                 sender.send_packet(res.packet)
+                menu_part = ""
+                if menu_img.screen != MenuScreen.NONE:
+                    menu_part = (
+                        f" menu={menu_img.screen.name}"
+                        + (f" npc={menu_img.npc_name}" if menu_img.npc_name else "")
+                        + (
+                            f" lv={menu_img.npc_level}/{menu_img.max_unlocked_level}({menu_img.level_focus})"
+                            if menu_img.screen == MenuScreen.NPC_LEVEL_SELECT
+                            else ""
+                        )
+                    )
                 print(
                     f"map={config.map_name} phase={res.packet.game_phase.name} turn={res.packet.turn_left} "
                     f"sp={res.packet.my_sp} cur={res.packet.cursor_slot} "
-                    f"prv=({res.packet.preview_row},{res.packet.preview_col})"
+                    f"prv=({res.packet.preview_row},{res.packet.preview_col}){menu_part}"
                 )
                 if args.debug:
                     ai_moves = _compute_ai_moves(res.packet)
@@ -654,32 +843,71 @@ def main(argv: Optional[List[str]] = None) -> int:
                         last_ai_sp = cur_sp
                         last_ai_special_sig = cur_special_sig
 
-                # Advance C99 visual closed-loop FSM -> STM32 HORI HID when autopilot is ON
+                # Detect out-of-battle Dojo / post-battle menu screens (~0.1 ms in battle)
+                menu_res = menu_detector.update(
+                    frame, battle_phase=cur_phase, turn_left=res.packet.turn_left
+                )
+
+                # Advance C99 battle FSM + outer menu SessionAutomator -> STM32 HORI HID
                 fsm_hud = None
+                session_hud = None
+                headless_finished = False
                 if auto_fsm is not None and hid_adapter is not None:
                     hid_adapter.periodic_heartbeat(1.0)
                     if auto_enabled and hid_adapter.last_usb_state == UsbState.READY:
-                        cur_fsm_state = auto_fsm.state
-                        can_step = True
-                        if cur_fsm_state == CtrlState.IDLE:
-                            if cur_phase == GamePhase.TURN_HAND:
-                                # Wait briefly (up to 22 frames ~0.7s) if a stacked new special tile
-                                # is actively confirming so FSM never targets an unlatched ENEMY_SPECIAL!
-                                waiting_special = (
-                                    res.board_result.pending_special_latch
-                                    and hand_settle_frames < 22
+                        session_owns_tick = (
+                            session_automator is not None
+                            and should_session_own_tick(
+                                battle_phase=cur_phase,
+                                menu_screen=menu_res.screen,
+                                fsm_is_idle=(auto_fsm.state == CtrlState.IDLE),
+                                post_battle_pending=session_automator.is_post_battle_pending,
+                            )
+                        )
+
+                        if not session_owns_tick:
+                            if session_automator is not None and cur_phase in (
+                                GamePhase.MULLIGAN,
+                                GamePhase.TURN_HAND,
+                                GamePhase.TURN_BOARD,
+                            ):
+                                session_automator.observe_battle(res.packet)
+                            cur_fsm_state = auto_fsm.state
+                            can_step = True
+                            if cur_fsm_state == CtrlState.IDLE:
+                                if cur_phase == GamePhase.TURN_HAND:
+                                    # Wait briefly (up to 22 frames ~0.7s) if a stacked new special tile
+                                    # is actively confirming so FSM never targets an unlatched ENEMY_SPECIAL!
+                                    waiting_special = (
+                                        res.board_result.pending_special_latch
+                                        and hand_settle_frames < 22
+                                    )
+                                    can_step = (
+                                        res.hand_result.latched
+                                        and hand_settle_frames >= 5
+                                        and (not waiting_special)
+                                        and (not res.map_switched)
+                                        and res.packet.cursor_slot != CURSOR_UNKNOWN
+                                    )
+                                elif cur_phase == GamePhase.MULLIGAN:
+                                    can_step = mulligan_settle_frames >= 5
+                            if can_step:
+                                auto_fsm.step(res.packet)
+                        else:
+                            # Outside active card play (RESULT_SKIP / confirmed menu / post-battle wait):
+                            # let SessionAutomator handle result, continue/cancel, level, NPC, deck menus.
+                            if auto_fsm.state != CtrlState.IDLE:
+                                auto_fsm.reset()
+                            sres = session_automator.step(frame, res.packet, menu_res)
+                            if sres.should_pause:
+                                auto_enabled = False
+                                auto_fsm.reset()
+                                print(
+                                    f"[SESSION] Auto-paused: "
+                                    f"{sres.log or session_automator.format_summary()}"
                                 )
-                                can_step = (
-                                    res.hand_result.latched
-                                    and hand_settle_frames >= 5
-                                    and (not waiting_special)
-                                    and (not res.map_switched)
-                                    and res.packet.cursor_slot != CURSOR_UNKNOWN
-                                )
-                            elif cur_phase == GamePhase.MULLIGAN:
-                                can_step = mulligan_settle_frames >= 5
-                        if can_step:
-                            auto_fsm.step(res.packet)
+                                if not args.debug:
+                                    headless_finished = True
 
                     cur_fsm_state = auto_fsm.state
                     adec = auto_fsm.active_decision
@@ -702,6 +930,28 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "sent": hid_adapter.total_pushed,
                         "target": tgt_str,
                         "last_log": auto_fsm.last_log or "[SPACE]=auto [l]=L+R+A [a/b/x/y]=btn [s]=save [c]=clear",
+                    }
+                    if session_automator is not None:
+                        session_hud = session_automator.get_hud_status(menu_res)
+                elif args.debug and menu_res.screen != MenuScreen.NONE:
+                    # Show live detected menu screen in debug-only mode (no --hid-port)
+                    session_hud = {
+                        "mode": "MONITOR",
+                        "completed": False,
+                        "progress": f"NPC: {menu_res.npc_name if menu_res.npc_name.isascii() else 'detected'}",
+                        "target": (
+                            f"Lv.{menu_res.npc_level}/{menu_res.max_unlocked_level} [{menu_res.level_focus}]"
+                            if menu_res.screen == MenuScreen.NPC_LEVEL_SELECT
+                            else f"Continue:[{menu_res.continue_focus}]"
+                            if menu_res.screen == MenuScreen.CONTINUE_DIALOG
+                            else f"Deck: p{menu_res.deck_page+1} s{menu_res.deck_slot+1}"
+                            if menu_res.screen == MenuScreen.DECK_SELECT
+                            else f"Outcome: {menu_res.match_outcome.name} rdy={int(menu_res.result_ready)}"
+                            if menu_res.screen == MenuScreen.RESULT_SCORE
+                            else "Menu detected"
+                        ),
+                        "screen": menu_res.screen.name,
+                        "last_log": "Pass --hid-port COM6 to enable menu automation",
                     }
 
                 dt = t0 - prev_t
@@ -730,6 +980,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         ai_moves=cached_ai_moves,
                         fsm_status=fsm_hud,
                         rec_status=rec_hud,
+                        session_status=session_hud,
                     )
 
                 if match_recorder is not None:
@@ -753,9 +1004,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                         auto_enabled = not auto_enabled
                         if not auto_enabled:
                             auto_fsm.reset()
+                            if session_automator is not None:
+                                session_automator.reset()
                             print("[AUTO] PAUSED (FSM reset & STM32 button queue cleared)")
                         else:
-                            print("[AUTO] ENABLED (C99 closed-loop autopilot running)")
+                            if session_automator is not None and session_automator.session_completed:
+                                session_automator.reset_session()
+                                print("[SESSION] Reset completed session counters for a fresh run")
+                            print("[AUTO] ENABLED (C99 closed-loop autopilot + menu automation running)")
                     elif key == ord("l") and hid_adapter is not None:
                         hid_adapter.pair_lr(confirm_a=True)
                         print("[HID] Sent L+R + auto-confirm A sequence to Switch")
@@ -785,7 +1041,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                         print("[HID] Manual tap: RIGHT")
                     elif key == ord("c") and auto_fsm is not None:
                         auto_fsm.reset()
-                        print("[AUTO] Emergency cleared STM32 queue & reset FSM -> IDLE")
+                        if session_automator is not None:
+                            session_automator.reset()
+                        print("[AUTO] Emergency cleared STM32 queue & reset FSM + menu state -> IDLE")
                     elif key == ord("s") and match_recorder is not None:
                         saved_path = match_recorder.save_current_match()
                         if saved_path is not None:
@@ -828,6 +1086,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                             print(f"Weight reload failed: {exc}", file=sys.stderr)
                     elif key in (27, ord("q")) or cv2.getWindowProperty(win_name, cv2.WND_PROP_VISIBLE) < 1:
                         break
+
+                if headless_finished:
+                    break
 
                 elapsed = time.perf_counter() - t0
                 if min_period > elapsed:
