@@ -7,6 +7,7 @@
 #define TABLETURF_AI_H
 
 #include "tableturf_types.h"
+#include "tableturf_nnue.h"
 
 #ifdef __cplusplus
 extern "C" {

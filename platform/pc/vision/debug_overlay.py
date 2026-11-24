@@ -185,11 +185,14 @@ def render_debug_overlay(
             bd = mv.breakdown
             mob_val = getattr(bd, "mobility_score", 0)
             adv_val = getattr(bd, "adversarial_score", 0)
+            nn_val = getattr(bd, "nnue_score", 0)
             extra = ""
             if mob_val != 0:
                 extra += f" mob={mob_val}"
             if adv_val != 0:
                 extra += f" adv={adv_val}"
+            if nn_val != 0:
+                extra += f" nn={nn_val}"
             sub = (
                 f"   area={bd.area_score} terr={bd.territory_score} fr={bd.frontier_score} "
                 f"sp+={bd.sp_gain_score} eSP=-{bd.enemy_sp_penalty} p2={bd.ply2_score}{extra}"

@@ -146,7 +146,8 @@ const AI_WeightsConfig_t g_default_ai_weights = {
             .w_big_card        = 135,
             .w_mobility        = 16,
             .w_adversarial     = 40,
-            .p_sp_waste        = 450
+            .p_sp_waste        = 450,
+            .w_nnue            = 0
         },
         /* Stage 1: Mid game (turns 8..3) — finish wall, farm safe SP, clean high-value SP breaches */
         {
@@ -167,7 +168,8 @@ const AI_WeightsConfig_t g_default_ai_weights = {
             .w_big_card        = 65,
             .w_mobility        = 43,
             .w_adversarial     = 34,
-            .p_sp_waste        = 450
+            .p_sp_waste        = 450,
+            .w_nnue            = 0
         },
         /* Stage 2: Late game (turns 2..1) — save single nuke for Turn 1 (p_sp=294 on T2, 0 on T1) */
         {
@@ -188,7 +190,8 @@ const AI_WeightsConfig_t g_default_ai_weights = {
             .w_big_card        = 0,
             .w_mobility        = 30,
             .w_adversarial     = 42,
-            .p_sp_waste        = 103
+            .p_sp_waste        = 103,
+            .w_nnue            = 0
         }
     },
     .ply2_discount_pct        = 40,
@@ -1267,6 +1270,7 @@ static int32_t tt_evaluate_move_inplace(
             out_bd->ply2_score = 0;
             out_bd->mobility_score = 0;
             out_bd->adversarial_score = 0;
+            out_bd->nnue_score = 0;
         }
         return total;
     }
@@ -1467,21 +1471,22 @@ static uint8_t tt_estimate_sp_after_move(
                : 30u;
 }
 
-static int32_t tt_count_legal_normal_capped(
+static int32_t tt_count_legal_capped(
     const uint8_t *board,
     int32_t slot,
-    int32_t my_min_r,
-    int32_t my_max_r,
-    int32_t my_min_c,
-    int32_t my_max_c,
+    int32_t anchor_min_r,
+    int32_t anchor_max_r,
+    int32_t anchor_min_c,
+    int32_t anchor_max_c,
+    bool use_sp,
     int32_t cap
 ) {
     int32_t found = 0;
     int32_t rot;
-    int32_t terr_min_r = my_min_r - 1;
-    int32_t terr_max_r = my_max_r + 1;
-    int32_t terr_min_c = my_min_c - 1;
-    int32_t terr_max_c = my_max_c + 1;
+    int32_t terr_min_r = anchor_min_r - 1;
+    int32_t terr_max_r = anchor_max_r + 1;
+    int32_t terr_min_c = anchor_min_c - 1;
+    int32_t terr_max_c = anchor_max_c + 1;
 
     for (rot = 0; rot < 4; ++rot) {
         const CardCellList_t *list = &s_rot_cells[slot][rot];
@@ -1497,7 +1502,7 @@ static int32_t tt_count_legal_normal_capped(
 
         for (r0 = r0_min; r0 <= r0_max; ++r0) {
             for (c0 = c0_min; c0 <= c0_max; ++c0) {
-                if (tt_is_valid_placement_fast(board, list, r0, c0, false)) {
+                if (tt_is_valid_placement_fast(board, list, r0, c0, use_sp)) {
                     found++;
                     if (found >= cap) {
                         return found;
@@ -1556,8 +1561,8 @@ static int32_t tt_eval_candidate_mobility(
             sp_after >= state->hand[os].sp_cost) {
             continue;
         }
-        after_nm = tt_count_legal_normal_capped(
-            board_after, os, cand_min_r, cand_max_r, cand_min_c, cand_max_c, 4
+        after_nm = tt_count_legal_capped(
+            board_after, os, cand_min_r, cand_max_r, cand_min_c, cand_max_c, false, 4
         );
         sp_cushion = (state->hand[os].sp_cost > 0u && sp_after >= state->hand[os].sp_cost) ? 2 : 1;
         if (after_nm == 0) {
@@ -2278,11 +2283,499 @@ static void tt_apply_simultaneous_moves(
     *out_en_wiped_my = wiped;
 }
 
+static inline int16_t tt_nnue_clamp_i16(int32_t v, int32_t lo, int32_t hi) {
+    if (v < lo) return (int16_t)lo;
+    if (v > hi) return (int16_t)hi;
+    return (int16_t)v;
+}
+
+static void tt_nnue_extract_features_internal(
+    const uint8_t *board,
+    const uint8_t *dist_my,
+    const uint8_t *dist_en,
+    const TableturfStatePacket_t *state,
+    uint8_t turn_left,
+    uint8_t my_sp,
+    uint8_t enemy_sp,
+    uint32_t used_hand_mask,
+    int16_t out[TT_NNUE_INPUT_DIM]
+) {
+    int32_t r, c;
+    int32_t playable = 0;
+    int32_t b_min_r = TT_BOARD_MAX_SIZE, b_max_r = -1;
+    int32_t b_min_c = TT_BOARD_MAX_SIZE, b_max_c = -1;
+    int32_t my_tiles = 0, en_tiles = 0, empty_tiles = 0;
+    int32_t my_sp_tiles = 0, en_sp_tiles = 0;
+    int32_t my_min_r = TT_BOARD_MAX_SIZE, my_max_r = -1, my_min_c = TT_BOARD_MAX_SIZE, my_max_c = -1;
+    int32_t sp_min_r = TT_BOARD_MAX_SIZE, sp_max_r = -1, sp_min_c = TT_BOARD_MAX_SIZE, sp_max_c = -1;
+    bool has_my_tile = false, has_my_sp = false;
+    bool has_contested = false;
+
+    int32_t my_excl = 0, en_excl = 0;
+    int32_t contested_my_deep = 0, contested_my_shallow = 0, contested_tie = 0;
+    int32_t contested_en_shallow = 0, contested_en_deep = 0;
+    int32_t my_frontier_d1 = 0, en_frontier_d1 = 0, clash_d1_d1 = 0;
+    int32_t min_front_dist = 10;
+
+    int32_t my_open_2x2 = 0, en_open_2x2 = 0, my_frontier_2x2 = 0;
+    int32_t my_open_3x3 = 0, en_open_3x3 = 0;
+    int32_t my_dead_1 = 0, my_dead_2 = 0, my_narrow_empty = 0, en_dead = 0;
+
+    int32_t my_unact_sp = 0, my_sp_near7 = 0, my_sp_near56 = 0;
+    int32_t en_unact_sp = 0, en_sp_near7 = 0, en_sp_near56 = 0;
+    int32_t my_max_strike_5x5 = 0, my_total_strike = 0;
+    int32_t en_max_strike_5x5 = 0, en_total_strike = 0;
+    int32_t my_sp_shield_cnt = 0;
+
+    int32_t eff_t = (turn_left > 0u) ? (int32_t)turn_left : 12;
+    int32_t cap = eff_t * TT_EXCL_CELLS_PER_TURN;
+
+    int32_t valid_cnt = 0, sum_cells = 0, max_cells = 0, min_cells = 999;
+    int32_t big_cnt = 0, small_cnt = 0, playable_sp_cnt = 0;
+    int32_t best_sp_cells = 0, next_sp_cells = 0, max_sp_cost = 0;
+    int32_t bricked_cnt = 0, bricked_sum_cells = 0, endangered_cnt = 0, playable_any_cnt = 0;
+    int32_t s, dr, dc, d;
+
+    memset(out, 0, sizeof(int16_t) * TT_NNUE_INPUT_DIM);
+
+    /* 1. Single pass over board for tile counts, Voronoi histogram, 1/2-holes & 5x5 SP exposure */
+    for (r = 0; r < TT_BOARD_MAX_SIZE; ++r) {
+        for (c = 0; c < TT_BOARD_MAX_SIZE; ++c) {
+            int32_t idx = TT_B_IDX(r, c);
+            uint8_t cell = board[idx];
+            if (cell == (uint8_t)CELL_WALL) {
+                continue;
+            }
+            playable++;
+            if (r < b_min_r) b_min_r = r;
+            if (r > b_max_r) b_max_r = r;
+            if (c < b_min_c) b_min_c = c;
+            if (c > b_max_c) b_max_c = c;
+
+            if (cell == (uint8_t)CELL_MY_NORMAL || cell == (uint8_t)CELL_MY_SPECIAL) {
+                my_tiles++;
+                has_my_tile = true;
+                if (r < my_min_r) my_min_r = r;
+                if (r > my_max_r) my_max_r = r;
+                if (c < my_min_c) my_min_c = c;
+                if (c > my_max_c) my_max_c = c;
+
+                if (cell == (uint8_t)CELL_MY_SPECIAL) {
+                    uint8_t filled = tt_count_filled_8nb(board, r, c);
+                    int32_t en_in_5x5 = 0;
+                    bool has_en_adj2 = false;
+                    my_sp_tiles++;
+                    has_my_sp = true;
+                    if (r < sp_min_r) sp_min_r = r;
+                    if (r > sp_max_r) sp_max_r = r;
+                    if (c < sp_min_c) sp_min_c = c;
+                    if (c > sp_max_c) sp_max_c = c;
+
+                    if (filled < 8u) {
+                        my_unact_sp++;
+                        if (filled == 7u) {
+                            my_sp_near7++;
+                        } else if (filled >= 5u) {
+                            my_sp_near56++;
+                        }
+                    }
+                    for (dr = -2; dr <= 2; ++dr) {
+                        int32_t nr = r + dr;
+                        if (nr < 0 || nr >= TT_BOARD_MAX_SIZE) continue;
+                        for (dc = -2; dc <= 2; ++dc) {
+                            int32_t nc = c + dc;
+                            uint8_t nb;
+                            if (nc < 0 || nc >= TT_BOARD_MAX_SIZE) continue;
+                            nb = board[TT_B_IDX(nr, nc)];
+                            if (nb == (uint8_t)CELL_ENEMY_NORMAL) {
+                                en_in_5x5++;
+                                has_en_adj2 = true;
+                            } else if (nb == (uint8_t)CELL_ENEMY_SPECIAL) {
+                                has_en_adj2 = true;
+                            }
+                        }
+                    }
+                    if (en_in_5x5 > my_max_strike_5x5) {
+                        my_max_strike_5x5 = en_in_5x5;
+                    }
+                    if (has_en_adj2) {
+                        my_sp_shield_cnt++;
+                    }
+                } else {
+                    bool exposed = false;
+                    for (dr = -2; dr <= 2 && !exposed; ++dr) {
+                        int32_t nr = r + dr;
+                        if (nr < 0 || nr >= TT_BOARD_MAX_SIZE) continue;
+                        for (dc = -2; dc <= 2; ++dc) {
+                            int32_t nc = c + dc;
+                            if (nc >= 0 && nc < TT_BOARD_MAX_SIZE &&
+                                board[TT_B_IDX(nr, nc)] == (uint8_t)CELL_ENEMY_SPECIAL) {
+                                exposed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (exposed) {
+                        en_total_strike++;
+                    }
+                }
+            } else if (cell == (uint8_t)CELL_ENEMY_NORMAL || cell == (uint8_t)CELL_ENEMY_SPECIAL) {
+                en_tiles++;
+                if (cell == (uint8_t)CELL_ENEMY_SPECIAL) {
+                    uint8_t filled = tt_count_filled_8nb(board, r, c);
+                    int32_t my_in_5x5 = 0;
+                    en_sp_tiles++;
+                    if (filled < 8u) {
+                        en_unact_sp++;
+                        if (filled == 7u) {
+                            en_sp_near7++;
+                        } else if (filled >= 5u) {
+                            en_sp_near56++;
+                        }
+                    }
+                    for (dr = -2; dr <= 2; ++dr) {
+                        int32_t nr = r + dr;
+                        if (nr < 0 || nr >= TT_BOARD_MAX_SIZE) continue;
+                        for (dc = -2; dc <= 2; ++dc) {
+                            int32_t nc = c + dc;
+                            if (nc >= 0 && nc < TT_BOARD_MAX_SIZE &&
+                                board[TT_B_IDX(nr, nc)] == (uint8_t)CELL_MY_NORMAL) {
+                                my_in_5x5++;
+                            }
+                        }
+                    }
+                    if (my_in_5x5 > en_max_strike_5x5) {
+                        en_max_strike_5x5 = my_in_5x5;
+                    }
+                } else {
+                    bool exposed = false;
+                    for (dr = -2; dr <= 2 && !exposed; ++dr) {
+                        int32_t nr = r + dr;
+                        if (nr < 0 || nr >= TT_BOARD_MAX_SIZE) continue;
+                        for (dc = -2; dc <= 2; ++dc) {
+                            int32_t nc = c + dc;
+                            if (nc >= 0 && nc < TT_BOARD_MAX_SIZE &&
+                                board[TT_B_IDX(nr, nc)] == (uint8_t)CELL_MY_SPECIAL) {
+                                exposed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (exposed) {
+                        my_total_strike++;
+                    }
+                }
+            } else if (cell == (uint8_t)CELL_EMPTY) {
+                uint8_t dm = dist_my[idx];
+                uint8_t de = dist_en[idx];
+                bool in_my_half = (dm != 0xFFu && (de == 0xFFu || dm <= de));
+                bool in_en_half = (de != 0xFFu && (dm == 0xFFu || de <= dm));
+                int32_t empty_8nb = 0, empty_4nb = 0;
+                int32_t pair_r = -1, pair_c = -1;
+
+                empty_tiles++;
+                if (dm == 1u) {
+                    my_frontier_d1++;
+                    if (de != 0xFFu && (int32_t)de < min_front_dist) {
+                        min_front_dist = (int32_t)de;
+                    }
+                }
+                if (de == 1u) {
+                    en_frontier_d1++;
+                }
+                if (dm == 1u && de == 1u) {
+                    clash_d1_d1++;
+                }
+
+                if (dm != 0xFFu && de == 0xFFu) {
+                    my_excl++;
+                } else if (de != 0xFFu && dm == 0xFFu) {
+                    en_excl++;
+                } else if (dm != 0xFFu && de != 0xFFu) {
+                    int32_t diff = (int32_t)de - (int32_t)dm;
+                    has_contested = true;
+                    if (diff >= 2) {
+                        contested_my_deep++;
+                    } else if (diff == 1) {
+                        contested_my_shallow++;
+                    } else if (diff == 0) {
+                        contested_tie++;
+                    } else if (diff == -1) {
+                        contested_en_shallow++;
+                    } else {
+                        contested_en_deep++;
+                    }
+                }
+
+                for (d = 0; d < 8; ++d) {
+                    int32_t nr = r + s_dr8[d];
+                    int32_t nc = c + s_dc8[d];
+                    if (tt_in_bounds(nr, nc) && board[TT_B_IDX(nr, nc)] == (uint8_t)CELL_EMPTY) {
+                        empty_8nb++;
+                        pair_r = nr;
+                        pair_c = nc;
+                    }
+                }
+                for (d = 0; d < 4; ++d) {
+                    int32_t nr = r + s_dr4[d];
+                    int32_t nc = c + s_dc4[d];
+                    if (tt_in_bounds(nr, nc) && board[TT_B_IDX(nr, nc)] == (uint8_t)CELL_EMPTY) {
+                        empty_4nb++;
+                    }
+                }
+                if (in_my_half && empty_4nb <= 1) {
+                    my_narrow_empty++;
+                }
+                if (empty_8nb == 0) {
+                    if (in_my_half) {
+                        my_dead_1++;
+                    } else if (in_en_half) {
+                        en_dead++;
+                    }
+                } else if (empty_8nb == 1 && ((r < pair_r) || (r == pair_r && c < pair_c))) {
+                    int32_t pair_empty_8 = 0;
+                    for (d = 0; d < 8; ++d) {
+                        int32_t mr = pair_r + s_dr8[d];
+                        int32_t mc = pair_c + s_dc8[d];
+                        if (tt_in_bounds(mr, mc) && board[TT_B_IDX(mr, mc)] == (uint8_t)CELL_EMPTY) {
+                            pair_empty_8++;
+                            if (pair_empty_8 > 1) break;
+                        }
+                    }
+                    if (pair_empty_8 == 1) {
+                        uint8_t pdm = dist_my[TT_B_IDX(pair_r, pair_c)];
+                        uint8_t pde = dist_en[TT_B_IDX(pair_r, pair_c)];
+                        if (dm != 0xFFu || de != 0xFFu || pdm != 0xFFu || pde != 0xFFu) {
+                            int32_t dms = ((dm == 0xFFu) ? 1000 : (int32_t)dm) +
+                                          ((pdm == 0xFFu) ? 1000 : (int32_t)pdm);
+                            int32_t des = ((de == 0xFFu) ? 1000 : (int32_t)de) +
+                                          ((pde == 0xFFu) ? 1000 : (int32_t)pde);
+                            if (dms <= des) {
+                                my_dead_2++;
+                            } else {
+                                en_dead++;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* 2. Spatial 2x2 and 3x3 pocket counts inside active board bbox */
+    if (b_max_r >= b_min_r + 1 && b_max_c >= b_min_c + 1) {
+        int32_t r_end2 = b_max_r - 1;
+        int32_t c_end2 = b_max_c - 1;
+        for (r = b_min_r; r <= r_end2; ++r) {
+            for (c = b_min_c; c <= c_end2; ++c) {
+                int32_t i00 = TT_B_IDX(r, c);
+                int32_t i01 = TT_B_IDX(r, c + 1);
+                int32_t i10 = TT_B_IDX(r + 1, c);
+                int32_t i11 = TT_B_IDX(r + 1, c + 1);
+                if (board[i00] == (uint8_t)CELL_EMPTY &&
+                    board[i01] == (uint8_t)CELL_EMPTY &&
+                    board[i10] == (uint8_t)CELL_EMPTY &&
+                    board[i11] == (uint8_t)CELL_EMPTY) {
+                    int32_t corners[4] = { i00, i01, i10, i11 };
+                    int32_t cnt_my = 0, cnt_en = 0;
+                    bool has_d1_my = false;
+                    int32_t k;
+                    for (k = 0; k < 4; ++k) {
+                        uint8_t dm = dist_my[corners[k]];
+                        uint8_t de = dist_en[corners[k]];
+                        if (dm != 0xFFu && (de == 0xFFu || dm <= de)) cnt_my++;
+                        if (de != 0xFFu && (dm == 0xFFu || de <= dm)) cnt_en++;
+                        if (dm == 1u) has_d1_my = true;
+                    }
+                    if (cnt_my >= 2) {
+                        my_open_2x2++;
+                        if (has_d1_my) my_frontier_2x2++;
+                    }
+                    if (cnt_en >= 2) {
+                        en_open_2x2++;
+                    }
+                }
+            }
+        }
+    }
+    if (b_max_r >= b_min_r + 2 && b_max_c >= b_min_c + 2) {
+        int32_t r_end3 = b_max_r - 1;
+        int32_t c_end3 = b_max_c - 1;
+        for (r = b_min_r + 1; r <= r_end3; ++r) {
+            for (c = b_min_c + 1; c <= c_end3; ++c) {
+                bool all_emp = true;
+                for (dr = -1; dr <= 1 && all_emp; ++dr) {
+                    for (dc = -1; dc <= 1; ++dc) {
+                        if (board[TT_B_IDX(r + dr, c + dc)] != (uint8_t)CELL_EMPTY) {
+                            all_emp = false;
+                            break;
+                        }
+                    }
+                }
+                if (all_emp) {
+                    int32_t cidx = TT_B_IDX(r, c);
+                    uint8_t dm = dist_my[cidx];
+                    uint8_t de = dist_en[cidx];
+                    if (dm != 0xFFu && (de == 0xFFu || dm <= de)) my_open_3x3++;
+                    if (de != 0xFFu && (dm == 0xFFu || de <= dm)) en_open_3x3++;
+                }
+            }
+        }
+    }
+
+    /* 3. Hand composition & playability (normalized over non-used valid slots) */
+    for (s = 0; s < TT_HAND_CARD_COUNT; ++s) {
+        int32_t cc, nm = 0;
+        bool can_sp = false;
+        if (((used_hand_mask & (1u << s)) != 0u) || !state->hand[s].valid) {
+            continue;
+        }
+        cc = (int32_t)state->hand[s].cell_count;
+        valid_cnt++;
+        sum_cells += cc;
+        if (cc > max_cells) max_cells = cc;
+        if (cc < min_cells) min_cells = cc;
+        if (cc >= 10) big_cnt++;
+        if (cc <= 5) small_cnt++;
+        if ((int32_t)state->hand[s].sp_cost > max_sp_cost) {
+            max_sp_cost = (int32_t)state->hand[s].sp_cost;
+        }
+
+        if (has_my_tile) {
+            nm = tt_count_legal_capped(
+                board, s, my_min_r, my_max_r, my_min_c, my_max_c, false, 3
+            );
+        }
+        if (has_my_sp && state->hand[s].sp_cost > 0u) {
+            if (my_sp >= state->hand[s].sp_cost) {
+                can_sp = (tt_count_legal_capped(
+                              board, s, sp_min_r, sp_max_r, sp_min_c, sp_max_c, true, 1
+                          ) > 0);
+            } else if (state->hand[s].sp_cost == (uint8_t)(my_sp + 1u) &&
+                       cc > next_sp_cells) {
+                next_sp_cells = cc;
+            }
+        }
+        if (can_sp) {
+            playable_sp_cnt++;
+            if (cc > best_sp_cells) best_sp_cells = cc;
+        }
+        if (nm == 0) {
+            bricked_cnt++;
+            bricked_sum_cells += cc;
+        } else if (cc >= 7 && nm <= 2) {
+            endangered_cnt++;
+        }
+        if (nm > 0 || can_sp) {
+            playable_any_cnt++;
+        }
+    }
+
+    /* 4. Pack 64 clamped features in [-127, 127] */
+    {
+        int32_t play_denom = tt_max_i32(1, playable);
+        int32_t bbox_area = (playable > 0)
+                                ? ((b_max_r - b_min_r + 1) * (b_max_c - b_min_c + 1))
+                                : 1;
+
+        out[0] = tt_nnue_clamp_i16((int32_t)turn_left * 10, 0, 127);
+        out[1] = (turn_left <= 3u) ? 100 : 0;
+        out[2] = tt_nnue_clamp_i16(my_tiles - en_tiles, -127, 127);
+        out[3] = tt_nnue_clamp_i16((my_tiles * 127) / play_denom, 0, 127);
+        out[4] = tt_nnue_clamp_i16((en_tiles * 127) / play_denom, 0, 127);
+        out[5] = tt_nnue_clamp_i16((empty_tiles * 127) / play_denom, 0, 127);
+        out[6] = tt_nnue_clamp_i16((my_sp_tiles - en_sp_tiles) * 16, -127, 127);
+        out[7] = (!has_contested) ? 100 : 0;
+
+        out[8]  = tt_nnue_clamp_i16((tt_min_i32(my_excl, cap) * 127) / play_denom, 0, 127);
+        out[9]  = tt_nnue_clamp_i16((tt_min_i32(en_excl, cap) * 127) / play_denom, 0, 127);
+        out[10] = tt_nnue_clamp_i16(tt_max_i32(0, my_excl - cap) * 2, 0, 127);
+        out[11] = tt_nnue_clamp_i16(contested_my_deep, 0, 127);
+        out[12] = tt_nnue_clamp_i16(contested_my_shallow, 0, 127);
+        out[13] = tt_nnue_clamp_i16(contested_tie, 0, 127);
+        out[14] = tt_nnue_clamp_i16(contested_en_shallow, 0, 127);
+        out[15] = tt_nnue_clamp_i16(contested_en_deep, 0, 127);
+        out[16] = tt_nnue_clamp_i16(my_frontier_d1, 0, 127);
+        out[17] = tt_nnue_clamp_i16(en_frontier_d1, 0, 127);
+        out[18] = tt_nnue_clamp_i16(clash_d1_d1, 0, 127);
+        out[19] = tt_nnue_clamp_i16(min_front_dist * 12, 0, 127);
+
+        out[20] = tt_nnue_clamp_i16(my_open_2x2, 0, 127);
+        out[21] = tt_nnue_clamp_i16(en_open_2x2, 0, 127);
+        out[22] = tt_nnue_clamp_i16(my_open_3x3, 0, 127);
+        out[23] = tt_nnue_clamp_i16(en_open_3x3, 0, 127);
+        out[24] = tt_nnue_clamp_i16(my_dead_1 * 10, 0, 127);
+        out[25] = tt_nnue_clamp_i16(my_dead_2 * 8, 0, 127);
+        out[26] = tt_nnue_clamp_i16(my_narrow_empty, 0, 127);
+        out[27] = tt_nnue_clamp_i16(en_dead * 8, 0, 127);
+        out[28] = tt_nnue_clamp_i16(my_frontier_2x2, 0, 127);
+        out[29] = tt_nnue_clamp_i16((my_frontier_d1 * 16) / (my_open_2x2 + 1), 0, 127);
+
+        out[30] = tt_nnue_clamp_i16((int32_t)my_sp * 8, 0, 127);
+        out[31] = tt_nnue_clamp_i16((int32_t)enemy_sp * 8, 0, 127);
+        out[32] = tt_nnue_clamp_i16(((int32_t)my_sp - (int32_t)enemy_sp) * 12, -127, 127);
+        out[33] = tt_nnue_clamp_i16(my_unact_sp * 16, 0, 127);
+        out[34] = tt_nnue_clamp_i16(my_sp_near7 * 28, 0, 127);
+        out[35] = tt_nnue_clamp_i16(my_sp_near56 * 18, 0, 127);
+        out[36] = tt_nnue_clamp_i16(en_unact_sp * 16, 0, 127);
+        out[37] = tt_nnue_clamp_i16(en_sp_near7 * 28, 0, 127);
+        out[38] = tt_nnue_clamp_i16(en_sp_near56 * 18, 0, 127);
+        out[39] = tt_nnue_clamp_i16(my_max_strike_5x5 * 8, 0, 127);
+        out[40] = tt_nnue_clamp_i16(my_total_strike * 4, 0, 127);
+        out[41] = tt_nnue_clamp_i16(en_max_strike_5x5 * 8, 0, 127);
+        out[42] = tt_nnue_clamp_i16(en_total_strike * 4, 0, 127);
+        out[43] = tt_nnue_clamp_i16(
+            en_max_strike_5x5 * ((enemy_sp >= 5u) ? 10 : ((enemy_sp >= 3u) ? 5 : 0)), 0, 127
+        );
+
+        if (valid_cnt > 0) {
+            out[44] = tt_nnue_clamp_i16((sum_cells * 8) / valid_cnt, 0, 127);
+            out[45] = tt_nnue_clamp_i16(max_cells * 6, 0, 127);
+            out[46] = tt_nnue_clamp_i16(min_cells * 8, 0, 127);
+            out[47] = tt_nnue_clamp_i16((big_cnt * 100) / valid_cnt, 0, 127);
+            out[48] = tt_nnue_clamp_i16((small_cnt * 100) / valid_cnt, 0, 127);
+            out[49] = tt_nnue_clamp_i16((playable_sp_cnt * 100) / valid_cnt, 0, 127);
+            out[50] = tt_nnue_clamp_i16(best_sp_cells * 6, 0, 127);
+            out[51] = tt_nnue_clamp_i16(next_sp_cells * 6, 0, 127);
+            out[52] = tt_nnue_clamp_i16((bricked_cnt * 100) / valid_cnt, 0, 127);
+            out[53] = (bricked_cnt > 0)
+                          ? tt_nnue_clamp_i16((bricked_sum_cells * 8) / bricked_cnt, 0, 127)
+                          : 0;
+            out[54] = tt_nnue_clamp_i16((endangered_cnt * 100) / valid_cnt, 0, 127);
+            out[55] = tt_nnue_clamp_i16((playable_any_cnt * 100) / valid_cnt, 0, 127);
+        }
+
+        out[56] = tt_nnue_clamp_i16(
+            (state->deck_info.rem_big_cards != TT_DECK_UNKNOWN)
+                ? ((int32_t)state->deck_info.rem_big_cards * 15)
+                : ((int32_t)turn_left * 4),
+            0, 127
+        );
+        out[57] = (state->deck_info.has_1cell_card == 1u || state->deck_info.has_2cell_card == 1u)
+                      ? 100
+                      : ((state->deck_info.has_1cell_card == TT_DECK_UNKNOWN) ? 50 : 0);
+        out[58] = (max_sp_cost > 0)
+                      ? tt_nnue_clamp_i16(((int32_t)my_sp - max_sp_cost) * 12, -127, 127)
+                      : 0;
+        out[59] = tt_nnue_clamp_i16((int32_t)enemy_sp * tt_min_i32((int32_t)turn_left, 6) * 3, 0, 127);
+        out[60] = tt_nnue_clamp_i16(
+            (my_tiles - en_tiles) +
+            (tt_min_i32(my_excl, cap) - tt_min_i32(en_excl, cap)) +
+            (contested_my_deep - contested_en_deep) / 2,
+            -127, 127
+        );
+        out[61] = (best_sp_cells > 0) ? tt_nnue_clamp_i16(my_max_strike_5x5 * 8, 0, 127) : 0;
+        out[62] = tt_nnue_clamp_i16(my_sp_shield_cnt * 20, 0, 127);
+        out[63] = tt_nnue_clamp_i16((playable * 127) / tt_max_i32(1, bbox_area), 0, 127);
+    }
+}
+
 static void tt_eval_adversarial_candidates(
     const uint8_t *work_board,
     const TableturfStatePacket_t *state,
     const BoardSummary_t *sum,
     const AI_StageWeights_t *stage_w,
+    int32_t base_nnue,
     AI_Decision_t *beam,
     int32_t beam_count
 ) {
@@ -2290,9 +2783,11 @@ static void tt_eval_adversarial_candidates(
     int32_t threat_cnt = 0;
     uint8_t eff_t = (state->turn_left > 0u) ? state->turn_left : 12u;
     uint8_t rem_t = (eff_t > 1u) ? (uint8_t)(eff_t - 1u) : 0u;
+    bool run_adv = (stage_w->w_adversarial > 0);
+    bool run_nn = (stage_w->w_nnue > 0);
     int32_t m, k;
 
-    if (beam_count <= 0 || stage_w->w_adversarial <= 0 || !sum->has_enemy_tile || state->turn_left < 2u) {
+    if (beam_count <= 0 || (!run_adv && !run_nn) || !sum->has_enemy_tile || state->turn_left < 2u) {
         return;
     }
 
@@ -2320,14 +2815,18 @@ static void tt_eval_adversarial_candidates(
         int32_t worst_sc = 0;
         int32_t mat_score = 0;
         int32_t exp_pen = 0;
-        int32_t adv_s;
+        int32_t nn_w_sum = 0;
+        int32_t nn_w_tot = 0;
+        int32_t nn_worst = 0;
 
         if (threat_cnt > 0) {
             worst_sc = 2147483647;
+            nn_worst = 2147483647;
             for (m = 0; m < threat_cnt; ++m) {
                 const CardCellList_t *elist = &s_en_rot_cells[threats[m].tmpl_idx][threats[m].rot];
                 int32_t lost = 0, walls = 0, wiped = 0;
-                int32_t sc;
+                int32_t sc = 0;
+                bool sim_bfs_done = false;
                 uint8_t u;
 
                 tt_apply_simultaneous_moves(
@@ -2346,91 +2845,146 @@ static void tt_eval_adversarial_candidates(
                     &wiped
                 );
 
-                sc = -(lost * 2 + walls) * 90;
-                if (threats[m].use_sp) {
-                    int32_t extra_wiped = wiped - threats[m].base_wiped;
-                    if (extra_wiped > 0) {
-                        sc -= extra_wiped * 160;
-                    }
-                } else if (threats[m].has_base_terr && stage_w->w_territory > 0) {
-                    int32_t sim_terr = tt_eval_territory_bfs(s_sim_board, rem_t, rem_t, false);
-                    int32_t race_delta = (sim_terr - threats[m].base_terr) - cand_raw_delta;
-                    if (race_delta < 0) {
-                        sc += (race_delta * stage_w->w_territory) / 12;
-                    }
-                }
-
-                for (u = 0u; u < sum->enemy_unact_sp_count; ++u) {
-                    int32_t sp_r = sum->enemy_unact_sp[u].r;
-                    int32_t sp_c = sum->enemy_unact_sp[u].c;
-                    bool cand_touches = false;
-                    uint8_t ci;
-                    for (ci = 0u; ci < mylist->count; ++ci) {
-                        int32_t cr = (int32_t)cand->anchor_row + mylist->cells[ci].dr;
-                        int32_t cc = (int32_t)cand->anchor_col + mylist->cells[ci].dc;
-                        if (tt_abs_i32(cr - sp_r) <= 1 && tt_abs_i32(cc - sp_c) <= 1) {
-                            cand_touches = true;
-                            break;
+                if (run_adv) {
+                    sc = -(lost * 2 + walls) * 90;
+                    if (threats[m].use_sp) {
+                        int32_t extra_wiped = wiped - threats[m].base_wiped;
+                        if (extra_wiped > 0) {
+                            sc -= extra_wiped * 160;
+                        }
+                    } else if (threats[m].has_base_terr && stage_w->w_territory > 0) {
+                        int32_t sim_terr = tt_eval_territory_bfs(s_sim_board, rem_t, rem_t, false);
+                        int32_t race_delta = (sim_terr - threats[m].base_terr) - cand_raw_delta;
+                        sim_bfs_done = true;
+                        if (race_delta < 0) {
+                            sc += (race_delta * stage_w->w_territory) / 12;
                         }
                     }
-                    if (cand_touches && tt_count_filled_8nb(s_sim_board, sp_r, sp_c) == 8u) {
-                        sc -= 150;
+
+                    for (u = 0u; u < sum->enemy_unact_sp_count; ++u) {
+                        int32_t sp_r = sum->enemy_unact_sp[u].r;
+                        int32_t sp_c = sum->enemy_unact_sp[u].c;
+                        bool cand_touches = false;
+                        uint8_t ci;
+                        for (ci = 0u; ci < mylist->count; ++ci) {
+                            int32_t cr = (int32_t)cand->anchor_row + mylist->cells[ci].dr;
+                            int32_t cc = (int32_t)cand->anchor_col + mylist->cells[ci].dc;
+                            if (tt_abs_i32(cr - sp_r) <= 1 && tt_abs_i32(cc - sp_c) <= 1) {
+                                cand_touches = true;
+                                break;
+                            }
+                        }
+                        if (cand_touches && tt_count_filled_8nb(s_sim_board, sp_r, sp_c) == 8u) {
+                            sc -= 150;
+                        }
+                    }
+
+                    sum_w_sc += sc * threats[m].weight;
+                    sum_w += threats[m].weight;
+                    if (sc < worst_sc) {
+                        worst_sc = sc;
                     }
                 }
 
-                sum_w_sc += sc * threats[m].weight;
-                sum_w += threats[m].weight;
-                if (sc < worst_sc) {
-                    worst_sc = sc;
+                if (run_nn) {
+                    int16_t nn_feat[TT_NNUE_INPUT_DIM];
+                    uint8_t my_sp_after = tt_estimate_sp_after_move(
+                        s_sim_board, sum, mylist, (int32_t)cand->anchor_row, (int32_t)cand->anchor_col,
+                        state->my_sp, state->hand[cand->card_slot].sp_cost, cand->use_sp != 0u
+                    );
+                    int32_t en_sp_after = (int32_t)sum->resolved_enemy_sp;
+                    int32_t nn_sim;
+                    uint8_t ci;
+
+                    if (threats[m].use_sp) {
+                        en_sp_after -= (threats[m].tmpl_idx == 4u) ? 5 : 3;
+                        if (en_sp_after < 0) en_sp_after = 0;
+                    }
+                    for (u = 0u; u < sum->enemy_unact_sp_count; ++u) {
+                        if (tt_count_filled_8nb(s_sim_board, sum->enemy_unact_sp[u].r, sum->enemy_unact_sp[u].c) == 8u) {
+                            en_sp_after++;
+                        }
+                    }
+                    for (ci = 0u; ci < elist->count; ++ci) {
+                        if (elist->cells[ci].is_special) {
+                            int32_t sr = (int32_t)threats[m].r0 + elist->cells[ci].dr;
+                            int32_t sc_c = (int32_t)threats[m].c0 + elist->cells[ci].dc;
+                            if (tt_count_filled_8nb(s_sim_board, sr, sc_c) == 8u) {
+                                en_sp_after++;
+                            }
+                        }
+                    }
+                    if (en_sp_after > 30) en_sp_after = 30;
+
+                    if (!sim_bfs_done) {
+                        tt_bfs_empty_distances(s_sim_board, false, s_dist_my);
+                        tt_bfs_empty_distances(s_sim_board, true, s_dist_en);
+                    }
+                    tt_nnue_extract_features_internal(
+                        s_sim_board, s_dist_my, s_dist_en, state, rem_t,
+                        my_sp_after, (uint8_t)en_sp_after, (uint32_t)(1u << cand->card_slot), nn_feat
+                    );
+                    nn_sim = Tableturf_NNUE_EvaluateFeatures(nn_feat, rem_t);
+                    nn_w_sum += nn_sim * threats[m].weight;
+                    nn_w_tot += threats[m].weight;
+                    if (nn_sim < nn_worst) {
+                        nn_worst = nn_sim;
+                    }
                 }
             }
-            if (sum_w > 0) {
+            if (run_adv && sum_w > 0) {
                 int32_t mean_sc = sum_w_sc / sum_w;
                 mat_score = (60 * mean_sc + 40 * worst_sc) / 100;
             }
         }
 
-        /* Next-turn enemy SP nuke exposure check: avoid clustering fragile MY_NORMAL near live ENEMY_SPECIAL */
-        if (sum->resolved_enemy_sp >= 3u && sum->has_enemy_sp) {
-            int32_t exposed_norm = 0;
-            int32_t shield_sp = 0;
-            uint8_t ci;
-            for (ci = 0u; ci < mylist->count; ++ci) {
-                int32_t r = (int32_t)cand->anchor_row + mylist->cells[ci].dr;
-                int32_t c = (int32_t)cand->anchor_col + mylist->cells[ci].dc;
-                int32_t dr, dc;
-                bool near_en_sp = false;
-                if (work_board[TT_B_IDX(r, c)] != (uint8_t)CELL_EMPTY) {
-                    continue;
-                }
-                for (dr = -2; dr <= 2 && !near_en_sp; ++dr) {
-                    int32_t nr = r + dr;
-                    if (nr < 0 || nr >= TT_BOARD_MAX_SIZE) continue;
-                    for (dc = -2; dc <= 2; ++dc) {
-                        int32_t nc = c + dc;
-                        if (nc >= 0 && nc < TT_BOARD_MAX_SIZE &&
-                            work_board[TT_B_IDX(nr, nc)] == (uint8_t)CELL_ENEMY_SPECIAL) {
-                            near_en_sp = true;
-                            break;
+        if (run_adv) {
+            /* Next-turn enemy SP nuke exposure check: avoid clustering fragile MY_NORMAL near live ENEMY_SPECIAL */
+            if (sum->resolved_enemy_sp >= 3u && sum->has_enemy_sp) {
+                int32_t exposed_norm = 0;
+                int32_t shield_sp = 0;
+                uint8_t ci;
+                for (ci = 0u; ci < mylist->count; ++ci) {
+                    int32_t r = (int32_t)cand->anchor_row + mylist->cells[ci].dr;
+                    int32_t c = (int32_t)cand->anchor_col + mylist->cells[ci].dc;
+                    int32_t dr, dc;
+                    bool near_en_sp = false;
+                    if (work_board[TT_B_IDX(r, c)] != (uint8_t)CELL_EMPTY) {
+                        continue;
+                    }
+                    for (dr = -2; dr <= 2 && !near_en_sp; ++dr) {
+                        int32_t nr = r + dr;
+                        if (nr < 0 || nr >= TT_BOARD_MAX_SIZE) continue;
+                        for (dc = -2; dc <= 2; ++dc) {
+                            int32_t nc = c + dc;
+                            if (nc >= 0 && nc < TT_BOARD_MAX_SIZE &&
+                                work_board[TT_B_IDX(nr, nc)] == (uint8_t)CELL_ENEMY_SPECIAL) {
+                                near_en_sp = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (near_en_sp) {
+                        if (mylist->cells[ci].is_special) {
+                            if (shield_sp < 2) shield_sp++;
+                        } else {
+                            exposed_norm++;
                         }
                     }
                 }
-                if (near_en_sp) {
-                    if (mylist->cells[ci].is_special) {
-                        if (shield_sp < 2) shield_sp++;
-                    } else {
-                        exposed_norm++;
-                    }
+                {
+                    int32_t net_exp = tt_max_i32(0, exposed_norm - shield_sp);
+                    exp_pen = net_exp * ((sum->resolved_enemy_sp >= 5u) ? 45 : 25);
                 }
             }
-            {
-                int32_t net_exp = tt_max_i32(0, exposed_norm - shield_sp);
-                exp_pen = net_exp * ((sum->resolved_enemy_sp >= 5u) ? 45 : 25);
-            }
+            cand->breakdown.adversarial_score = ((mat_score - exp_pen) * stage_w->w_adversarial) / 100;
         }
 
-        adv_s = ((mat_score - exp_pen) * stage_w->w_adversarial) / 100;
-        cand->breakdown.adversarial_score = adv_s;
+        if (run_nn && nn_w_tot > 0) {
+            int32_t nn_mean = nn_w_sum / nn_w_tot;
+            int32_t nn_adv = (60 * nn_mean + 40 * nn_worst) / 100;
+            cand->breakdown.nnue_score = ((nn_adv - base_nnue) * stage_w->w_nnue) / 100;
+        }
     }
 }
 
@@ -2921,6 +3475,8 @@ static int32_t tt_compute_ranked_moves(
     int32_t local_nm_counts[TT_HAND_CARD_COUNT] = { 0, 0, 0, 0 };
     int32_t *nm_counts_ptr = (slot_nm_counts != NULL) ? slot_nm_counts : local_nm_counts;
     int32_t base_terr = 0;
+    int32_t base_nnue = 0;
+    bool run_nnue;
     int32_t beam_w;
     int32_t pool_count = 0;
     int32_t i;
@@ -2937,6 +3493,7 @@ static int32_t tt_compute_ranked_moves(
     tt_summarize_board(s_work_board, state->board_center_row, state->board_center_col, &sum1);
     sum1.resolved_enemy_sp = tt_resolve_enemy_sp(state, &sum1);
     stage1_w = tt_select_stage_weights(w, state->turn_left);
+    run_nnue = (stage1_w->w_nnue > 0 && state->turn_left >= 2u);
 
     /* Precompute exact wall-aware BFS distance maps ONCE per turn for Stage 1 frontier/contest scoring */
     if (sum1.has_enemy_tile) {
@@ -2944,6 +3501,18 @@ static int32_t tt_compute_ranked_moves(
     }
     if (out_sum != NULL) {
         *out_sum = sum1;
+    }
+    if (run_nnue) {
+        int16_t base_feat[TT_NNUE_INPUT_DIM];
+        if (!sum1.has_bfs_maps) {
+            tt_bfs_empty_distances(s_work_board, false, s_base_dist_my);
+            tt_bfs_empty_distances(s_work_board, true, s_base_dist_en);
+        }
+        tt_nnue_extract_features_internal(
+            s_work_board, s_base_dist_my, s_base_dist_en, state, state->turn_left,
+            state->my_sp, sum1.resolved_enemy_sp, 0u, base_feat
+        );
+        base_nnue = Tableturf_NNUE_EvaluateFeatures(base_feat, state->turn_left);
     }
 
     /* Stage 1: Diverse 1-Ply candidate collection (up to 36 candidates across slots, SP, wall & front pools) */
@@ -2967,17 +3536,18 @@ static int32_t tt_compute_ranked_moves(
         return 0;
     }
 
-    /* Stage 1.5: Dual-Source BFS Territory Control + Hand Mobility / Compact 2x2 Preservation */
+    /* Stage 1.5: Dual-Source BFS Territory Control + Hand Mobility + Flash-NNUE Pre-Ranking */
     {
         bool run_terr15 = (sum1.has_enemy_tile && stage1_w->w_territory > 0);
         bool run_mob15 = (stage1_w->w_mobility > 0 && state->turn_left >= 2u);
-        if (run_terr15 || run_mob15) {
+        if (run_terr15 || run_mob15 || run_nnue) {
             uint8_t eff_t1 = (state->turn_left > 0u) ? state->turn_left : 12u;
             uint8_t my_rem1 = (eff_t1 > 1u) ? (uint8_t)(eff_t1 - 1u) : 0u;
             bool count_owned1 = !sum1.has_contested_empty;
             for (i = 0; i < pool_count; ++i) {
                 AI_Decision_t *cand = &s_diverse_pool[i];
                 const CardCellList_t *list = &s_rot_cells[cand->card_slot][cand->rotation];
+                uint8_t sp_after = state->my_sp;
 
                 memcpy(s_ply2_board, s_work_board, sizeof(s_ply2_board));
                 tt_apply_card_to_board(s_ply2_board, list, (int32_t)cand->anchor_row, (int32_t)cand->anchor_col);
@@ -2987,12 +3557,17 @@ static int32_t tt_compute_ranked_moves(
                     int32_t terr_score = ((cand_terr - base_terr) * stage1_w->w_territory) / 8;
                     cand->breakdown.territory_score = terr_score;
                     cand->breakdown.ply1_score += terr_score;
+                } else if (run_nnue) {
+                    tt_bfs_empty_distances(s_ply2_board, false, s_dist_my);
+                    tt_bfs_empty_distances(s_ply2_board, true, s_dist_en);
                 }
-                if (run_mob15) {
-                    uint8_t sp_after = tt_estimate_sp_after_move(
+                if (run_mob15 || run_nnue) {
+                    sp_after = tt_estimate_sp_after_move(
                         s_ply2_board, &sum1, list, (int32_t)cand->anchor_row, (int32_t)cand->anchor_col,
                         state->my_sp, state->hand[cand->card_slot].sp_cost, cand->use_sp != 0u
                     );
+                }
+                if (run_mob15) {
                     int32_t mob_score = tt_eval_candidate_mobility(
                         s_ply2_board, state, &sum1, cand, list,
                         sp_after, nm_counts_ptr, stage1_w
@@ -3000,14 +3575,24 @@ static int32_t tt_compute_ranked_moves(
                     cand->breakdown.mobility_score = mob_score;
                     cand->breakdown.ply1_score += mob_score;
                 }
-                cand->total_score = cand->breakdown.ply1_score;
+                if (run_nnue) {
+                    int16_t nn_feat[TT_NNUE_INPUT_DIM];
+                    int32_t nn_raw;
+                    tt_nnue_extract_features_internal(
+                        s_ply2_board, s_dist_my, s_dist_en, state, my_rem1,
+                        sp_after, sum1.resolved_enemy_sp, (uint32_t)(1u << cand->card_slot), nn_feat
+                    );
+                    nn_raw = Tableturf_NNUE_EvaluateFeatures(nn_feat, my_rem1);
+                    cand->breakdown.nnue_score = ((nn_raw - base_nnue) * stage1_w->w_nnue) / 100;
+                }
+                cand->total_score = cand->breakdown.ply1_score + cand->breakdown.nnue_score;
             }
             tt_sort_desc(s_diverse_pool, pool_count);
         }
     }
 
     /* Stage 2: Exact Endgame DFS (Turns 3..2) OR 2-Ply Beam Search (Turns 12..4)
-     * Stage 1.75 Adversarial matrix runs uniformly over ALL promoted beam candidates. */
+     * Stage 1.75 Adversarial + NNUE matrix runs uniformly over ALL promoted beam candidates. */
     if ((state->turn_left == 2u || state->turn_left == 3u) && w->ply2_discount_pct > 0) {
         const AI_StageWeights_t *s2 = tt_select_stage_weights(w, 1u);
         int32_t target_beam = (state->turn_left == 2u) ? 16 : 10;
@@ -3015,7 +3600,7 @@ static int32_t tt_compute_ranked_moves(
 
         tt_promote_diverse_beam(s_diverse_pool, pool_count, eval_n);
         tt_eval_adversarial_candidates(
-            s_work_board, state, &sum1, stage1_w, s_diverse_pool, eval_n
+            s_work_board, state, &sum1, stage1_w, base_nnue, s_diverse_pool, eval_n
         );
 
         for (i = 0; i < eval_n; ++i) {
@@ -3075,7 +3660,7 @@ static int32_t tt_compute_ranked_moves(
                            cand->breakdown.dead_hole_penalty / 3);
             cand->breakdown.ply2_score = cont;
             cand->total_score = root_step + bonus + cand->breakdown.adversarial_score +
-                                (cont * 95) / 100;
+                                cand->breakdown.nnue_score + (cont * 95) / 100;
         }
 
         tt_sort_desc(s_diverse_pool, eval_n);
@@ -3092,7 +3677,7 @@ static int32_t tt_compute_ranked_moves(
 
         tt_promote_diverse_beam(s_diverse_pool, pool_count, eval_n);
         tt_eval_adversarial_candidates(
-            s_work_board, state, &sum1, stage1_w, s_diverse_pool, eval_n
+            s_work_board, state, &sum1, stage1_w, base_nnue, s_diverse_pool, eval_n
         );
 
         for (i = 0; i < eval_n; ++i) {
@@ -3169,6 +3754,7 @@ static int32_t tt_compute_ranked_moves(
             cand->breakdown.ply2_score = best_ply2_score;
             cand->total_score = cand->breakdown.ply1_score +
                                 cand->breakdown.adversarial_score +
+                                cand->breakdown.nnue_score +
                                 (best_ply2_score * eff_discount) / 100;
         }
 
@@ -3346,6 +3932,21 @@ TT_API AI_Decision_t Tableturf_AI_ComputeBestMove(
         int32_t best_pass_total = top1[0].total_score + 150;
         int32_t best_pass_disc = -1;
         int32_t best_pass_p2 = 0;
+        int32_t best_pass_nn = 0;
+        int32_t base_nn = 0;
+
+        if (stage1_w->w_nnue > 0) {
+            int16_t base_feat[TT_NNUE_INPUT_DIM];
+            if (!sum1.has_bfs_maps) {
+                tt_bfs_empty_distances(s_work_board, false, s_base_dist_my);
+                tt_bfs_empty_distances(s_work_board, true, s_base_dist_en);
+            }
+            tt_nnue_extract_features_internal(
+                s_work_board, s_base_dist_my, s_base_dist_en, state, state->turn_left,
+                state->my_sp, sum1.resolved_enemy_sp, 0u, base_feat
+            );
+            base_nn = Tableturf_NNUE_EvaluateFeatures(base_feat, state->turn_left);
+        }
 
         if (eg_disc >= 0) {
             try_slots[try_cnt++] = eg_disc;
@@ -3417,6 +4018,7 @@ TT_API AI_Decision_t Tableturf_AI_ComputeBestMove(
             int32_t disc_slot = try_slots[t_idx];
             int32_t cont_pass;
             int32_t pass_eg_total;
+            int32_t nnue_pass = 0;
             memcpy(s_eg_boards[1], s_work_board, TT_BOARD_FLAT_SIZE);
             cont_pass = tt_endgame_dfs(
                 1,
@@ -3427,11 +4029,21 @@ TT_API AI_Decision_t Tableturf_AI_ComputeBestMove(
                 state,
                 w
             );
-            pass_eg_total = 120 + (cont_pass * 95) / 100;
+            if (stage1_w->w_nnue > 0) {
+                int16_t nn_feat[TT_NNUE_INPUT_DIM];
+                uint8_t next_t = (uint8_t)(state->turn_left - 1u);
+                tt_nnue_extract_features_internal(
+                    s_work_board, s_base_dist_my, s_base_dist_en, state, next_t,
+                    sp_next, sum1.resolved_enemy_sp, (uint32_t)(1u << disc_slot), nn_feat
+                );
+                nnue_pass = ((Tableturf_NNUE_EvaluateFeatures(nn_feat, next_t) - base_nn) * stage1_w->w_nnue) / 100;
+            }
+            pass_eg_total = 120 + nnue_pass + (cont_pass * 95) / 100;
             if (pass_eg_total > best_pass_total) {
                 best_pass_total = pass_eg_total;
                 best_pass_disc = disc_slot;
                 best_pass_p2 = cont_pass;
+                best_pass_nn = nnue_pass;
             }
         }
 
@@ -3445,9 +4057,42 @@ TT_API AI_Decision_t Tableturf_AI_ComputeBestMove(
             result.total_score = best_pass_total;
             result.breakdown.ply1_score = 120;
             result.breakdown.ply2_score = best_pass_p2;
+            result.breakdown.nnue_score = best_pass_nn;
             return result;
         }
     }
 
     return top1[0];
+}
+
+TT_API void Tableturf_NNUE_ExtractFeatures(
+    const TableturfStatePacket_t *state,
+    int16_t                       out_features[TT_NNUE_INPUT_DIM]
+) {
+    BoardSummary_t sum;
+    uint8_t resolved_en_sp;
+    if (state == NULL || out_features == NULL) {
+        return;
+    }
+    memcpy(s_work_board, state->board, sizeof(s_work_board));
+    tt_build_card_rotations(state->hand, true);
+    tt_summarize_board(s_work_board, state->board_center_row, state->board_center_col, &sum);
+    resolved_en_sp = tt_resolve_enemy_sp(state, &sum);
+    tt_bfs_empty_distances(s_work_board, false, s_dist_my);
+    tt_bfs_empty_distances(s_work_board, true, s_dist_en);
+    tt_nnue_extract_features_internal(
+        s_work_board, s_dist_my, s_dist_en, state, state->turn_left,
+        state->my_sp, resolved_en_sp, 0u, out_features
+    );
+}
+
+TT_API int32_t Tableturf_NNUE_EvaluateState(
+    const TableturfStatePacket_t *state
+) {
+    int16_t feat[TT_NNUE_INPUT_DIM];
+    if (state == NULL) {
+        return 0;
+    }
+    Tableturf_NNUE_ExtractFeatures(state, feat);
+    return Tableturf_NNUE_EvaluateFeatures(feat, state->turn_left);
 }

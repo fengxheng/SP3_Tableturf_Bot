@@ -15,6 +15,8 @@ from enum import IntEnum
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Union
 
+import numpy as np
+
 from protocol import PACKET_SIZE, PREVIEW_NONE, TableturfStatePacket
 
 
@@ -61,6 +63,7 @@ class _CStageWeights(ctypes.Structure):
         ("w_mobility", ctypes.c_int32),
         ("w_adversarial", ctypes.c_int32),
         ("p_sp_waste", ctypes.c_int32),
+        ("w_nnue", ctypes.c_int32),
     ]
 
 
@@ -93,6 +96,7 @@ class _CScoreBreakdown(ctypes.Structure):
         ("ply2_score", ctypes.c_int32),
         ("mobility_score", ctypes.c_int32),
         ("adversarial_score", ctypes.c_int32),
+        ("nnue_score", ctypes.c_int32),
     ]
 
 
@@ -193,6 +197,7 @@ class StageWeights:
     w_mobility: int = 0
     w_adversarial: int = 0
     p_sp_waste: int = 0
+    w_nnue: int = 0
 
     def to_c(self) -> _CStageWeights:
         return _CStageWeights(
@@ -214,6 +219,7 @@ class StageWeights:
             int(self.w_mobility),
             int(self.w_adversarial),
             int(self.p_sp_waste),
+            int(self.w_nnue),
         )
 
     @classmethod
@@ -237,6 +243,7 @@ class StageWeights:
             w_mobility=int(c_obj.w_mobility),
             w_adversarial=int(c_obj.w_adversarial),
             p_sp_waste=int(c_obj.p_sp_waste),
+            w_nnue=int(c_obj.w_nnue),
         )
 
 
@@ -345,7 +352,8 @@ class WeightsConfig:
                 f"            .w_big_card        = {int(st.w_big_card)},",
                 f"            .w_mobility        = {int(st.w_mobility)},",
                 f"            .w_adversarial     = {int(st.w_adversarial)},",
-                f"            .p_sp_waste        = {int(st.p_sp_waste)}",
+                f"            .p_sp_waste        = {int(st.p_sp_waste)},",
+                f"            .w_nnue            = {int(st.w_nnue)}",
                 f"        }}{comma}",
             ])
         lines.extend([
@@ -387,6 +395,7 @@ class ScoreBreakdown:
     ply2_score: int = 0
     mobility_score: int = 0
     adversarial_score: int = 0
+    nnue_score: int = 0
 
     @classmethod
     def from_c(cls, c_obj: _CScoreBreakdown) -> "ScoreBreakdown":
@@ -406,6 +415,7 @@ class ScoreBreakdown:
             ply2_score=int(c_obj.ply2_score),
             mobility_score=int(c_obj.mobility_score),
             adversarial_score=int(c_obj.adversarial_score),
+            nnue_score=int(c_obj.nnue_score),
         )
 
 
@@ -542,6 +552,21 @@ class TableturfCoreBridge:
         lib.Tableturf_FSM_Step.argtypes = [ctypes.POINTER(_CFSM), ctypes.c_char_p]
         lib.Tableturf_FSM_Step.restype = None
 
+        lib.Tableturf_NNUE_EvaluateFeatures.argtypes = [
+            ctypes.POINTER(ctypes.c_int16),
+            ctypes.c_uint8,
+        ]
+        lib.Tableturf_NNUE_EvaluateFeatures.restype = ctypes.c_int32
+
+        lib.Tableturf_NNUE_ExtractFeatures.argtypes = [
+            ctypes.c_char_p,
+            ctypes.POINTER(ctypes.c_int16),
+        ]
+        lib.Tableturf_NNUE_ExtractFeatures.restype = None
+
+        lib.Tableturf_NNUE_EvaluateState.argtypes = [ctypes.c_char_p]
+        lib.Tableturf_NNUE_EvaluateState.restype = ctypes.c_int32
+
     def crc16_ccitt(self, data: bytes) -> int:
         return int(self._lib.Tableturf_CRC16_CCITT(data, len(data)))
 
@@ -606,6 +631,25 @@ class TableturfCoreBridge:
         out_arr = (_CDecision * max_moves)()
         n = int(self._lib.Tableturf_AI_ComputeTopMoves(raw, w_ptr, out_arr, int(max_moves)))
         return [AIDecision.from_c(out_arr[i]) for i in range(max(0, min(n, max_moves)))]
+
+    def extract_nnue_features(
+        self, packet: Union[TableturfStatePacket, bytes, bytearray]
+    ) -> np.ndarray:
+        raw = _ensure_packet_bytes(packet)
+        arr = (ctypes.c_int16 * 64)()
+        self._lib.Tableturf_NNUE_ExtractFeatures(raw, arr)
+        return np.ctypeslib.as_array(arr).copy()
+
+    def evaluate_nnue_features(self, features: Union[Sequence[int], np.ndarray], turn_left: int) -> int:
+        feat_arr = np.ascontiguousarray(features, dtype=np.int16)
+        if feat_arr.shape != (64,):
+            raise ValueError(f"Expected 64 NNUE features, got {feat_arr.shape}")
+        ptr = feat_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int16))
+        return int(self._lib.Tableturf_NNUE_EvaluateFeatures(ptr, int(turn_left) & 0xFF))
+
+    def evaluate_nnue_state(self, packet: Union[TableturfStatePacket, bytes, bytearray]) -> int:
+        raw = _ensure_packet_bytes(packet)
+        return int(self._lib.Tableturf_NNUE_EvaluateState(raw))
 
 
 @dataclass

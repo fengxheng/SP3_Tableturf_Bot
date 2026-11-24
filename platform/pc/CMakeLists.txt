@@ -12,6 +12,7 @@ set(TESTS_DIR "${REPO_ROOT}/tests")
 set(CORE_SOURCES
     "${CORE_DIR}/tableturf_ai.c"
     "${CORE_DIR}/tableturf_fsm.c"
+    "${CORE_DIR}/tableturf_nnue.c"
 )
 
 # Shared library for Python ctypes bridge (libtableturf_core.dll / .so / .dylib)

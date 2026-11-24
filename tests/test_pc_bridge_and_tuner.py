@@ -96,6 +96,7 @@ def test_bridge_weights_roundtrip_injection_and_header_export(
     assert ".w_mobility" in hdr_text
     assert ".w_adversarial" in hdr_text
     assert ".p_sp_waste" in hdr_text
+    assert ".w_nnue" in hdr_text
 
 
 def test_simulator_full_12_turn_match_and_mirror_symmetry(bridge: TableturfCoreBridge) -> None:
@@ -201,3 +202,43 @@ def test_v21_multimap_multideck_symmetry_crossover_and_sparring(bridge: Tabletur
         for fname, (lo, hi) in STAGE_WEIGHT_BOUNDS.items():
             val = getattr(st, fname)
             assert lo <= val <= hi, f"{fname}={val} out of [{lo}, {hi}]"
+
+
+def test_v30_nnue_feature_symmetry_and_bridge(bridge: TableturfCoreBridge) -> None:
+    from protocol import DeckSummary
+    from tuner_sim import _swap_board_perspective_bbox
+
+    pkt_a = TableturfStatePacket(
+        seq_num=3,
+        game_phase=GamePhase.TURN_HAND,
+        turn_left=8,
+        my_sp=3,
+        deck_info=DeckSummary(enemy_sp=3),
+    )
+    pkt_a.board[3:15, 3:15] = int(BoardCell.EMPTY)
+    pkt_a.board[12, 12] = int(BoardCell.MY_SPECIAL)
+    pkt_a.board[12, 11] = int(BoardCell.MY_NORMAL)
+    pkt_a.board[5, 5] = int(BoardCell.ENEMY_SPECIAL)
+    pkt_a.board[5, 6] = int(BoardCell.ENEMY_NORMAL)
+    c0 = HandCardInfo(valid=1, sp_cost=3, cell_count=5)
+    c0.grid[3:5, 3:5] = int(CardCell.NORMAL)
+    c0.grid[3, 5] = int(CardCell.SPECIAL)
+    pkt_a.hand[0] = c0
+
+    pkt_b = TableturfStatePacket(
+        seq_num=3,
+        game_phase=GamePhase.TURN_HAND,
+        turn_left=8,
+        my_sp=3,
+        deck_info=DeckSummary(enemy_sp=3),
+        board=_swap_board_perspective_bbox(pkt_a.board, 17, 17),
+        hand=pkt_a.hand,
+    )
+
+    fa = bridge.extract_nnue_features(pkt_a)
+    fb = bridge.extract_nnue_features(pkt_b)
+    assert fa.shape == (64,)
+    assert fa.dtype == np.int16
+    assert int(fa.min()) >= -127 and int(fa.max()) <= 127
+    assert np.array_equal(fa, fb)
+    assert bridge.evaluate_nnue_state(pkt_a) == bridge.evaluate_nnue_features(fa, pkt_a.turn_left)

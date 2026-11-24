@@ -1340,6 +1340,62 @@ static void test_v25_l2_adversarial_clash_nuke_and_endgame_dfs(void) {
     ASSERT_TRUE(best.card_slot < 4u);
 }
 
+static void test_v30_nnue_features_symmetry_and_quantized_eval(void) {
+    TableturfStatePacket_t pkt_b;
+    int16_t feat_a[TT_NNUE_INPUT_DIM];
+    int16_t feat_b[TT_NNUE_INPUT_DIM];
+    AI_WeightsConfig_t w = *Tableturf_AI_GetDefaultWeights();
+    AI_Decision_t d_def, d_zero;
+    int32_t val, i;
+
+    init_empty_packet(&g_pkt);
+    fill_playable_rect(&g_pkt, 3, 14, 3, 14);
+    g_pkt.board[12][12] = (uint8_t)CELL_MY_SPECIAL;
+    g_pkt.board[12][11] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.board[5][5] = (uint8_t)CELL_ENEMY_SPECIAL;
+    g_pkt.board[5][6] = (uint8_t)CELL_ENEMY_NORMAL;
+    g_pkt.turn_left = 10u;
+    g_pkt.my_sp = 2u;
+    g_pkt.deck_info.enemy_sp = 2u;
+    set_card_rect(&g_pkt.hand[0], 0, 0, 2, 3, 3u);
+    set_card_rect(&g_pkt.hand[1], 0, 0, 3, 3, 4u);
+
+    /* Exact 180-deg rotated + perspective-swapped copy around center (17, 17) */
+    init_empty_packet(&pkt_b);
+    fill_playable_rect(&pkt_b, 3, 14, 3, 14);
+    pkt_b.board[5][5] = (uint8_t)CELL_MY_SPECIAL;
+    pkt_b.board[5][6] = (uint8_t)CELL_MY_NORMAL;
+    pkt_b.board[12][12] = (uint8_t)CELL_ENEMY_SPECIAL;
+    pkt_b.board[12][11] = (uint8_t)CELL_ENEMY_NORMAL;
+    pkt_b.turn_left = 10u;
+    pkt_b.my_sp = 2u;
+    pkt_b.deck_info.enemy_sp = 2u;
+    set_card_rect(&pkt_b.hand[0], 0, 0, 2, 3, 3u);
+    set_card_rect(&pkt_b.hand[1], 0, 0, 3, 3, 4u);
+
+    Tableturf_NNUE_ExtractFeatures(&g_pkt, feat_a);
+    Tableturf_NNUE_ExtractFeatures(&pkt_b, feat_b);
+
+    for (i = 0; i < TT_NNUE_INPUT_DIM; ++i) {
+        ASSERT_TRUE(feat_a[i] >= -127 && feat_a[i] <= 127);
+        ASSERT_EQ(feat_a[i], feat_b[i]);
+    }
+
+    val = Tableturf_NNUE_EvaluateFeatures(feat_a, g_pkt.turn_left);
+    ASSERT_TRUE(val >= -4000 && val <= 4000);
+    ASSERT_EQ(val, Tableturf_NNUE_EvaluateState(&g_pkt));
+
+    w.stages[0].w_nnue = 0;
+    w.stages[1].w_nnue = 0;
+    w.stages[2].w_nnue = 0;
+    d_def = Tableturf_AI_ComputeBestMove(&g_pkt, NULL);
+    d_zero = Tableturf_AI_ComputeBestMove(&g_pkt, &w);
+    ASSERT_EQ(d_def.action_type, d_zero.action_type);
+    ASSERT_EQ(d_def.card_slot, d_zero.card_slot);
+    ASSERT_EQ(d_def.anchor_row, d_zero.anchor_row);
+    ASSERT_EQ(d_def.anchor_col, d_zero.anchor_col);
+}
+
 int main(void) {
     printf("Running Tableturf C99 Core Unit Tests...\n");
     RUN_TEST(test_protocol_layout_and_crc16);
@@ -1357,6 +1413,7 @@ int main(void) {
     RUN_TEST(test_v23_margin_voronoi_capacity_clash_and_mulligan);
     RUN_TEST(test_v24_l1_pass_sp_bugfix_mobility_and_sp_waste);
     RUN_TEST(test_v25_l2_adversarial_clash_nuke_and_endgame_dfs);
+    RUN_TEST(test_v30_nnue_features_symmetry_and_quantized_eval);
 
     printf("\nSummary: %d/%d tests passed.\n", g_tests_run - g_tests_failed, g_tests_run);
     return (g_tests_failed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;

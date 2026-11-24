@@ -159,6 +159,8 @@ typedef struct {
     int32_t w_mobility;        /* Hand mobility, endangered big-card urgency & 2x2 compact space */
     int32_t w_adversarial;     /* L2 simultaneous-move adversarial payoff weight (0=disabled, 100=1x) */
     int32_t p_sp_waste;        /* Extra penalty for mid-game non-surplus SP attacks with <=2 enemy overwrites */
+    /* V3.0 (L3) Flash-Quantized NNUE Weight */
+    int32_t w_nnue;            /* L3-NNUE quantized value blend weight (0=disabled, 100=1.0x) */
 } AI_StageWeights_t;
 
 typedef struct {
@@ -196,6 +198,7 @@ typedef struct {
     int32_t ply2_score;
     int32_t mobility_score;
     int32_t adversarial_score;
+    int32_t nnue_score;
 } AI_ScoreBreakdown_t;
 
 typedef struct {

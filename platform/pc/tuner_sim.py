@@ -742,81 +742,76 @@ class TableturfMatchSim:
 # Multi-Core Parallel Evaluation & Match Scheduling
 # ---------------------------------------------------------------------------
 
-class _V23StageWeights(ctypes.Structure):
-    _fields_ = [
-        ("w_area", ctypes.c_int32),
-        ("w_sp_gain", ctypes.c_int32),
-        ("w_near_sp", ctypes.c_int32),
-        ("w_advance", ctypes.c_int32),
-        ("w_block", ctypes.c_int32),
-        ("p_sp_unit", ctypes.c_int32),
-        ("p_dead_hole_1", ctypes.c_int32),
-        ("p_dead_hole_2", ctypes.c_int32),
-        ("pass_threshold", ctypes.c_int32),
-        ("w_frontier", ctypes.c_int32),
-        ("w_territory", ctypes.c_int32),
-        ("p_enemy_sp", ctypes.c_int32),
-        ("w_sp_anchor", ctypes.c_int32),
-        ("w_enemy_overwrite", ctypes.c_int32),
-        ("w_big_card", ctypes.c_int32),
-    ]
+_V23_STAGE_FIELDS: Tuple[str, ...] = (
+    "w_area", "w_sp_gain", "w_near_sp", "w_advance", "w_block",
+    "p_sp_unit", "p_dead_hole_1", "p_dead_hole_2", "pass_threshold",
+    "w_frontier", "w_territory", "p_enemy_sp", "w_sp_anchor",
+    "w_enemy_overwrite", "w_big_card",
+)
+_V23_BD_FIELDS: Tuple[str, ...] = (
+    "area_score", "sp_gain_score", "near_sp_score", "advance_score", "block_score",
+    "sp_cost_penalty", "dead_hole_penalty", "frontier_score", "territory_score",
+    "enemy_sp_penalty", "sp_anchor_score", "ply1_score", "ply2_score",
+)
+_V25_STAGE_FIELDS: Tuple[str, ...] = _V23_STAGE_FIELDS + ("w_mobility", "w_adversarial", "p_sp_waste")
+_V25_BD_FIELDS: Tuple[str, ...] = _V23_BD_FIELDS + ("mobility_score", "adversarial_score")
 
 
-class _V23WeightsConfig(ctypes.Structure):
-    _fields_ = [
-        ("stages", _V23StageWeights * 3),
-        ("ply2_discount_pct", ctypes.c_int32),
-        ("beam_width", ctypes.c_int32),
-        ("mulligan_min_total_cells", ctypes.c_int32),
-        ("mulligan_max_total_cells", ctypes.c_int32),
-        ("mulligan_min_big_cards", ctypes.c_int32),
-        ("mulligan_max_big_cards", ctypes.c_int32),
-    ]
+def _make_legacy_abi_types(stage_fields: Tuple[str, ...], bd_fields: Tuple[str, ...]):
+    class _Stage(ctypes.Structure):
+        _fields_ = [(k, ctypes.c_int32) for k in stage_fields]
+
+    class _Weights(ctypes.Structure):
+        _fields_ = [
+            ("stages", _Stage * 3),
+            ("ply2_discount_pct", ctypes.c_int32),
+            ("beam_width", ctypes.c_int32),
+            ("mulligan_min_total_cells", ctypes.c_int32),
+            ("mulligan_max_total_cells", ctypes.c_int32),
+            ("mulligan_min_big_cards", ctypes.c_int32),
+            ("mulligan_max_big_cards", ctypes.c_int32),
+        ]
+
+    class _BD(ctypes.Structure):
+        _fields_ = [(k, ctypes.c_int32) for k in bd_fields]
+
+    class _Dec(ctypes.Structure):
+        _fields_ = [
+            ("action_type", ctypes.c_uint8),
+            ("card_slot", ctypes.c_uint8),
+            ("rotation", ctypes.c_uint8),
+            ("use_sp", ctypes.c_uint8),
+            ("anchor_row", ctypes.c_int8),
+            ("anchor_col", ctypes.c_int8),
+            ("reserved", ctypes.c_uint8 * 2),
+            ("total_score", ctypes.c_int32),
+            ("breakdown", _BD),
+        ]
+
+    return _Stage, _Weights, _Dec
 
 
-class _V23ScoreBreakdown(ctypes.Structure):
-    _fields_ = [
-        ("area_score", ctypes.c_int32),
-        ("sp_gain_score", ctypes.c_int32),
-        ("near_sp_score", ctypes.c_int32),
-        ("advance_score", ctypes.c_int32),
-        ("block_score", ctypes.c_int32),
-        ("sp_cost_penalty", ctypes.c_int32),
-        ("dead_hole_penalty", ctypes.c_int32),
-        ("frontier_score", ctypes.c_int32),
-        ("territory_score", ctypes.c_int32),
-        ("enemy_sp_penalty", ctypes.c_int32),
-        ("sp_anchor_score", ctypes.c_int32),
-        ("ply1_score", ctypes.c_int32),
-        ("ply2_score", ctypes.c_int32),
-    ]
+class _LegacyFixedAbiBridge:
+    """Shared ABI-exact wrapper for frozen V2.3 (15-field) and V2.5 (18-field) DLLs."""
 
-
-class _V23Decision(ctypes.Structure):
-    _fields_ = [
-        ("action_type", ctypes.c_uint8),
-        ("card_slot", ctypes.c_uint8),
-        ("rotation", ctypes.c_uint8),
-        ("use_sp", ctypes.c_uint8),
-        ("anchor_row", ctypes.c_int8),
-        ("anchor_col", ctypes.c_int8),
-        ("reserved", ctypes.c_uint8 * 2),
-        ("total_score", ctypes.c_int32),
-        ("breakdown", _V23ScoreBreakdown),
-    ]
-
-
-class LegacyV23CoreBridge:
-    """ABI-exact bridge for frozen V2.3 DLL (15-field StageWeights, 13-field ScoreBreakdown)."""
-
-    def __init__(self, lib_path: Union[str, Path]) -> None:
+    def __init__(self, lib_path: Union[str, Path], abi: str = "v23") -> None:
         self.lib_path = Path(lib_path)
+        self.abi = abi
+        if abi == "v23":
+            self._stage_fields, self._bd_fields = _V23_STAGE_FIELDS, _V23_BD_FIELDS
+        elif abi == "v25":
+            self._stage_fields, self._bd_fields = _V25_STAGE_FIELDS, _V25_BD_FIELDS
+        else:
+            raise ValueError(f"Unsupported legacy ABI: {abi}")
+        self._StageCls, self._WeightsCls, self._DecCls = _make_legacy_abi_types(
+            self._stage_fields, self._bd_fields
+        )
         self._lib = ctypes.CDLL(str(self.lib_path))
         self._lib.Tableturf_AI_ComputeBestMove.argtypes = [
             ctypes.c_char_p,
-            ctypes.POINTER(_V23WeightsConfig),
+            ctypes.POINTER(self._WeightsCls),
         ]
-        self._lib.Tableturf_AI_ComputeBestMove.restype = _V23Decision
+        self._lib.Tableturf_AI_ComputeBestMove.restype = self._DecCls
 
     def compute_best_move(
         self,
@@ -826,18 +821,13 @@ class LegacyV23CoreBridge:
         raw = packet.pack()
         w_ptr = None
         if weights is not None:
-            st_arr = (_V23StageWeights * 3)(
+            st_arr = (self._StageCls * 3)(
                 *[
-                    _V23StageWeights(
-                        int(s.w_area), int(s.w_sp_gain), int(s.w_near_sp), int(s.w_advance),
-                        int(s.w_block), int(s.p_sp_unit), int(s.p_dead_hole_1), int(s.p_dead_hole_2),
-                        int(s.pass_threshold), int(s.w_frontier), int(s.w_territory), int(s.p_enemy_sp),
-                        int(s.w_sp_anchor), int(s.w_enemy_overwrite), int(s.w_big_card),
-                    )
+                    self._StageCls(*[int(getattr(s, k)) for k in self._stage_fields])
                     for s in weights.stages
                 ]
             )
-            c_w = _V23WeightsConfig(
+            c_w = self._WeightsCls(
                 st_arr,
                 int(weights.ply2_discount_pct),
                 int(weights.beam_width),
@@ -857,26 +847,22 @@ class LegacyV23CoreBridge:
             anchor_row=int(c_dec.anchor_row),
             anchor_col=int(c_dec.anchor_col),
             total_score=int(c_dec.total_score),
-            breakdown=ScoreBreakdown(
-                area_score=int(bd.area_score),
-                sp_gain_score=int(bd.sp_gain_score),
-                near_sp_score=int(bd.near_sp_score),
-                advance_score=int(bd.advance_score),
-                block_score=int(bd.block_score),
-                sp_cost_penalty=int(bd.sp_cost_penalty),
-                dead_hole_penalty=int(bd.dead_hole_penalty),
-                frontier_score=int(bd.frontier_score),
-                territory_score=int(bd.territory_score),
-                enemy_sp_penalty=int(bd.enemy_sp_penalty),
-                sp_anchor_score=int(bd.sp_anchor_score),
-                ply1_score=int(bd.ply1_score),
-                ply2_score=int(bd.ply2_score),
-            ),
+            breakdown=ScoreBreakdown(**{k: int(getattr(bd, k)) for k in self._bd_fields}),
         )
 
 
+class LegacyV23CoreBridge(_LegacyFixedAbiBridge):
+    def __init__(self, lib_path: Union[str, Path]) -> None:
+        super().__init__(lib_path, abi="v23")
+
+
+class LegacyV25CoreBridge(_LegacyFixedAbiBridge):
+    def __init__(self, lib_path: Union[str, Path]) -> None:
+        super().__init__(lib_path, abi="v25")
+
+
 _WORKER_SIM: Optional[TableturfMatchSim] = None
-_WORKER_LEGACY_CACHE: Dict[str, Tuple[LegacyV23CoreBridge, TableturfMatchSim]] = {}
+_WORKER_LEGACY_CACHE: Dict[Tuple[str, str], Tuple[_LegacyFixedAbiBridge, TableturfMatchSim]] = {}
 
 
 def _worker_init() -> None:
@@ -886,15 +872,23 @@ def _worker_init() -> None:
 
 
 def _worker_eval_cross_pair_batch(
-    payload: Tuple[str, Optional[dict], Optional[dict], List[Tuple[str, str, str, int]]]
+    payload: Union[
+        Tuple[str, Optional[dict], Optional[dict], List[Tuple[str, str, str, int]]],
+        Tuple[str, str, Optional[dict], Optional[dict], List[Tuple[str, str, str, int]]],
+    ]
 ) -> List[Tuple[str, float, int]]:
-    """Run paired side-swapped cross-DLL matches (current DLL vs frozen V2.3 DLL)."""
+    """Run paired side-swapped cross-DLL matches (current DLL vs frozen V2.3/V2.5 DLL)."""
     assert _WORKER_SIM is not None
-    opp_dll, w_chal_d, w_opp_d, sched_chunk = payload
-    if opp_dll not in _WORKER_LEGACY_CACHE:
-        b_opp = LegacyV23CoreBridge(opp_dll)
-        _WORKER_LEGACY_CACHE[opp_dll] = (b_opp, TableturfMatchSim(b_opp))
-    b_opp, sim_opp = _WORKER_LEGACY_CACHE[opp_dll]
+    if len(payload) == 4:
+        opp_dll, w_chal_d, w_opp_d, sched_chunk = payload
+        opp_abi = "v23"
+    else:
+        opp_dll, opp_abi, w_chal_d, w_opp_d, sched_chunk = payload
+    cache_key = (opp_dll, opp_abi)
+    if cache_key not in _WORKER_LEGACY_CACHE:
+        b_opp = _LegacyFixedAbiBridge(opp_dll, abi=opp_abi)
+        _WORKER_LEGACY_CACHE[cache_key] = (b_opp, TableturfMatchSim(b_opp))
+    b_opp, sim_opp = _WORKER_LEGACY_CACHE[cache_key]
     w_chal = _weights_from_dict(w_chal_d) if w_chal_d is not None else None
     w_opp = _weights_from_dict(w_opp_d) if w_opp_d is not None else None
     out: List[Tuple[str, float, int]] = []
@@ -1081,8 +1075,9 @@ def evaluate_cross_dll_suite(
     sim_chal: Optional[TableturfMatchSim] = None,
     pool: Optional[ProcessPoolExecutor] = None,
     workers: int = 1,
+    opp_abi: str = "v23",
 ) -> Tuple[float, float, Dict[str, Tuple[float, float]]]:
-    """Evaluate current C99 DLL vs frozen legacy V2.3 DLL across a paired schedule."""
+    """Evaluate current C99 DLL vs frozen legacy DLL (V2.3 or V2.5) across a paired schedule."""
     if not schedule:
         return 0.5, 0.0, {}
 
@@ -1094,12 +1089,12 @@ def evaluate_cross_dll_suite(
         chunks: List[List[Tuple[str, str, str, int]]] = [[] for _ in range(n_chunks)]
         for idx, item in enumerate(schedule):
             chunks[idx % n_chunks].append(item)
-        payloads = [(str(opponent_dll_path), w_chal_d, w_opp_d, ch) for ch in chunks if ch]
+        payloads = [(str(opponent_dll_path), opp_abi, w_chal_d, w_opp_d, ch) for ch in chunks if ch]
         for batch_res in pool.map(_worker_eval_cross_pair_batch, payloads):
             results.extend(batch_res)
     else:
         assert sim_chal is not None
-        b_opp = LegacyV23CoreBridge(opponent_dll_path)
+        b_opp = _LegacyFixedAbiBridge(opponent_dll_path, abi=opp_abi)
         sim_opp = TableturfMatchSim(b_opp)
         for map_name, deck_a, deck_b, seed in schedule:
             r1 = sim_chal.play_match(
@@ -1155,6 +1150,8 @@ STAGE_WEIGHT_BOUNDS: Dict[str, Tuple[int, int]] = {
     "w_mobility": (0, 200),
     "w_adversarial": (0, 200),
     "p_sp_waste": (0, 1200),
+    # V3.0 L3 NNUE Weight
+    "w_nnue": (0, 250),
 }
 
 

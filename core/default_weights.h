@@ -25,7 +25,8 @@ static const AI_WeightsConfig_t g_tuned_ai_weights = {
             .w_big_card        = 135,
             .w_mobility        = 16,
             .w_adversarial     = 40,
-            .p_sp_waste        = 450
+            .p_sp_waste        = 450,
+            .w_nnue            = 0
         },
         /* Stage 1: Mid game (turns 8..3) */
         {
@@ -46,7 +47,8 @@ static const AI_WeightsConfig_t g_tuned_ai_weights = {
             .w_big_card        = 65,
             .w_mobility        = 43,
             .w_adversarial     = 34,
-            .p_sp_waste        = 450
+            .p_sp_waste        = 450,
+            .w_nnue            = 0
         },
         /* Stage 2: Late game (turns 2..1) */
         {
@@ -67,7 +69,8 @@ static const AI_WeightsConfig_t g_tuned_ai_weights = {
             .w_big_card        = 0,
             .w_mobility        = 30,
             .w_adversarial     = 42,
-            .p_sp_waste        = 103
+            .p_sp_waste        = 103,
+            .w_nnue            = 0
         }
     },
     .ply2_discount_pct        = 40,
