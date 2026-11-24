@@ -1231,6 +1231,115 @@ static void test_v24_l1_pass_sp_bugfix_mobility_and_sp_waste(void) {
     ASSERT_EQ(moves[0].breakdown.sp_cost_penalty, 3 * 100 + 600);
 }
 
+static void test_v25_l2_adversarial_clash_nuke_and_endgame_dfs(void) {
+    AI_WeightsConfig_t w = *Tableturf_AI_GetDefaultWeights();
+    AI_Decision_t moves[8];
+    AI_Decision_t best;
+    int32_t n;
+    int32_t safe_idx = -1;
+    int32_t exposed_idx = -1;
+    int32_t i;
+
+    /* 1. Stage 1.75 Adversarial Exposure Penalty:
+     * With enemy_sp=5 known via DeckSummary_t, a move placing normal cells inside distance <= 2
+     * of a live ENEMY_SPECIAL incurs a negative adversarial_score compared to an equal safe move. */
+    w.stages[1].w_territory = 0;
+    w.stages[1].w_mobility = 0;
+    w.stages[1].w_frontier = 0;
+    w.stages[1].w_advance = 0;
+    w.stages[1].w_adversarial = 120;
+    w.stages[1].p_dead_hole_1 = 0;
+    w.stages[1].p_dead_hole_2 = 0;
+    w.stages[1].w_near_sp = 0;
+    w.stages[1].w_sp_anchor = 0;
+
+    init_empty_packet(&g_pkt);
+    /* Isolated 2x2 Safe Pocket (4..5, 4..5) and Exposed Pocket (9..10, 9..10) => exact pool=2 */
+    fill_playable_rect(&g_pkt, 4, 5, 4, 5);
+    g_pkt.board[4][3] = (uint8_t)CELL_MY_NORMAL;
+    fill_playable_rect(&g_pkt, 9, 10, 9, 10);
+    g_pkt.board[9][8] = (uint8_t)CELL_MY_NORMAL;
+    fill_playable_rect(&g_pkt, 11, 14, 11, 14);
+    g_pkt.board[11][11] = (uint8_t)CELL_ENEMY_SPECIAL;
+    g_pkt.board[12][11] = (uint8_t)CELL_ENEMY_NORMAL;
+    g_pkt.turn_left = 6u;
+    g_pkt.my_sp = 0u;
+    g_pkt.deck_info.enemy_sp = 5u;
+    set_card_rect(&g_pkt.hand[0], 0, 0, 2, 2, 3u);
+
+    n = Tableturf_AI_ComputeTopMoves(&g_pkt, &w, moves, 8);
+    ASSERT_EQ(n, 2);
+    for (i = 0; i < n; ++i) {
+        if (moves[i].anchor_row == 4 && moves[i].anchor_col == 4) {
+            safe_idx = i;
+        }
+        if (moves[i].anchor_row == 9 && moves[i].anchor_col == 9) {
+            exposed_idx = i;
+        }
+    }
+    ASSERT_TRUE(safe_idx >= 0);
+    ASSERT_TRUE(exposed_idx >= 0);
+    ASSERT_TRUE(moves[exposed_idx].breakdown.adversarial_score < 0);
+    ASSERT_TRUE(moves[safe_idx].total_score > moves[exposed_idx].total_score);
+
+    /* 2. Endgame DFS (Turns 4..2) Root Strategic Pass-Into-SP Finisher:
+     * At turn_left=2, my_sp=2, hand[0] is a tiny 1x1 card (sp_cost=1) that only paints 1 empty cell,
+     * while hand[1] is a 3x3 card (sp_cost=3) that can SP-overwrite 9 ENEMY_NORMAL cells once unlocked.
+     * Endgame DFS must choose AI_ACTION_PASS discarding hand[0] to unleash hand[1] on Turn 1. */
+    w = *Tableturf_AI_GetDefaultWeights();
+    init_empty_packet(&g_pkt);
+    g_pkt.board[5][5] = (uint8_t)CELL_MY_SPECIAL;
+    g_pkt.board[5][6] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.board[5][7] = (uint8_t)CELL_EMPTY;
+    {
+        int32_t r, c;
+        for (r = 6; r <= 8; ++r) {
+            for (c = 6; c <= 8; ++c) {
+                g_pkt.board[r][c] = (uint8_t)CELL_ENEMY_NORMAL;
+            }
+        }
+    }
+    g_pkt.turn_left = 2u;
+    g_pkt.my_sp = 2u;
+    g_pkt.deck_info.enemy_sp = 0u;
+    set_card_1x1(&g_pkt.hand[0], 0, 0, 1u, false);
+    set_card_rect(&g_pkt.hand[1], 0, 0, 3, 3, 3u);
+
+    best = Tableturf_AI_ComputeBestMove(&g_pkt, &w);
+    ASSERT_EQ(best.action_type, (uint8_t)AI_ACTION_PASS);
+    ASSERT_EQ(best.card_slot, 0u);
+
+    /* 3. Turns 3 & 4 Endgame full-board sanity check with 4 multi-cell cards */
+    init_empty_packet(&g_pkt);
+    fill_playable_rect(&g_pkt, 2, 16, 3, 14);
+    g_pkt.board[13][8] = (uint8_t)CELL_MY_SPECIAL;
+    g_pkt.board[12][8] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.board[5][8] = (uint8_t)CELL_ENEMY_SPECIAL;
+    g_pkt.board[6][8] = (uint8_t)CELL_ENEMY_NORMAL;
+    g_pkt.turn_left = 3u;
+    g_pkt.my_sp = 4u;
+    g_pkt.deck_info.enemy_sp = 3u;
+    set_card_rect(&g_pkt.hand[0], 0, 0, 3, 4, 5u);
+    set_card_rect(&g_pkt.hand[1], 0, 0, 2, 4, 3u);
+    set_card_rect(&g_pkt.hand[2], 0, 0, 2, 3, 2u);
+    set_card_rect(&g_pkt.hand[3], 0, 0, 2, 2, 1u);
+
+    best = Tableturf_AI_ComputeBestMove(&g_pkt, &w);
+    ASSERT_TRUE(
+        best.action_type == (uint8_t)AI_ACTION_PLACE ||
+        best.action_type == (uint8_t)AI_ACTION_PASS
+    );
+    ASSERT_TRUE(best.card_slot < 4u);
+
+    g_pkt.turn_left = 4u;
+    best = Tableturf_AI_ComputeBestMove(&g_pkt, &w);
+    ASSERT_TRUE(
+        best.action_type == (uint8_t)AI_ACTION_PLACE ||
+        best.action_type == (uint8_t)AI_ACTION_PASS
+    );
+    ASSERT_TRUE(best.card_slot < 4u);
+}
+
 int main(void) {
     printf("Running Tableturf C99 Core Unit Tests...\n");
     RUN_TEST(test_protocol_layout_and_crc16);
@@ -1247,6 +1356,7 @@ int main(void) {
     RUN_TEST(test_fsm_preview_none_relocate_and_replan);
     RUN_TEST(test_v23_margin_voronoi_capacity_clash_and_mulligan);
     RUN_TEST(test_v24_l1_pass_sp_bugfix_mobility_and_sp_waste);
+    RUN_TEST(test_v25_l2_adversarial_clash_nuke_and_endgame_dfs);
 
     printf("\nSummary: %d/%d tests passed.\n", g_tests_run - g_tests_failed, g_tests_run);
     return (g_tests_failed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
