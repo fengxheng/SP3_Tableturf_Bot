@@ -242,3 +242,41 @@ def test_v30_nnue_feature_symmetry_and_bridge(bridge: TableturfCoreBridge) -> No
     assert int(fa.min()) >= -127 and int(fa.max()) <= 127
     assert np.array_equal(fa, fb)
     assert bridge.evaluate_nnue_state(pkt_a) == bridge.evaluate_nnue_features(fa, pkt_a.turn_left)
+
+
+def test_v30_nnue_trainer_parity_maps_and_decks(bridge: TableturfCoreBridge) -> None:
+    import random
+    from nnue_trainer import (
+        build_card_catalog,
+        load_extended_maps,
+        nnue_forward_quantized_c_exact,
+        parse_nnue_header,
+        sample_balanced_deck,
+    )
+
+    maps = load_extended_maps()
+    assert set(ARENA_MAP_NAMES).issubset(maps.keys())
+    catalog = build_card_catalog()
+    assert len(catalog) >= 30
+    deck = sample_balanced_deck(catalog, random.Random(7))
+    assert len(deck) == 15
+
+    w1, b1, w2, b2, w3, b3 = parse_nnue_header("core/nnue_weights.h")
+    rng = np.random.default_rng(77)
+    feats = rng.integers(-127, 128, size=(32, 64), dtype=np.int16)
+    turns = rng.integers(1, 13, size=(32,), dtype=np.uint8)
+    py_out = nnue_forward_quantized_c_exact(feats, turns, w1, b1, w2, b2, w3, b3)
+    for i in range(32):
+        assert int(py_out[i]) == bridge.evaluate_nnue_features(feats[i], int(turns[i]))
+
+    # Verify non-zero negative/positive truncation math matches C division rules
+    h2_dim = w3.shape[1]
+    nz_w1 = np.full_like(w1, 17)
+    nz_b1 = np.full_like(b1, -120)
+    nz_w2 = np.full_like(w2, -13)
+    nz_b2 = np.full_like(b2, 500)
+    nz_w3 = np.array([[5] * h2_dim, [-7] * h2_dim, [3] * h2_dim], dtype=np.int8)
+    nz_b3 = np.array([-333, 211, -95], dtype=np.int32)
+    out = nnue_forward_quantized_c_exact(feats, turns, nz_w1, nz_b1, nz_w2, nz_b2, nz_w3, nz_b3)
+    assert out.shape == (32,)
+    assert int(out.min()) >= -4000 and int(out.max()) <= 4000

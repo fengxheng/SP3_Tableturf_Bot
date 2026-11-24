@@ -1345,7 +1345,7 @@ static void test_v30_nnue_features_symmetry_and_quantized_eval(void) {
     int16_t feat_a[TT_NNUE_INPUT_DIM];
     int16_t feat_b[TT_NNUE_INPUT_DIM];
     AI_WeightsConfig_t w = *Tableturf_AI_GetDefaultWeights();
-    AI_Decision_t d_def, d_zero;
+    AI_Decision_t d_def_a, d_def_b, d_zero;
     int32_t val, i;
 
     init_empty_packet(&g_pkt);
@@ -1384,16 +1384,32 @@ static void test_v30_nnue_features_symmetry_and_quantized_eval(void) {
     val = Tableturf_NNUE_EvaluateFeatures(feat_a, g_pkt.turn_left);
     ASSERT_TRUE(val >= -4000 && val <= 4000);
     ASSERT_EQ(val, Tableturf_NNUE_EvaluateState(&g_pkt));
+    ASSERT_EQ(val, Tableturf_NNUE_EvaluateState(&pkt_b));
+
+    d_def_a = Tableturf_AI_ComputeBestMove(&g_pkt, NULL);
+    d_def_b = Tableturf_AI_ComputeBestMove(&pkt_b, NULL);
+    ASSERT_EQ(d_def_a.action_type, (uint8_t)AI_ACTION_PLACE);
+    ASSERT_EQ(d_def_b.action_type, (uint8_t)AI_ACTION_PLACE);
+    ASSERT_EQ(d_def_a.card_slot, d_def_b.card_slot);
+    ASSERT_EQ(d_def_a.use_sp, d_def_b.use_sp);
+    ASSERT_TRUE(Tableturf_AI_IsPlacementLegal(
+        &g_pkt, d_def_a.card_slot, d_def_a.rotation, d_def_a.use_sp, d_def_a.anchor_row, d_def_a.anchor_col
+    ));
+    ASSERT_TRUE(Tableturf_AI_IsPlacementLegal(
+        &pkt_b, d_def_b.card_slot, d_def_b.rotation, d_def_b.use_sp, d_def_b.anchor_row, d_def_b.anchor_col
+    ));
+    if (d_def_a.card_slot == 1u) {
+        ASSERT_EQ((int32_t)d_def_a.anchor_row + (int32_t)d_def_b.anchor_row + 2, 17);
+        ASSERT_EQ((int32_t)d_def_a.anchor_col + (int32_t)d_def_b.anchor_col + 2, 17);
+    }
+    ASSERT_TRUE(d_def_a.breakdown.nnue_score != 0);
 
     w.stages[0].w_nnue = 0;
     w.stages[1].w_nnue = 0;
     w.stages[2].w_nnue = 0;
-    d_def = Tableturf_AI_ComputeBestMove(&g_pkt, NULL);
     d_zero = Tableturf_AI_ComputeBestMove(&g_pkt, &w);
-    ASSERT_EQ(d_def.action_type, d_zero.action_type);
-    ASSERT_EQ(d_def.card_slot, d_zero.card_slot);
-    ASSERT_EQ(d_def.anchor_row, d_zero.anchor_row);
-    ASSERT_EQ(d_def.anchor_col, d_zero.anchor_col);
+    ASSERT_EQ(d_zero.action_type, (uint8_t)AI_ACTION_PLACE);
+    ASSERT_EQ(d_zero.breakdown.nnue_score, 0);
 }
 
 int main(void) {

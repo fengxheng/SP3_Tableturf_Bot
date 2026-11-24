@@ -1151,7 +1151,7 @@ STAGE_WEIGHT_BOUNDS: Dict[str, Tuple[int, int]] = {
     "w_adversarial": (0, 200),
     "p_sp_waste": (0, 1200),
     # V3.0 L3 NNUE Weight
-    "w_nnue": (0, 250),
+    "w_nnue": (0, 900),
 }
 
 

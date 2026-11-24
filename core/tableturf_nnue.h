@@ -9,8 +9,8 @@
 #include "tableturf_types.h"
 
 #define TT_NNUE_INPUT_DIM 64
-#define TT_NNUE_H1        64
-#define TT_NNUE_H2        32
+#define TT_NNUE_H1        96
+#define TT_NNUE_H2        48
 #define TT_NNUE_BUCKETS   3
 #define TT_NNUE_Q_SCALE   64
 

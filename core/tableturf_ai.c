@@ -122,7 +122,7 @@ static const int8_t s_dr4[4] = { -1,  1,  0,  0 };
 static const int8_t s_dc4[4] = {  0,  0, -1,  1 };
 
 /* -------------------------------------------------------------------------- */
-/* Flash-Resident Default Weights (V2.5 L1+L2 Calibrated Baseline)            */
+/* Flash-Resident Default Weights (V3.0 L3-NNUE Calibrated)                   */
 /* -------------------------------------------------------------------------- */
 
 const AI_WeightsConfig_t g_default_ai_weights = {
@@ -147,7 +147,7 @@ const AI_WeightsConfig_t g_default_ai_weights = {
             .w_mobility        = 16,
             .w_adversarial     = 40,
             .p_sp_waste        = 450,
-            .w_nnue            = 0
+            .w_nnue            = 300
         },
         /* Stage 1: Mid game (turns 8..3) — finish wall, farm safe SP, clean high-value SP breaches */
         {
@@ -169,7 +169,7 @@ const AI_WeightsConfig_t g_default_ai_weights = {
             .w_mobility        = 43,
             .w_adversarial     = 34,
             .p_sp_waste        = 450,
-            .w_nnue            = 0
+            .w_nnue            = 350
         },
         /* Stage 2: Late game (turns 2..1) — save single nuke for Turn 1 (p_sp=294 on T2, 0 on T1) */
         {
@@ -191,7 +191,7 @@ const AI_WeightsConfig_t g_default_ai_weights = {
             .w_mobility        = 30,
             .w_adversarial     = 42,
             .p_sp_waste        = 103,
-            .w_nnue            = 0
+            .w_nnue            = 50
         }
     },
     .ply2_discount_pct        = 40,
@@ -1814,12 +1814,13 @@ static int32_t tt_effective_ply2_discount(const AI_WeightsConfig_t *w, uint8_t t
     return d;
 }
 
-/* Guarantee mode diversity (Normal + SP-gaining Normal + SP) inside the Stage 2 2-Ply beam
- * so high-Ply1 SP moves never crowd out Normal->SP endgame sequences (e.g. Turn 2 NM -> Turn 1 SP). */
+/* Guarantee mode (Normal + SP-gaining + SP) and optional per-slot diversity inside the Stage 2 beam
+ * so high-Ply1 moves never crowd out Normal->SP endgame sequences or alternative cards re-ranked by NNUE. */
 static void tt_promote_diverse_beam(
     AI_Decision_t *pool,
     int32_t pool_count,
-    int32_t eval_n
+    int32_t eval_n,
+    bool slot_diverse
 ) {
     bool keep[TT_MAX_DIVERSE_POOL];
     int32_t kept = 0;
@@ -1866,6 +1867,35 @@ static void tt_promote_diverse_beam(
             kept++;
             norm_kept++;
             break;
+        }
+    }
+
+    /* 3.5 Slot-diverse quota when NNUE evaluates simultaneously in Stage 2 */
+    if (slot_diverse) {
+        int32_t slot;
+        for (slot = 0; slot < TT_HAND_CARD_COUNT && kept < eval_n; ++slot) {
+            bool has_slot = false;
+            for (i = 0; i < pool_count; ++i) {
+                if (keep[i] && (int32_t)pool[i].card_slot == slot) {
+                    has_slot = true;
+                    break;
+                }
+            }
+            if (has_slot) {
+                continue;
+            }
+            for (i = 0; i < pool_count; ++i) {
+                if (!keep[i] && (int32_t)pool[i].card_slot == slot) {
+                    keep[i] = true;
+                    kept++;
+                    if (pool[i].use_sp) {
+                        sp_kept++;
+                    } else {
+                        norm_kept++;
+                    }
+                    break;
+                }
+            }
         }
     }
 
@@ -3536,11 +3566,13 @@ static int32_t tt_compute_ranked_moves(
         return 0;
     }
 
-    /* Stage 1.5: Dual-Source BFS Territory Control + Hand Mobility + Flash-NNUE Pre-Ranking */
+    /* Stage 1.5: Dual-Source BFS Territory Control + Hand Mobility Pre-Ranking
+     * NOTE: Do NOT run NNUE on unilateral s_ply2_board here — NNUE is trained on simultaneous
+     * post-move boards and runs uniformly over the diverse Stage 2 beam in Stage 1.75. */
     {
         bool run_terr15 = (sum1.has_enemy_tile && stage1_w->w_territory > 0);
         bool run_mob15 = (stage1_w->w_mobility > 0 && state->turn_left >= 2u);
-        if (run_terr15 || run_mob15 || run_nnue) {
+        if (run_terr15 || run_mob15) {
             uint8_t eff_t1 = (state->turn_left > 0u) ? state->turn_left : 12u;
             uint8_t my_rem1 = (eff_t1 > 1u) ? (uint8_t)(eff_t1 - 1u) : 0u;
             bool count_owned1 = !sum1.has_contested_empty;
@@ -3557,35 +3589,21 @@ static int32_t tt_compute_ranked_moves(
                     int32_t terr_score = ((cand_terr - base_terr) * stage1_w->w_territory) / 8;
                     cand->breakdown.territory_score = terr_score;
                     cand->breakdown.ply1_score += terr_score;
-                } else if (run_nnue) {
-                    tt_bfs_empty_distances(s_ply2_board, false, s_dist_my);
-                    tt_bfs_empty_distances(s_ply2_board, true, s_dist_en);
                 }
-                if (run_mob15 || run_nnue) {
+                if (run_mob15) {
+                    int32_t mob_score;
                     sp_after = tt_estimate_sp_after_move(
                         s_ply2_board, &sum1, list, (int32_t)cand->anchor_row, (int32_t)cand->anchor_col,
                         state->my_sp, state->hand[cand->card_slot].sp_cost, cand->use_sp != 0u
                     );
-                }
-                if (run_mob15) {
-                    int32_t mob_score = tt_eval_candidate_mobility(
+                    mob_score = tt_eval_candidate_mobility(
                         s_ply2_board, state, &sum1, cand, list,
                         sp_after, nm_counts_ptr, stage1_w
                     );
                     cand->breakdown.mobility_score = mob_score;
                     cand->breakdown.ply1_score += mob_score;
                 }
-                if (run_nnue) {
-                    int16_t nn_feat[TT_NNUE_INPUT_DIM];
-                    int32_t nn_raw;
-                    tt_nnue_extract_features_internal(
-                        s_ply2_board, s_dist_my, s_dist_en, state, my_rem1,
-                        sp_after, sum1.resolved_enemy_sp, (uint32_t)(1u << cand->card_slot), nn_feat
-                    );
-                    nn_raw = Tableturf_NNUE_EvaluateFeatures(nn_feat, my_rem1);
-                    cand->breakdown.nnue_score = ((nn_raw - base_nnue) * stage1_w->w_nnue) / 100;
-                }
-                cand->total_score = cand->breakdown.ply1_score + cand->breakdown.nnue_score;
+                cand->total_score = cand->breakdown.ply1_score;
             }
             tt_sort_desc(s_diverse_pool, pool_count);
         }
@@ -3598,7 +3616,7 @@ static int32_t tt_compute_ranked_moves(
         int32_t target_beam = (state->turn_left == 2u) ? 16 : 10;
         int32_t eval_n = tt_min_i32(pool_count, target_beam);
 
-        tt_promote_diverse_beam(s_diverse_pool, pool_count, eval_n);
+        tt_promote_diverse_beam(s_diverse_pool, pool_count, eval_n, run_nnue);
         tt_eval_adversarial_candidates(
             s_work_board, state, &sum1, stage1_w, base_nnue, s_diverse_pool, eval_n
         );
@@ -3670,12 +3688,13 @@ static int32_t tt_compute_ranked_moves(
         const AI_StageWeights_t *stage2_w = tt_select_stage_weights(w, next_turn);
         int32_t eff_discount = tt_effective_ply2_discount(w, state->turn_left);
         int32_t ply2_k = (state->turn_left <= 3u) ? 6 : 2;
+        int32_t eff_beam = run_nnue ? tt_max_i32(beam_w, 12) : beam_w;
         int32_t target_beam = (state->turn_left == 2u)
                                   ? 16
-                                  : ((state->turn_left == 3u) ? tt_max_i32(beam_w, 12) : beam_w);
+                                  : ((state->turn_left == 3u) ? tt_max_i32(eff_beam, 12) : eff_beam);
         int32_t eval_n = tt_min_i32(pool_count, target_beam);
 
-        tt_promote_diverse_beam(s_diverse_pool, pool_count, eval_n);
+        tt_promote_diverse_beam(s_diverse_pool, pool_count, eval_n, run_nnue);
         tt_eval_adversarial_candidates(
             s_work_board, state, &sum1, stage1_w, base_nnue, s_diverse_pool, eval_n
         );
@@ -3934,6 +3953,8 @@ TT_API AI_Decision_t Tableturf_AI_ComputeBestMove(
         int32_t best_pass_p2 = 0;
         int32_t best_pass_nn = 0;
         int32_t base_nn = 0;
+        EnemyThreat_t pass_threats[TT_MAX_EN_THREATS];
+        int32_t pass_threat_cnt = 0;
 
         if (stage1_w->w_nnue > 0) {
             int16_t base_feat[TT_NNUE_INPUT_DIM];
@@ -3946,6 +3967,12 @@ TT_API AI_Decision_t Tableturf_AI_ComputeBestMove(
                 state->my_sp, sum1.resolved_enemy_sp, 0u, base_feat
             );
             base_nn = Tableturf_NNUE_EvaluateFeatures(base_feat, state->turn_left);
+            if (sum1.has_enemy_tile) {
+                tt_generate_enemy_threats(
+                    s_work_board, &sum1, sum1.resolved_enemy_sp, state->turn_left,
+                    pass_threats, &pass_threat_cnt
+                );
+            }
         }
 
         if (eg_disc >= 0) {
@@ -4032,11 +4059,67 @@ TT_API AI_Decision_t Tableturf_AI_ComputeBestMove(
             if (stage1_w->w_nnue > 0) {
                 int16_t nn_feat[TT_NNUE_INPUT_DIM];
                 uint8_t next_t = (uint8_t)(state->turn_left - 1u);
-                tt_nnue_extract_features_internal(
-                    s_work_board, s_base_dist_my, s_base_dist_en, state, next_t,
-                    sp_next, sum1.resolved_enemy_sp, (uint32_t)(1u << disc_slot), nn_feat
-                );
-                nnue_pass = ((Tableturf_NNUE_EvaluateFeatures(nn_feat, next_t) - base_nn) * stage1_w->w_nnue) / 100;
+                if (pass_threat_cnt > 0) {
+                    int32_t nn_w_sum = 0;
+                    int32_t nn_w_tot = 0;
+                    int32_t nn_worst = 2147483647;
+                    int32_t m;
+                    for (m = 0; m < pass_threat_cnt; ++m) {
+                        const CardCellList_t *elist =
+                            &s_en_rot_cells[pass_threats[m].tmpl_idx][pass_threats[m].rot];
+                        int32_t en_sp_after = (int32_t)sum1.resolved_enemy_sp;
+                        int32_t nn_sim;
+                        uint8_t u, ci;
+                        memcpy(s_sim_board, s_work_board, TT_BOARD_FLAT_SIZE);
+                        tt_apply_enemy_card_to_board(
+                            s_sim_board, elist, (int32_t)pass_threats[m].r0, (int32_t)pass_threats[m].c0
+                        );
+                        if (pass_threats[m].use_sp) {
+                            en_sp_after -= (pass_threats[m].tmpl_idx == 4u) ? 5 : 3;
+                            if (en_sp_after < 0) en_sp_after = 0;
+                        }
+                        for (u = 0u; u < sum1.enemy_unact_sp_count; ++u) {
+                            if (tt_count_filled_8nb(
+                                    s_sim_board, sum1.enemy_unact_sp[u].r, sum1.enemy_unact_sp[u].c
+                                ) == 8u) {
+                                en_sp_after++;
+                            }
+                        }
+                        for (ci = 0u; ci < elist->count; ++ci) {
+                            if (elist->cells[ci].is_special) {
+                                int32_t sr = (int32_t)pass_threats[m].r0 + elist->cells[ci].dr;
+                                int32_t sc_c = (int32_t)pass_threats[m].c0 + elist->cells[ci].dc;
+                                if (tt_count_filled_8nb(s_sim_board, sr, sc_c) == 8u) {
+                                    en_sp_after++;
+                                }
+                            }
+                        }
+                        if (en_sp_after > 30) en_sp_after = 30;
+                        tt_bfs_empty_distances(s_sim_board, false, s_dist_my);
+                        tt_bfs_empty_distances(s_sim_board, true, s_dist_en);
+                        tt_nnue_extract_features_internal(
+                            s_sim_board, s_dist_my, s_dist_en, state, next_t,
+                            sp_next, (uint8_t)en_sp_after, (uint32_t)(1u << disc_slot), nn_feat
+                        );
+                        nn_sim = Tableturf_NNUE_EvaluateFeatures(nn_feat, next_t);
+                        nn_w_sum += nn_sim * pass_threats[m].weight;
+                        nn_w_tot += pass_threats[m].weight;
+                        if (nn_sim < nn_worst) {
+                            nn_worst = nn_sim;
+                        }
+                    }
+                    if (nn_w_tot > 0) {
+                        int32_t nn_mean = nn_w_sum / nn_w_tot;
+                        int32_t nn_adv = (60 * nn_mean + 40 * nn_worst) / 100;
+                        nnue_pass = ((nn_adv - base_nn) * stage1_w->w_nnue) / 100;
+                    }
+                } else {
+                    tt_nnue_extract_features_internal(
+                        s_work_board, s_base_dist_my, s_base_dist_en, state, next_t,
+                        sp_next, sum1.resolved_enemy_sp, (uint32_t)(1u << disc_slot), nn_feat
+                    );
+                    nnue_pass = ((Tableturf_NNUE_EvaluateFeatures(nn_feat, next_t) - base_nn) * stage1_w->w_nnue) / 100;
+                }
             }
             pass_eg_total = 120 + nnue_pass + (cont_pass * 95) / 100;
             if (pass_eg_total > best_pass_total) {

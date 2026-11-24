@@ -35,7 +35,7 @@ TT_API int32_t Tableturf_NNUE_EvaluateFeatures(
         return 0;
     }
 
-    /* Layer 1: Linear(64 -> 64) + ClippedReLU[0, 127] */
+    /* Layer 1: Linear(64 -> 96) + ClippedReLU[0, 127] */
     for (i = 0; i < TT_NNUE_H1; ++i) {
         int32_t acc = g_nnue_b1[i];
         const int8_t *w_row = g_nnue_w1[i];
@@ -45,7 +45,7 @@ TT_API int32_t Tableturf_NNUE_EvaluateFeatures(
         h1[i] = tt_nnue_clipped_relu(acc);
     }
 
-    /* Layer 2: Linear(64 -> 32) + ClippedReLU[0, 127] */
+    /* Layer 2: Linear(96 -> 48) + ClippedReLU[0, 127] */
     for (i = 0; i < TT_NNUE_H2; ++i) {
         int32_t acc = g_nnue_b2[i];
         const int8_t *w_row = g_nnue_w2[i];
@@ -55,7 +55,7 @@ TT_API int32_t Tableturf_NNUE_EvaluateFeatures(
         h2[i] = tt_nnue_clipped_relu(acc);
     }
 
-    /* Layer 3: Linear(32 -> 3) phase heads */
+    /* Layer 3: Linear(48 -> 3) phase heads */
     for (i = 0; i < TT_NNUE_BUCKETS; ++i) {
         int32_t acc = g_nnue_b3[i];
         const int8_t *w_row = g_nnue_w3[i];
