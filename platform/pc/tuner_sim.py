@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import ctypes
 import json
 import os
 import random
@@ -32,7 +33,7 @@ import time
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -44,6 +45,7 @@ if str(_PC_DIR) not in sys.path:
 from protocol import (
     BOARD_MAX_SIZE,
     CARD_GRID_SIZE,
+    DECK_UNKNOWN,
     PACKET_SIZE,
     BoardCell,
     CardCell,
@@ -52,7 +54,7 @@ from protocol import (
     HandCardInfo,
     TableturfStatePacket,
 )
-from py_bridge import AIActionType, StageWeights, TableturfCoreBridge, WeightsConfig
+from py_bridge import AIActionType, AIDecision, ScoreBreakdown, StageWeights, TableturfCoreBridge, WeightsConfig
 
 
 # ---------------------------------------------------------------------------
@@ -514,7 +516,7 @@ def _extract_placed_cells(
     return out
 
 
-def _make_deck_summary(remaining_deck: Sequence[HandCardInfo]) -> DeckSummary:
+def _make_deck_summary(remaining_deck: Sequence[HandCardInfo], enemy_sp: int = DECK_UNKNOWN) -> DeckSummary:
     has_1 = 1 if any(c.cell_count == 1 for c in remaining_deck) else 0
     has_2 = 1 if any(c.cell_count == 2 for c in remaining_deck) else 0
     rem_big = sum(1 for c in remaining_deck if c.cell_count >= 10)
@@ -522,7 +524,7 @@ def _make_deck_summary(remaining_deck: Sequence[HandCardInfo]) -> DeckSummary:
         has_1cell_card=has_1,
         has_2cell_card=has_2,
         rem_big_cards=min(254, rem_big),
-        reserved=0,
+        enemy_sp=min(30, max(0, int(enemy_sp))) if enemy_sp != DECK_UNKNOWN else DECK_UNKNOWN,
     )
 
 
@@ -571,7 +573,9 @@ class TableturfMatchSim:
         map_name: str = "main_street",
         deck_a_name: str = "starter_balanced",
         deck_b_name: str = "starter_balanced",
+        bridge_b: Optional[TableturfCoreBridge] = None,
     ) -> MatchResult:
+        b_engine = bridge_b if bridge_b is not None else self.bridge
         rng = random.Random(seed)
         mspec = self.maps[map_name]
         board = mspec.create_initial_board()
@@ -601,7 +605,7 @@ class TableturfMatchSim:
                 hand=hand,
                 board=board if is_a else _swap_board_perspective_bbox(board, r_sum, c_sum),
             )
-            dec_m = self.bridge.compute_best_move(pkt_m, w)
+            dec_m = (self.bridge if is_a else b_engine).compute_best_move(pkt_m, w)
             if dec_m.action_type == AIActionType.MULLIGAN_REDRAW:
                 deck.extend(hand)
                 rng.shuffle(deck)
@@ -616,7 +620,7 @@ class TableturfMatchSim:
                 cursor_slot=0,
                 board_center_row=center_r,
                 board_center_col=center_c,
-                deck_info=_make_deck_summary(deck_a),
+                deck_info=_make_deck_summary(deck_a, enemy_sp=sp_b),
                 hand=hand_a,
                 board=board,
             )
@@ -628,13 +632,13 @@ class TableturfMatchSim:
                 cursor_slot=0,
                 board_center_row=center_r,
                 board_center_col=center_c,
-                deck_info=_make_deck_summary(deck_b),
+                deck_info=_make_deck_summary(deck_b, enemy_sp=sp_a),
                 hand=hand_b,
                 board=_swap_board_perspective_bbox(board, r_sum, c_sum),
             )
 
             dec_a = self.bridge.compute_best_move(pkt_a, weights_a)
-            dec_b = self.bridge.compute_best_move(pkt_b, weights_b)
+            dec_b = b_engine.compute_best_move(pkt_b, weights_b)
 
             # Collect cell intentions in canonical (Player A) board coordinates
             cells_a: Dict[Tuple[int, int], bool] = {}
@@ -738,13 +742,177 @@ class TableturfMatchSim:
 # Multi-Core Parallel Evaluation & Match Scheduling
 # ---------------------------------------------------------------------------
 
+class _V23StageWeights(ctypes.Structure):
+    _fields_ = [
+        ("w_area", ctypes.c_int32),
+        ("w_sp_gain", ctypes.c_int32),
+        ("w_near_sp", ctypes.c_int32),
+        ("w_advance", ctypes.c_int32),
+        ("w_block", ctypes.c_int32),
+        ("p_sp_unit", ctypes.c_int32),
+        ("p_dead_hole_1", ctypes.c_int32),
+        ("p_dead_hole_2", ctypes.c_int32),
+        ("pass_threshold", ctypes.c_int32),
+        ("w_frontier", ctypes.c_int32),
+        ("w_territory", ctypes.c_int32),
+        ("p_enemy_sp", ctypes.c_int32),
+        ("w_sp_anchor", ctypes.c_int32),
+        ("w_enemy_overwrite", ctypes.c_int32),
+        ("w_big_card", ctypes.c_int32),
+    ]
+
+
+class _V23WeightsConfig(ctypes.Structure):
+    _fields_ = [
+        ("stages", _V23StageWeights * 3),
+        ("ply2_discount_pct", ctypes.c_int32),
+        ("beam_width", ctypes.c_int32),
+        ("mulligan_min_total_cells", ctypes.c_int32),
+        ("mulligan_max_total_cells", ctypes.c_int32),
+        ("mulligan_min_big_cards", ctypes.c_int32),
+        ("mulligan_max_big_cards", ctypes.c_int32),
+    ]
+
+
+class _V23ScoreBreakdown(ctypes.Structure):
+    _fields_ = [
+        ("area_score", ctypes.c_int32),
+        ("sp_gain_score", ctypes.c_int32),
+        ("near_sp_score", ctypes.c_int32),
+        ("advance_score", ctypes.c_int32),
+        ("block_score", ctypes.c_int32),
+        ("sp_cost_penalty", ctypes.c_int32),
+        ("dead_hole_penalty", ctypes.c_int32),
+        ("frontier_score", ctypes.c_int32),
+        ("territory_score", ctypes.c_int32),
+        ("enemy_sp_penalty", ctypes.c_int32),
+        ("sp_anchor_score", ctypes.c_int32),
+        ("ply1_score", ctypes.c_int32),
+        ("ply2_score", ctypes.c_int32),
+    ]
+
+
+class _V23Decision(ctypes.Structure):
+    _fields_ = [
+        ("action_type", ctypes.c_uint8),
+        ("card_slot", ctypes.c_uint8),
+        ("rotation", ctypes.c_uint8),
+        ("use_sp", ctypes.c_uint8),
+        ("anchor_row", ctypes.c_int8),
+        ("anchor_col", ctypes.c_int8),
+        ("reserved", ctypes.c_uint8 * 2),
+        ("total_score", ctypes.c_int32),
+        ("breakdown", _V23ScoreBreakdown),
+    ]
+
+
+class LegacyV23CoreBridge:
+    """ABI-exact bridge for frozen V2.3 DLL (15-field StageWeights, 13-field ScoreBreakdown)."""
+
+    def __init__(self, lib_path: Union[str, Path]) -> None:
+        self.lib_path = Path(lib_path)
+        self._lib = ctypes.CDLL(str(self.lib_path))
+        self._lib.Tableturf_AI_ComputeBestMove.argtypes = [
+            ctypes.c_char_p,
+            ctypes.POINTER(_V23WeightsConfig),
+        ]
+        self._lib.Tableturf_AI_ComputeBestMove.restype = _V23Decision
+
+    def compute_best_move(
+        self,
+        packet: TableturfStatePacket,
+        weights: Optional[WeightsConfig] = None,
+    ) -> AIDecision:
+        raw = packet.pack()
+        w_ptr = None
+        if weights is not None:
+            st_arr = (_V23StageWeights * 3)(
+                *[
+                    _V23StageWeights(
+                        int(s.w_area), int(s.w_sp_gain), int(s.w_near_sp), int(s.w_advance),
+                        int(s.w_block), int(s.p_sp_unit), int(s.p_dead_hole_1), int(s.p_dead_hole_2),
+                        int(s.pass_threshold), int(s.w_frontier), int(s.w_territory), int(s.p_enemy_sp),
+                        int(s.w_sp_anchor), int(s.w_enemy_overwrite), int(s.w_big_card),
+                    )
+                    for s in weights.stages
+                ]
+            )
+            c_w = _V23WeightsConfig(
+                st_arr,
+                int(weights.ply2_discount_pct),
+                int(weights.beam_width),
+                int(weights.mulligan_min_total_cells),
+                int(weights.mulligan_max_total_cells),
+                int(weights.mulligan_min_big_cards),
+                int(weights.mulligan_max_big_cards),
+            )
+            w_ptr = ctypes.byref(c_w)
+        c_dec = self._lib.Tableturf_AI_ComputeBestMove(raw, w_ptr)
+        bd = c_dec.breakdown
+        return AIDecision(
+            action_type=AIActionType(int(c_dec.action_type)),
+            card_slot=int(c_dec.card_slot),
+            rotation=int(c_dec.rotation),
+            use_sp=int(c_dec.use_sp),
+            anchor_row=int(c_dec.anchor_row),
+            anchor_col=int(c_dec.anchor_col),
+            total_score=int(c_dec.total_score),
+            breakdown=ScoreBreakdown(
+                area_score=int(bd.area_score),
+                sp_gain_score=int(bd.sp_gain_score),
+                near_sp_score=int(bd.near_sp_score),
+                advance_score=int(bd.advance_score),
+                block_score=int(bd.block_score),
+                sp_cost_penalty=int(bd.sp_cost_penalty),
+                dead_hole_penalty=int(bd.dead_hole_penalty),
+                frontier_score=int(bd.frontier_score),
+                territory_score=int(bd.territory_score),
+                enemy_sp_penalty=int(bd.enemy_sp_penalty),
+                sp_anchor_score=int(bd.sp_anchor_score),
+                ply1_score=int(bd.ply1_score),
+                ply2_score=int(bd.ply2_score),
+            ),
+        )
+
+
 _WORKER_SIM: Optional[TableturfMatchSim] = None
+_WORKER_LEGACY_CACHE: Dict[str, Tuple[LegacyV23CoreBridge, TableturfMatchSim]] = {}
 
 
 def _worker_init() -> None:
     global _WORKER_SIM
     bridge = TableturfCoreBridge()
     _WORKER_SIM = TableturfMatchSim(bridge)
+
+
+def _worker_eval_cross_pair_batch(
+    payload: Tuple[str, Optional[dict], Optional[dict], List[Tuple[str, str, str, int]]]
+) -> List[Tuple[str, float, int]]:
+    """Run paired side-swapped cross-DLL matches (current DLL vs frozen V2.3 DLL)."""
+    assert _WORKER_SIM is not None
+    opp_dll, w_chal_d, w_opp_d, sched_chunk = payload
+    if opp_dll not in _WORKER_LEGACY_CACHE:
+        b_opp = LegacyV23CoreBridge(opp_dll)
+        _WORKER_LEGACY_CACHE[opp_dll] = (b_opp, TableturfMatchSim(b_opp))
+    b_opp, sim_opp = _WORKER_LEGACY_CACHE[opp_dll]
+    w_chal = _weights_from_dict(w_chal_d) if w_chal_d is not None else None
+    w_opp = _weights_from_dict(w_opp_d) if w_opp_d is not None else None
+    out: List[Tuple[str, float, int]] = []
+    for map_name, deck_a, deck_b, seed in sched_chunk:
+        r1 = _WORKER_SIM.play_match(
+            w_chal, w_opp, seed=seed, map_name=map_name,
+            deck_a_name=deck_a, deck_b_name=deck_b, bridge_b=b_opp,
+        )
+        r2 = sim_opp.play_match(
+            w_opp, w_chal, seed=seed, map_name=map_name,
+            deck_a_name=deck_a, deck_b_name=deck_b, bridge_b=_WORKER_SIM.bridge,
+        )
+        d1 = r1.diff
+        d2 = -r2.diff
+        w1 = 1.0 if d1 > 0 else (0.5 if d1 == 0 else 0.0)
+        w2 = 1.0 if d2 > 0 else (0.5 if d2 == 0 else 0.0)
+        out.append((map_name, w1 + w2, d1 + d2))
+    return out
 
 
 def _weights_from_dict(d: dict) -> WeightsConfig:
@@ -905,6 +1073,63 @@ def evaluate_matchup_suite(
     return total_wins / total_games, total_diff / total_games, per_map
 
 
+def evaluate_cross_dll_suite(
+    challenger_weights: Optional[WeightsConfig],
+    opponent_dll_path: Union[str, Path],
+    opponent_weights: Optional[WeightsConfig],
+    schedule: Sequence[Tuple[str, str, str, int]],
+    sim_chal: Optional[TableturfMatchSim] = None,
+    pool: Optional[ProcessPoolExecutor] = None,
+    workers: int = 1,
+) -> Tuple[float, float, Dict[str, Tuple[float, float]]]:
+    """Evaluate current C99 DLL vs frozen legacy V2.3 DLL across a paired schedule."""
+    if not schedule:
+        return 0.5, 0.0, {}
+
+    results: List[Tuple[str, float, int]] = []
+    if pool is not None and workers > 1 and len(schedule) >= 2:
+        w_chal_d = asdict(challenger_weights) if challenger_weights is not None else None
+        w_opp_d = asdict(opponent_weights) if opponent_weights is not None else None
+        n_chunks = min(len(schedule), workers * 2)
+        chunks: List[List[Tuple[str, str, str, int]]] = [[] for _ in range(n_chunks)]
+        for idx, item in enumerate(schedule):
+            chunks[idx % n_chunks].append(item)
+        payloads = [(str(opponent_dll_path), w_chal_d, w_opp_d, ch) for ch in chunks if ch]
+        for batch_res in pool.map(_worker_eval_cross_pair_batch, payloads):
+            results.extend(batch_res)
+    else:
+        assert sim_chal is not None
+        b_opp = LegacyV23CoreBridge(opponent_dll_path)
+        sim_opp = TableturfMatchSim(b_opp)
+        for map_name, deck_a, deck_b, seed in schedule:
+            r1 = sim_chal.play_match(
+                challenger_weights, opponent_weights, seed=seed, map_name=map_name,
+                deck_a_name=deck_a, deck_b_name=deck_b, bridge_b=b_opp,
+            )
+            r2 = sim_opp.play_match(
+                opponent_weights, challenger_weights, seed=seed, map_name=map_name,
+                deck_a_name=deck_a, deck_b_name=deck_b, bridge_b=sim_chal.bridge,
+            )
+            d1 = r1.diff
+            d2 = -r2.diff
+            w1 = 1.0 if d1 > 0 else (0.5 if d1 == 0 else 0.0)
+            w2 = 1.0 if d2 > 0 else (0.5 if d2 == 0 else 0.0)
+            results.append((map_name, w1 + w2, d1 + d2))
+
+    total_games = len(results) * 2
+    total_wins = sum(r[1] for r in results)
+    total_diff = sum(r[2] for r in results)
+    map_acc: Dict[str, List[float]] = {}
+    for m_name, w_pair, d_pair in results:
+        if m_name not in map_acc:
+            map_acc[m_name] = [0.0, 0.0, 0.0]
+        map_acc[m_name][0] += w_pair
+        map_acc[m_name][1] += float(d_pair)
+        map_acc[m_name][2] += 2.0
+    per_map = {m: (vals[0] / vals[2], vals[1] / vals[2]) for m, vals in map_acc.items()}
+    return total_wins / total_games, total_diff / total_games, per_map
+
+
 # ---------------------------------------------------------------------------
 # Evolutionary Variation Operators (V2.1 Full 15-Dim Stage Search + Crossover)
 # ---------------------------------------------------------------------------
@@ -926,6 +1151,10 @@ STAGE_WEIGHT_BOUNDS: Dict[str, Tuple[int, int]] = {
     "w_sp_anchor": (0, 160),
     "w_enemy_overwrite": (0, 200),
     "w_big_card": (0, 160),
+    # V2.4/V2.5 L1+L2 Fields
+    "w_mobility": (0, 200),
+    "w_adversarial": (0, 200),
+    "p_sp_waste": (0, 1200),
 }
 
 

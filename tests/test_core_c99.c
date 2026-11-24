@@ -65,7 +65,7 @@ static void init_empty_packet(TableturfStatePacket_t *p) {
     p->deck_info.has_1cell_card = TT_DECK_UNKNOWN;
     p->deck_info.has_2cell_card = TT_DECK_UNKNOWN;
     p->deck_info.rem_big_cards = TT_DECK_UNKNOWN;
-    p->deck_info.reserved = TT_DECK_UNKNOWN;
+    p->deck_info.enemy_sp = TT_DECK_UNKNOWN;
     memset(p->board, (int)CELL_WALL, sizeof(p->board));
 }
 
@@ -200,6 +200,9 @@ static void test_dead_hole_1cell_and_2cell_rules(void) {
     w.stages[0].w_sp_anchor = 0;
     w.stages[0].w_enemy_overwrite = 0;
     w.stages[0].w_big_card = 0;
+    w.stages[0].w_mobility = 0;
+    w.stages[0].w_adversarial = 0;
+    w.stages[0].p_sp_waste = 0;
     w.stages[0].p_dead_hole_1 = 800;
     w.stages[0].p_dead_hole_2 = 400;
 
@@ -275,6 +278,9 @@ static void test_dynamic_enemy_centroid_advance(void) {
     w.stages[0].w_sp_anchor = 0;
     w.stages[0].w_enemy_overwrite = 0;
     w.stages[0].w_big_card = 0;
+    w.stages[0].w_mobility = 0;
+    w.stages[0].w_adversarial = 0;
+    w.stages[0].p_sp_waste = 0;
     w.stages[0].p_dead_hole_1 = 0;
     w.stages[0].p_dead_hole_2 = 0;
     w.stages[0].pass_threshold = -10000;
@@ -674,6 +680,9 @@ static void test_v21_anti_enemy_sp_chokepoint_wall_and_endgame(void) {
     w.stages[1].w_advance = 0;
     w.stages[1].w_block = 40;
     w.stages[1].p_enemy_sp = 600;
+    w.stages[1].w_mobility = 0;
+    w.stages[1].w_adversarial = 0;
+    w.stages[1].p_sp_waste = 0;
     w.stages[1].pass_threshold = -10000;
     dec = Tableturf_AI_ComputeBestMove(&g_pkt, &w);
     ASSERT_EQ(dec.action_type, AI_ACTION_PLACE);
@@ -1092,6 +1101,9 @@ static void test_v23_margin_voronoi_capacity_clash_and_mulligan(void) {
     w.stages[0].p_enemy_sp = 0;
     w.stages[0].w_sp_anchor = 0;
     w.stages[0].w_big_card = 100;
+    w.stages[0].w_mobility = 0;
+    w.stages[0].w_adversarial = 0;
+    w.stages[0].p_sp_waste = 0;
     w.stages[0].pass_threshold = -10000;
 
     init_empty_packet(&g_pkt);
@@ -1131,6 +1143,94 @@ static void test_v23_margin_voronoi_capacity_clash_and_mulligan(void) {
     ASSERT_EQ(dec.action_type, AI_ACTION_MULLIGAN_REDRAW);
 }
 
+/* -------------------------------------------------------------------------- */
+/* Test 14: V2.4 L1 Pass-SP Fix, Hand Mobility/Urgency & SP Waste Guard       */
+/* -------------------------------------------------------------------------- */
+
+static void test_v24_l1_pass_sp_bugfix_mobility_and_sp_waste(void) {
+    AI_WeightsConfig_t w = *Tableturf_AI_GetDefaultWeights();
+    AI_Decision_t dec;
+    AI_Decision_t moves[4];
+    int32_t n, r, c;
+
+    /* 1. Turn-2 Pass-Into-SP-Nuke with already-affordable 5 SP (real 224227 Turn 2 regression):
+     * All 4 cards have nm==0 (no EMPTY cells), only SP moves exist on ENEMY_NORMAL around (5,5).
+     * Playing 5-SP finisher S1 now leaves sp_after==0 -> Turn 1 forced Pass (-100000).
+     * Passing Turn 2 (discarding small S0) and firing S1 SP on Turn 1 MUST win! */
+    init_empty_packet(&g_pkt);
+    fill_playable_rect(&g_pkt, 2, 8, 2, 8);
+    for (r = 2; r <= 8; ++r) {
+        for (c = 2; c <= 8; ++c) {
+            g_pkt.board[r][c] = (uint8_t)CELL_ENEMY_NORMAL;
+        }
+    }
+    g_pkt.board[5][5] = (uint8_t)CELL_MY_SPECIAL;
+    g_pkt.turn_left = 2u;
+    g_pkt.my_sp = 5u;
+    set_card_rect(&g_pkt.hand[0], 0, 0, 2, 4, 3u); /* 8c / 3sp (nm==0) */
+    set_card_rect(&g_pkt.hand[1], 0, 0, 2, 7, 5u); /* 14c / 5sp finisher (nm==0) */
+    set_card_rect(&g_pkt.hand[2], 0, 0, 2, 5, 4u); /* 10c / 4sp (nm==0) */
+    set_card_rect(&g_pkt.hand[3], 0, 0, 3, 4, 5u); /* 12c / 5sp (nm==0) */
+    dec = Tableturf_AI_ComputeBestMove(&g_pkt, NULL);
+    ASSERT_EQ(dec.action_type, AI_ACTION_PASS);
+    ASSERT_EQ(dec.card_slot, 0); /* Discards smallest 8c card, keeps 14c finisher for Turn 1! */
+
+    /* 2. Hand mobility brick prevention (isolated w_mobility):
+     * 3x7 open pocket at rows 6..8, cols 4..10 anchored by MY_NORMAL along row 5.
+     * Slot 0 is 3x3 (9c) and Slot 1 is 2x4 (8c).
+     * Placing 3x3 in middle cols 5..7 leaves at most 3x3 pockets -> bricks 2x4 (after_nm==0)!
+     * Placing 3x3 cleanly at edge col 4 or col 8 leaves a 3x4 pocket -> preserves 2x4! */
+    w = *Tableturf_AI_GetDefaultWeights();
+    w.ply2_discount_pct = 0;
+    w.stages[1].w_area = 100;
+    w.stages[1].w_advance = 0;
+    w.stages[1].w_block = 0;
+    w.stages[1].w_frontier = 0;
+    w.stages[1].w_territory = 0;
+    w.stages[1].w_sp_gain = 0;
+    w.stages[1].w_near_sp = 0;
+    w.stages[1].p_dead_hole_1 = 0;
+    w.stages[1].p_dead_hole_2 = 0;
+    w.stages[1].p_enemy_sp = 0;
+    w.stages[1].w_sp_anchor = 0;
+    w.stages[1].w_big_card = 0;
+    w.stages[1].w_mobility = 120;
+    w.stages[1].w_adversarial = 0;
+    w.stages[1].pass_threshold = -10000;
+
+    init_empty_packet(&g_pkt);
+    fill_playable_rect(&g_pkt, 5, 8, 4, 10);
+    for (c = 4; c <= 10; ++c) {
+        g_pkt.board[5][c] = (uint8_t)CELL_MY_NORMAL;
+    }
+    g_pkt.turn_left = 7u;
+    set_card_rect(&g_pkt.hand[0], 0, 0, 3, 3, 4u); /* 3x3 (9c) */
+    set_card_rect(&g_pkt.hand[1], 0, 0, 2, 4, 3u); /* 2x4 (8c) */
+    n = Tableturf_AI_ComputeTopMoves(&g_pkt, &w, moves, 4);
+    ASSERT_TRUE(n >= 2);
+    ASSERT_EQ(moves[0].card_slot, 0);
+    ASSERT_TRUE(moves[0].anchor_col == 4 || moves[0].anchor_col == 8);
+    ASSERT_TRUE(moves[0].breakdown.mobility_score >= 0);
+
+    /* 3. Mid-game low-overwrite SP waste penalty:
+     * At turn_left=6 with non-surplus my_sp=3, an SP attack overwriting 0 enemy tiles and gaining
+     * 0 SP incurs p_sp_waste in sp_cost_penalty! */
+    w = *Tableturf_AI_GetDefaultWeights();
+    w.ply2_discount_pct = 0;
+    w.stages[1].p_sp_unit = 100;
+    w.stages[1].p_sp_waste = 600;
+    init_empty_packet(&g_pkt);
+    g_pkt.board[5][5] = (uint8_t)CELL_MY_SPECIAL;
+    g_pkt.board[5][6] = (uint8_t)CELL_MY_NORMAL; /* Surrounded by WALL: only SP overwrite is legal */
+    g_pkt.turn_left = 6u;
+    g_pkt.my_sp = 3u;
+    set_card_1x1(&g_pkt.hand[0], 0, 0, 3u, false);
+    n = Tableturf_AI_ComputeTopMoves(&g_pkt, &w, moves, 1);
+    ASSERT_EQ(n, 1);
+    ASSERT_EQ(moves[0].use_sp, 1);
+    ASSERT_EQ(moves[0].breakdown.sp_cost_penalty, 3 * 100 + 600);
+}
+
 int main(void) {
     printf("Running Tableturf C99 Core Unit Tests...\n");
     RUN_TEST(test_protocol_layout_and_crc16);
@@ -1146,6 +1246,7 @@ int main(void) {
     RUN_TEST(test_v22_sp_cleanliness_diverse_beam_and_near_sp);
     RUN_TEST(test_fsm_preview_none_relocate_and_replan);
     RUN_TEST(test_v23_margin_voronoi_capacity_clash_and_mulligan);
+    RUN_TEST(test_v24_l1_pass_sp_bugfix_mobility_and_sp_waste);
 
     printf("\nSummary: %d/%d tests passed.\n", g_tests_run - g_tests_failed, g_tests_run);
     return (g_tests_failed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;

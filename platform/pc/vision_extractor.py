@@ -34,6 +34,7 @@ from vision.board_detector import BoardDetectionResult, BoardDetector
 from vision.capture_device import list_capture_devices, resolve_capture_source
 from vision.config import MapConfig, create_default_config
 from vision.debug_overlay import render_debug_overlay
+from vision.deck_tracker import MatchDeckTracker
 from vision.hand_detector import HandDetectionResult, HandDetector
 from vision.map_detector import MapAutoDetector, discover_map_configs
 from vision.match_recorder import MatchAutoRecorder
@@ -96,6 +97,7 @@ class VisionExtractor:
         self.turn_ocr = turn_ocr if turn_ocr is not None else TurnOCR(config.turn_counter)
         self.hand_detector = HandDetector(config)
         self.board_detector = BoardDetector(config)
+        self.deck_tracker = MatchDeckTracker()
         self.preview_tracker = PreviewTracker(config.board, config.wall_mask_array())
         self.map_detector: Optional[MapAutoDetector] = (
             MapAutoDetector(
@@ -120,6 +122,7 @@ class VisionExtractor:
         self.phase_detector.reset()
         self.hand_detector.reset_latch()
         self.board_detector.reset_match_state()
+        self.deck_tracker.reset_match()
         if self.map_detector is not None:
             self.map_detector.reset()
         self._seq_num = 0
@@ -250,6 +253,15 @@ class VisionExtractor:
                 preview_col=PREVIEW_NONE,
             )
 
+        deck_summary = self.deck_tracker.update(
+            board=board_res.board,
+            hand=hand_res.hand,
+            phase=phase,
+            turn_left=turn_left,
+            hand_latched=hand_res.latched,
+            clean_board_ready=allow_clean_latch,
+        )
+
         self._seq_num = (self._seq_num + 1) & 0xFFFF
         packet = TableturfStatePacket(
             seq_num=self._seq_num,
@@ -262,7 +274,7 @@ class VisionExtractor:
             board_center_col=self.config.board.center_col,
             preview_row=preview_res.preview_row,
             preview_col=preview_res.preview_col,
-            deck_info=DeckSummary(),
+            deck_info=deck_summary,
             hand=hand_res.hand,
             board=board_res.board,
         )

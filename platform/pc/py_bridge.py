@@ -58,6 +58,9 @@ class _CStageWeights(ctypes.Structure):
         ("w_sp_anchor", ctypes.c_int32),
         ("w_enemy_overwrite", ctypes.c_int32),
         ("w_big_card", ctypes.c_int32),
+        ("w_mobility", ctypes.c_int32),
+        ("w_adversarial", ctypes.c_int32),
+        ("p_sp_waste", ctypes.c_int32),
     ]
 
 
@@ -88,6 +91,8 @@ class _CScoreBreakdown(ctypes.Structure):
         ("sp_anchor_score", ctypes.c_int32),
         ("ply1_score", ctypes.c_int32),
         ("ply2_score", ctypes.c_int32),
+        ("mobility_score", ctypes.c_int32),
+        ("adversarial_score", ctypes.c_int32),
     ]
 
 
@@ -185,6 +190,9 @@ class StageWeights:
     w_sp_anchor: int = 60
     w_enemy_overwrite: int = 40
     w_big_card: int = 28
+    w_mobility: int = 0
+    w_adversarial: int = 0
+    p_sp_waste: int = 0
 
     def to_c(self) -> _CStageWeights:
         return _CStageWeights(
@@ -203,6 +211,9 @@ class StageWeights:
             int(self.w_sp_anchor),
             int(self.w_enemy_overwrite),
             int(self.w_big_card),
+            int(self.w_mobility),
+            int(self.w_adversarial),
+            int(self.p_sp_waste),
         )
 
     @classmethod
@@ -223,6 +234,9 @@ class StageWeights:
             w_sp_anchor=int(c_obj.w_sp_anchor),
             w_enemy_overwrite=int(c_obj.w_enemy_overwrite),
             w_big_card=int(c_obj.w_big_card),
+            w_mobility=int(c_obj.w_mobility),
+            w_adversarial=int(c_obj.w_adversarial),
+            p_sp_waste=int(c_obj.p_sp_waste),
         )
 
 
@@ -328,7 +342,10 @@ class WeightsConfig:
                 f"            .p_enemy_sp        = {int(st.p_enemy_sp)},",
                 f"            .w_sp_anchor       = {int(st.w_sp_anchor)},",
                 f"            .w_enemy_overwrite = {int(st.w_enemy_overwrite)},",
-                f"            .w_big_card        = {int(st.w_big_card)}",
+                f"            .w_big_card        = {int(st.w_big_card)},",
+                f"            .w_mobility        = {int(st.w_mobility)},",
+                f"            .w_adversarial     = {int(st.w_adversarial)},",
+                f"            .p_sp_waste        = {int(st.p_sp_waste)}",
                 f"        }}{comma}",
             ])
         lines.extend([
@@ -368,6 +385,8 @@ class ScoreBreakdown:
     sp_anchor_score: int = 0
     ply1_score: int = 0
     ply2_score: int = 0
+    mobility_score: int = 0
+    adversarial_score: int = 0
 
     @classmethod
     def from_c(cls, c_obj: _CScoreBreakdown) -> "ScoreBreakdown":
@@ -385,6 +404,8 @@ class ScoreBreakdown:
             sp_anchor_score=int(c_obj.sp_anchor_score),
             ply1_score=int(c_obj.ply1_score),
             ply2_score=int(c_obj.ply2_score),
+            mobility_score=int(c_obj.mobility_score),
+            adversarial_score=int(c_obj.adversarial_score),
         )
 
 

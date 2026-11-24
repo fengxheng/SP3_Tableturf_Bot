@@ -10,6 +10,7 @@ import numpy as np
 from protocol import (
     BOARD_MAX_SIZE,
     CARD_GRID_SIZE,
+    DECK_UNKNOWN,
     PREVIEW_NONE,
     BoardCell,
     CardCell,
@@ -182,9 +183,16 @@ def render_debug_overlay(
             else:
                 hdr = f"#{rank+1} NONE"
             bd = mv.breakdown
+            mob_val = getattr(bd, "mobility_score", 0)
+            adv_val = getattr(bd, "adversarial_score", 0)
+            extra = ""
+            if mob_val != 0:
+                extra += f" mob={mob_val}"
+            if adv_val != 0:
+                extra += f" adv={adv_val}"
             sub = (
                 f"   area={bd.area_score} terr={bd.territory_score} fr={bd.frontier_score} "
-                f"sp+={bd.sp_gain_score} eSP=-{bd.enemy_sp_penalty} p2={bd.ply2_score}"
+                f"sp+={bd.sp_gain_score} eSP=-{bd.enemy_sp_penalty} p2={bd.ply2_score}{extra}"
             )
             cv2.putText(vis, hdr, (px0 + 10, y_line1), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
             cv2.putText(vis, sub, (px0 + 10, y_line2), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (185, 195, 205), 1, cv2.LINE_AA)
@@ -390,9 +398,11 @@ def render_debug_overlay(
             prv_str = "NONE"
     else:
         prv_str = f"({packet.preview_row},{packet.preview_col})"
+    esp_val = int(packet.deck_info.enemy_sp)
+    sp_disp = f"SP:{packet.my_sp}/{esp_val}" if esp_val != DECK_UNKNOWN else f"SP:{packet.my_sp}"
     status_text = (
         f"SEQ:{packet.seq_num} | MAP:{config.map_name} | PHASE:{packet.game_phase.name} | "
-        f"TURN:{packet.turn_left} | SP:{packet.my_sp} | SP_ACT:{packet.special_active} | "
+        f"TURN:{packet.turn_left} | {sp_disp} | SP_ACT:{packet.special_active} | "
         f"CUR:{packet.cursor_slot} | PRV:{prv_str} | FPS:{fps:.1f}"
     )
     cv2.putText(

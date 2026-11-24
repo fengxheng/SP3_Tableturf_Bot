@@ -22,7 +22,10 @@ static const AI_WeightsConfig_t g_tuned_ai_weights = {
             .p_enemy_sp        = 800,
             .w_sp_anchor       = 20,
             .w_enemy_overwrite = 40,
-            .w_big_card        = 135
+            .w_big_card        = 135,
+            .w_mobility        = 60,
+            .w_adversarial     = 0,
+            .p_sp_waste        = 450
         },
         /* Stage 1: Mid game (turns 8..3) */
         {
@@ -40,7 +43,10 @@ static const AI_WeightsConfig_t g_tuned_ai_weights = {
             .p_enemy_sp        = 700,
             .w_sp_anchor       = 30,
             .w_enemy_overwrite = 70,
-            .w_big_card        = 65
+            .w_big_card        = 65,
+            .w_mobility        = 75,
+            .w_adversarial     = 0,
+            .p_sp_waste        = 450
         },
         /* Stage 2: Late game (turns 2..1) */
         {
@@ -58,7 +64,10 @@ static const AI_WeightsConfig_t g_tuned_ai_weights = {
             .p_enemy_sp        = 300,
             .w_sp_anchor       = 25,
             .w_enemy_overwrite = 110,
-            .w_big_card        = 0
+            .w_big_card        = 0,
+            .w_mobility        = 45,
+            .w_adversarial     = 0,
+            .p_sp_waste        = 0
         }
     },
     .ply2_discount_pct        = 45,

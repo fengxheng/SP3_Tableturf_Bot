@@ -39,7 +39,7 @@ sp3/
 │   │   │   ├── phase_detector.py     # 多点特征锚点 + 3 帧防抖游戏阶段识别
 │   │   │   ├── turn_ocr.py           # 32x32 V 通道二值模板（uint32[32]）汉明距离回合数识别（支持 3~1 红字）
 │   │   │   ├── hand_detector.py      # 2x2 手牌单态锁存、SP 点数、6 槽小鱿鱼光标与 Special 暖色激活态
-│   │   │   ├── deck_tracker.py       # [规划中] 15 张卡组自学习记牌器与敌方实时 SP 追踪器
+│   │   │   ├── deck_tracker.py       # 15 张卡组自学习记牌器与敌方实时 SP 追踪器（填充 deck_info）
 │   │   │   ├── board_detector.py     # 27x27 棋盘（5x5 分类 / 13x13 预览解耦）、墙掩码与 3 帧防抖 persistent_special
 │   │   │   ├── preview_tracker.py    # 干净底盘帧差 + matchTemplate + IoU 预览锚点定位
 │   │   │   ├── map_detector.py       # 已知地图快匹配 + 未知新图在线免配提取与自动导出缓存
@@ -130,9 +130,9 @@ sp3/
   - 13 项单测与端到端集成测试全部通过（`uv run pytest -v`）
 - [x] **1.11 实机 1080p 画面标定验收（Checklist Step 2）**
   - 完成 Main Street 全套 1080p 标定与完整对局（40 帧实机样本，含 `002316` 火焰边界回归用例）回放验证：全部 `1~12` 回合、全部 5 种阶段、6 槽小鱿鱼光标与常规斜纹预览 IoU（`0.80~1.00`）全部通过。
-- [ ] **1.12 Milestone 1 后续增强项（非阻塞 Backlog，联调阶段按需补齐）**
+- [x] **1.12 Milestone 1 后续增强项（非阻塞 Backlog，联调阶段按需补齐）**
   - [x] **Special Attack 发动上盘态预览框跟踪（`000810` / `015721` 场景）**：已通过双干净底盘快照（常规 `clean_board_lab` + 压暗态 `clean_special_board_lab` 自动择优对比）彻底解决 Special 上盘时整盘误亮绿框问题，同时校准碰撞银灰墙壁 Lab 色卡（`[175, 128, 128]`）。
-  - [ ] **`deck_info` 牌库宏观特征记牌器**：当前按规范填 `0xFF`（未知）；后续可在 PC 端基于已出场手牌做本地记牌器，实时填充 `has_1cell_card / has_2cell_card / rem_big_cards` 以提升 AI 死穴豁免准确度。
+  - [x] **`deck_info` 牌库宏观特征记牌器**：已在 `platform/pc/vision/deck_tracker.py` 实现 `MatchDeckTracker`（单局自学习 15 张卡组 + 回合步进追踪 `enemy_sp` 并支持切牌自动失效），实时填充 `has_1cell_card / has_2cell_card / rem_big_cards / enemy_sp` 并接入 `VisionExtractor`。
   - [x] **多局连续自动挂机菜单 & NPC/等级自动化流程**：新增 `vision/menu_detector.py`、`vision/session_automator.py` 与 17 NPC 实机模板库 `configs/npc_templates.json`，完整闭环支持结算胜负判别、经验/升级/奖励弹窗跳过、「要继续对战吗？」续战/取消视觉确认、「请选择牌组」（含 `--deck 1..32` 翻页选组）、NPC 对话气泡推进、同 NPC 切等级（`--levels 1,2,3` + 未解锁等级 `climb/clamp/skip` 策略）、指定 NPC（索引或名称）与自动切换 NPC（列表/范围/顺序遍历 + `--loop-npcs`），支持按局数或胜场数（`--max-battles` / `--battles-per-stage` / `--count-mode`）自动停机。
 
 ### Milestone 2：平台无关 C99 核心层 (`core/`) —— 已完成并验收（Checklist Step 1）
@@ -155,9 +155,9 @@ sp3/
 - [x] **4.5 实机全自动对局联调与打磨（Checklist Step 5）**：已在 Switch 实机（`UVC02` + `COM6` STM32F103 HID）跑通多局完整 12 回合占地斗士对局、升级/新场地弹窗、结算续战/取消、同 NPC 切等级与自动切换 NPC（含未结识 NPC `员工` 弹窗跳过与多页对话推进）全链路闭环验收
 
 ### Milestone 5：高胜率 AI 决策引擎演进（`Doc/V2_05` —— L1 止血 + L2 对抗搜索与终局求解）
-- [/] **5.1 演进方案与协议扩展 (`Doc/V2_05_AI决策引擎高胜率演进方案.md`, `Doc/V2_01`)**：完成 13 局实机败局复盘、6 大瓶颈诊断与 L1→L2→L3-NNUE/PC→L4 路线规范；复用 `DeckSummary_t` 偏移 16 为 `enemy_sp`（100% 兼容 1016B 协议）
-- [ ] **5.2 L1 止血与记牌器升级 (V2.4)**：修复 T2 Pass-Into-SP 漏洞、新增手牌机动性/防 `nm=0` 卡死/紧凑 $2\times 2$ 空间与中盘低效大招惩罚，上线 PC 端 `vision/deck_tracker.py` 记牌与敌方 SP 追踪器
-- [ ] **5.3 L2 对抗博弈矩阵与 T4..T1 终局求解器 (V2.5)**：纯 C99 零 `malloc` 同时出牌 $K\times M$ 冲突/敌方大招暴露矩阵 + T4..T1 多回合静态 DFS 终局求解 + 新权重多核进化校准与冻结 V2.3 盲测验收
+- [x] **5.1 演进方案与协议扩展 (`Doc/V2_05_AI决策引擎高胜率演进方案.md`, `Doc/V2_01`)**：完成 13 局实机败局复盘、6 大瓶颈诊断与 L1→L2→L3-NNUE/PC→L4 路线规范；复用 `DeckSummary_t` 偏移 16 为 `enemy_sp`（100% 兼容 1016B 协议）
+- [x] **5.2 L1 止血与记牌器升级 (V2.4)**：修复 T2 Pass-Into-SP 漏洞、新增手牌机动性/防 `nm=0` 卡死/紧凑 $2\times 2$ 空间与中盘低效大招惩罚，上线 PC 端 `vision/deck_tracker.py` 记牌与敌方 SP 追踪器（14/14 CTest + 48/48 pytest 全过）
+- [/] **5.3 L2 对抗博弈矩阵与 T4..T1 终局求解器 (V2.5)**：纯 C99 零 `malloc` 同时出牌 $K\times M$ 冲突/敌方大招暴露矩阵 + T4..T1 多回合静态 DFS 终局求解 + 新权重多核进化校准与冻结 V2.3 盲测验收
 
 ---
 
@@ -254,4 +254,5 @@ sp3/
 | 2026-11-23 | PC Vision (默认纯净视频窗口) | 将 [vision_extractor.py](platform/pc/vision_extractor.py) 的“打开视频窗口”与“绘制调试叠加层”解耦：不传 `--debug` 默认直接打开无遮挡纯净原画视频窗口（窗口标题栏实时展示 `CLEAN/DEBUG` 与 `AUTO:ON/PAUSED` 状态，全部快捷键均生效，按 `d` 可随时热切换调试叠加层，`p` 键纯净态仍同时保存原始+叠加图），新增 `--headless` / `--no-window` 供纯后台无窗口挂机（12/12 CTest + 46/46 pytest 全过） | `a35791b` |
 | 2026-11-23 | PC Vision & Menu (全色 NPC 解锁对话与道场隔离) | 修复低等级战后解锁高等级时 NPC 战后对话框卡死（复现自实机截图 `snap_20261123_174030/174052_raw.png`「丹尼」品红名气泡）并顺带根治道场列表/员工弹窗虚假 `TURN_HAND` 隐患：（1）`menu_detector.py` 的 `_detect_npc_dialog` 改为全色相通用高亮人名检测（覆盖黄/品红/青/绿/紫/白等全部 NPC 专属色，505 张实机原图 13/13 对话全中、0/492 误报），并在道场无 `(B)` 分支同步兼检 `(A) OK` 奖励弹窗；（2）`session_automator.py` 在 `CONTINUE_DIALOG` 确认「取消」后保持 `_post_battle_pending=True` 直至到达 `NPC_LEVEL_SELECT`/`NPC_LIST`，无缝推进战后多页解锁对话与潜在未知解锁弹窗兜底；（3）`vision_extractor.py`、`should_session_own_tick()` 与 `SessionAutomator.step()` 将 `DOJO_LOBBY_SCREENS` 置于最高优先级并屏蔽道场背景墙诱发的虚假 `TURN_HAND`，防止卡死菜单控制权或误触发 AI/录制；同步更新 `Doc/V2_02`、`Doc/V2_04` 与回归单测（12/12 CTest + 47/47 pytest 全过） | `0af70cb` |
 | 2026-11-23 | C99 AI V2.3 战术升级（10 局 Lv.3 败局复盘改进） | 基于 10 局实机 Lv.3（丹尼 / 双子桥 `auto_18x17_246c_fe56a7`）失败对局（100% 视觉/FSM 零误差，确认开局双大牌被误重抽、单侧假角落封口与封盘后院负分惩罚、大牌前线对撞吃亏及终局 Beam 偏窄 4 大根因）升级纯 C99 引擎并经 1,704 局留一法消融与 3,456 局双盲测试严格验证：（1）**距离差值加权 Voronoi + 4:2 封口比（`tt_voronoi_cell_score`）**：`clamp(de - dm, -2, +2)` 区分深领先与脆弱 1 格领先，抑制单翼假封口（`+2`）压倒抢占中桥（`+4`）；（2）**分阶段领地守恒与回合容量上限（`TT_EXCL_CELLS_PER_TURN = 9`）**：对可涂容量外后院截断并按剩余回合触发及时填后院，且全盘封死后（`!has_contested_empty`）计入已占领格实现 100% 领地守恒（消除后院填涂负分惩罚）；（3）**超大牌前线撞牌去贪心**：对 `>=12` 格常规落子剥离 `de == 1` 接触格的 `w_big_card` 奖励；（4）**Stage 1 前线专池（`TT_FRONT_POOL_K = 4`, `pool = 36`, `slot_top_k = 4`）** 与 **终局 2-Ply 扩束（Turn 2 宽 16、Turn 3 宽 12）**；（5）**双 12+ 大牌开手保底换牌**：保留 `40` 格标准门槛同时不再弃掉 `[15,12,6,5]`/`[14,13,8,2]`/`[13,12,8,3]` 等双大牌起手（10 局实机开手保留率 `1/10 -> 5/10`）；同步重标定权重至 `core/tableturf_ai.c`、`core/default_weights.h` 与 `tuned_weights.json`（`S0.w_territory=60, S1.w_territory=35, S0.w_frontier=50, S0.w_big_card=135, S1.p_sp_unit=580`）；在全新 3,456 局完全未见盲测种子（`1100000+` & `1300000+`）上全面领先冻结 V2.2 DLL（总胜率 **`62.6% (+4.15)`** vs V2.2 `61.0% (+3.51)`；真实双子桥用户卡组 vs 丹尼卡组从 `71.0% (+7.49)` 升至 **`75.7% (+8.73)`**，+4.7% WR；6 图卡组 `68.8% -> 70.4%`；对冻结 V2.1 综合 **`65.5% (+5.56)`**、双子桥 **`80.9% (+12.02)`**），实机 120 回合均耗 **`2.13 ms/turn`**（对比 V2.2 `2.00 ms`），新增 C99 单测 `test_v23_margin_voronoi_capacity_clash_and_mulligan`（13/13 CTest + 47/47 pytest 全过） | `a286380` |
-| 2026-11-24 | AI Architecture & Docs (M5.1) | 复盘 `debug_output/matches/` 13 局实机败局与 V2.3 后续 4 局数据包，编写 [V2_05_AI决策引擎高胜率演进方案.md](Doc/V2_05_AI决策引擎高胜率演进方案.md)（L1→L2→L3-NNUE/PC→L4 路线与 CCMRAM 预算），更新 [V2_01](Doc/V2_01_系统总体架构与跨平台解耦规范.md) §3.2 复用 `deck_info` 偏移 16 为 `enemy_sp`（向后兼容 1016B 协议）并立项 Milestone 5 | — |
+| 2026-11-24 | AI Architecture & Docs (M5.1) | 复盘 `debug_output/matches/` 13 局实机败局与 V2.3 后续 4 局数据包，编写 [V2_05_AI决策引擎高胜率演进方案.md](Doc/V2_05_AI决策引擎高胜率演进方案.md)（L1→L2→L3-NNUE/PC→L4 路线与 CCMRAM 预算），更新 [V2_01](Doc/V2_01_系统总体架构与跨平台解耦规范.md) §3.2 复用 `deck_info` 偏移 16 为 `enemy_sp`（向后兼容 1016B 协议）并立项 Milestone 5 | `1fce230` |
+| 2026-11-24 | C99 AI V2.4 (L1) & Deck Tracker | 完成 Milestone 5.2（L1）：（1）`core/tableturf_types.h` 与 `protocol.py`/`py_bridge.py` 同步扩展 `DeckSummary.enemy_sp` 及 `w_mobility`/`w_adversarial`/`p_sp_waste` 权重；（2）`core/tableturf_ai.c` 修复 Turn 4..2 Pass-Into-SP 漏洞（`224227` T2 `mySP=5` 全卡死成功改选 `PASS S2` 转 T1 5-SP 压哨大招）、新增手牌机动性/防余牌 `nm=0` 卡死/紧凑 $2\times 2$ 空地保护与中盘低效大招 `p_sp_waste` 惩罚；（3）新增 `platform/pc/vision/deck_tracker.py`（单局自学习 15 张卡组 + 敌方 SP 实时追踪）并接入 `vision_extractor.py`、`debug_overlay.py` 与 `tuner_sim.py`（含 `LegacyV23CoreBridge` 跨 DLL 对战器）；未调参基线对冻结 V2.3 DLL 144 局盲测即达 `51.7% (+0.35)`、单回合均值 `2.15 ms`，14/14 CTest + 48/48 pytest 全过 | — |

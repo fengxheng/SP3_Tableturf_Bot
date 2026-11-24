@@ -93,6 +93,9 @@ def test_bridge_weights_roundtrip_injection_and_header_export(
     assert "static const AI_WeightsConfig_t g_tuned_ai_weights" in hdr_text
     assert ".ply2_discount_pct" in hdr_text
     assert ".pass_threshold" in hdr_text
+    assert ".w_mobility" in hdr_text
+    assert ".w_adversarial" in hdr_text
+    assert ".p_sp_waste" in hdr_text
 
 
 def test_simulator_full_12_turn_match_and_mirror_symmetry(bridge: TableturfCoreBridge) -> None:

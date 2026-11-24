@@ -185,7 +185,7 @@ def test_protocol_pack_unpack_roundtrip_and_size() -> None:
         board_center_col=13,
         preview_row=-2,
         preview_col=-1,
-        deck_info=DeckSummary(has_1cell_card=1, has_2cell_card=0, rem_big_cards=5, reserved=0),
+        deck_info=DeckSummary(has_1cell_card=1, has_2cell_card=0, rem_big_cards=5, enemy_sp=0),
         hand=hand,
         board=board,
     )
@@ -2016,3 +2016,101 @@ def test_match_auto_recorder_auto_save_losses_and_cli_flag(tmp_path: Path) -> No
     saved_dirs = sorted(p.name for p in save_root.glob("match_*"))
     assert len(saved_dirs) == 2
     assert all(name.endswith("_LOSE") for name in saved_dirs)
+
+
+def test_match_deck_tracker_enemy_sp_and_session_deck_learning() -> None:
+    from protocol import DECK_UNKNOWN, HandCardInfo
+    from vision.deck_tracker import MatchDeckTracker
+
+    def _mk_card(n_cells: int, sp_cost: int, tag: int = 0) -> HandCardInfo:
+        g = np.zeros((8, 8), dtype=np.uint8)
+        # Fill distinct shapes based on (n_cells, tag)
+        placed = 0
+        for r in range(8):
+            for c in range(8):
+                if (r * 8 + c) >= tag and placed < n_cells:
+                    g[r, c] = int(CardCell.SPECIAL if placed == 0 else CardCell.NORMAL)
+                    placed += 1
+        return HandCardInfo(valid=1, sp_cost=sp_cost, cell_count=n_cells, grid=g)
+
+    # Build a unique 15-card deck (includes 1-cell, 2-cell, and 3 big >=10-cell cards)
+    deck15 = [
+        _mk_card(1, 1, 0),
+        _mk_card(2, 1, 0),
+        _mk_card(10, 4, 0),
+        _mk_card(12, 5, 0),
+        _mk_card(13, 5, 0),
+    ] + [_mk_card(3 + (i % 7), 1 + (i % 3), i * 2) for i in range(10)]
+    assert len(deck15) == 15
+
+    tracker = MatchDeckTracker()
+    board = np.full((BOARD_MAX_SIZE, BOARD_MAX_SIZE), int(BoardCell.EMPTY), dtype=np.uint8)
+
+    # 1. Mulligan initializes enemy_sp=0 and ignores redrawn cards
+    s_m = tracker.update(board=board, hand=deck15[:4], phase=GamePhase.MULLIGAN, turn_left=12)
+    assert s_m.enemy_sp == 0
+    assert s_m.has_1cell_card == DECK_UNKNOWN
+    assert tracker.seen_cards_count == 0
+
+    # 2. Match 1 Turn 12..1: draw all 15 unique cards & track enemy SP (+activation, +pass, -attack)
+    hand = list(deck15[:4])
+    next_idx = 4
+    s12 = tracker.update(board=board, hand=hand, phase=GamePhase.TURN_HAND, turn_left=12)
+    assert s12.enemy_sp == 0
+    assert tracker.seen_cards_count == 4
+
+    # Turn 11: enemy places normal tiles + activates 1 ENEMY_SPECIAL (surrounded by 8 non-empty)
+    board[5, 5] = int(BoardCell.ENEMY_SPECIAL)
+    for dr in (-1, 0, 1):
+        for dc in (-1, 0, 1):
+            if dr or dc:
+                board[5 + dr, 5 + dc] = int(BoardCell.ENEMY_NORMAL)
+    hand[0] = deck15[next_idx]; next_idx += 1
+    s11 = tracker.update(board=board, hand=hand, phase=GamePhase.TURN_HAND, turn_left=11)
+    assert s11.enemy_sp == 1
+
+    # Turn 10: enemy Pass (0 new enemy cells, 0 clash walls) -> enemy_sp becomes 2
+    hand[0] = deck15[next_idx]; next_idx += 1
+    s10 = tracker.update(board=board, hand=hand, phase=GamePhase.TURN_HAND, turn_left=10)
+    assert s10.enemy_sp == 2
+
+    # Turn 9: enemy plays normal elsewhere while MY_NORMAL is at (12,12) (enemy_sp stays 2)
+    board[20, 20] = int(BoardCell.ENEMY_NORMAL)
+    board[12, 12] = int(BoardCell.MY_NORMAL)
+    hand[0] = deck15[next_idx]; next_idx += 1
+    s9 = tracker.update(board=board, hand=hand, phase=GamePhase.TURN_HAND, turn_left=9)
+    assert s9.enemy_sp == 2
+    # Next turn (Turn 8): enemy overwrites (12,12) with 4 new cells (~2 SP)
+    board[12, 12] = int(BoardCell.ENEMY_NORMAL)
+    board[12, 13:16] = int(BoardCell.ENEMY_NORMAL)
+    hand[0] = deck15[next_idx]; next_idx += 1
+    s8 = tracker.update(board=board, hand=hand, phase=GamePhase.TURN_HAND, turn_left=8)
+    assert s8.enemy_sp == 0
+
+    # Finish drawing remaining cards through Turn 2 -> learns full 15-card deck!
+    for t in range(7, 0, -1):
+        if next_idx < 15:
+            hand[0] = deck15[next_idx]; next_idx += 1
+        tracker.update(board=board, hand=hand, phase=GamePhase.TURN_HAND, turn_left=t)
+    assert tracker.learned_deck_size == 15
+
+    # 3. Match 2: reset_match retains learned deck & immediately computes exact remaining counts!
+    board2 = np.full((BOARD_MAX_SIZE, BOARD_MAX_SIZE), int(BoardCell.EMPTY), dtype=np.uint8)
+    tracker.update(board=board2, hand=deck15[:4], phase=GamePhase.MULLIGAN, turn_left=12)
+    # Turn 12 hand holds deck15[5:9] (excludes 1c, 2c, and the 3 big >=10c cards at 2..4!)
+    s_m2 = tracker.update(board=board2, hand=deck15[5:9], phase=GamePhase.TURN_HAND, turn_left=12)
+    assert s_m2.enemy_sp == 0
+    assert s_m2.has_1cell_card == 1
+    assert s_m2.has_2cell_card == 1
+    assert s_m2.rem_big_cards == 3
+
+    # Unexpected card (deck switched) auto-invalidates learned deck safely
+    foreign = _mk_card(14, 6, 3)
+    s_sw = tracker.update(board=board2, hand=[foreign, deck15[6], deck15[7], deck15[8]], phase=GamePhase.TURN_HAND, turn_left=11)
+    assert tracker.learned_deck_size == 0
+    assert s_sw.has_1cell_card == DECK_UNKNOWN
+
+    # 4. Mid-match join (turn_left=6) conservatively reports enemy_sp == DECK_UNKNOWN
+    mid_tracker = MatchDeckTracker()
+    s_mid = mid_tracker.update(board=board2, hand=deck15[:4], phase=GamePhase.TURN_HAND, turn_left=6)
+    assert s_mid.enemy_sp == DECK_UNKNOWN

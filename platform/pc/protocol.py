@@ -105,7 +105,7 @@ class DeckSummary:
     has_1cell_card: int = DECK_UNKNOWN
     has_2cell_card: int = DECK_UNKNOWN
     rem_big_cards: int = DECK_UNKNOWN
-    reserved: int = DECK_UNKNOWN
+    enemy_sp: int = DECK_UNKNOWN
 
 
 @dataclass
@@ -176,7 +176,7 @@ class TableturfStatePacket:
             int(self.deck_info.has_1cell_card) & 0xFF,
             int(self.deck_info.has_2cell_card) & 0xFF,
             int(self.deck_info.rem_big_cards) & 0xFF,
-            int(self.deck_info.reserved) & 0xFF,
+            int(self.deck_info.enemy_sp) & 0xFF,
         )
 
         hand_chunks = bytearray(HAND_CARD_COUNT * HAND_CARD_STRUCT_SIZE)
@@ -228,7 +228,7 @@ class TableturfStatePacket:
             has_1cell,
             has_2cell,
             rem_big,
-            reserved,
+            enemy_sp,
         ) = struct.unpack_from(_HEADER_FMT, mv, 0)
 
         hand: list[HandCardInfo] = []
@@ -262,7 +262,7 @@ class TableturfStatePacket:
                 has_1cell_card=has_1cell,
                 has_2cell_card=has_2cell,
                 rem_big_cards=rem_big,
-                reserved=reserved,
+                enemy_sp=enemy_sp,
             ),
             hand=hand,
             board=board,

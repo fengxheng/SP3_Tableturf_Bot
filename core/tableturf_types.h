@@ -99,7 +99,7 @@ typedef struct {
     uint8_t has_1cell_card;  /* 0=no, 1=yes, 0xFF=unknown */
     uint8_t has_2cell_card;  /* 0=no, 1=yes, 0xFF=unknown */
     uint8_t rem_big_cards;   /* Remaining >=10-cell cards, 0xFF=unknown */
-    uint8_t reserved;        /* Reserved, 0xFF=unknown */
+    uint8_t enemy_sp;        /* Tracked enemy available SP (0..30), 0xFF=unknown */
 } DeckSummary_t;
 
 typedef struct {
@@ -155,6 +155,10 @@ typedef struct {
     int32_t w_sp_anchor;       /* Reward for placing MY special tile near enemy/open strike zone */
     int32_t w_enemy_overwrite; /* Extra bonus per enemy normal tile overwritten in SP attacks */
     int32_t w_big_card;        /* Card-size tempo bonus per cell (play big cards early, save micro late) */
+    /* V2.4/V2.5 (L1 + L2) Mobility & Adversarial Weights */
+    int32_t w_mobility;        /* Hand mobility, endangered big-card urgency & 2x2 compact space */
+    int32_t w_adversarial;     /* L2 simultaneous-move adversarial payoff weight (0=disabled, 100=1x) */
+    int32_t p_sp_waste;        /* Extra penalty for mid-game non-surplus SP attacks with <=2 enemy overwrites */
 } AI_StageWeights_t;
 
 typedef struct {
@@ -190,6 +194,8 @@ typedef struct {
     int32_t sp_anchor_score;
     int32_t ply1_score;
     int32_t ply2_score;
+    int32_t mobility_score;
+    int32_t adversarial_score;
 } AI_ScoreBreakdown_t;
 
 typedef struct {
