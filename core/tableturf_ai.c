@@ -122,7 +122,7 @@ static const int8_t s_dr4[4] = { -1,  1,  0,  0 };
 static const int8_t s_dc4[4] = {  0,  0, -1,  1 };
 
 /* -------------------------------------------------------------------------- */
-/* Flash-Resident Default Weights (V3.0 L3-NNUE Calibrated)                   */
+/* Flash-Resident Default Weights (V3.1 L3-NNUE Calibrated)                   */
 /* -------------------------------------------------------------------------- */
 
 const AI_WeightsConfig_t g_default_ai_weights = {
@@ -147,7 +147,7 @@ const AI_WeightsConfig_t g_default_ai_weights = {
             .w_mobility        = 16,
             .w_adversarial     = 40,
             .p_sp_waste        = 450,
-            .w_nnue            = 300
+            .w_nnue            = 240
         },
         /* Stage 1: Mid game (turns 8..3) — finish wall, farm safe SP, clean high-value SP breaches */
         {
@@ -309,6 +309,21 @@ static const AI_StageWeights_t *tt_select_stage_weights(
         return &w->stages[1]; /* Mid (8..3) */
     }
     return &w->stages[2];     /* Late (2..1) */
+}
+
+/* Turn 3 runs T3->T1 endgame DFS with 2 unseen enemy turns left, so blend Stage 1 & Stage 2
+ * NNUE weights (half-strength transition); Turn 2..1 uses Stage 2 endgame NNUE weight directly. */
+static inline int32_t tt_effective_nnue_weight(
+    const AI_WeightsConfig_t *w,
+    uint8_t turn_left
+) {
+    if (turn_left <= 2u) {
+        return w->stages[2].w_nnue;
+    }
+    if (turn_left == 3u) {
+        return (w->stages[1].w_nnue + w->stages[2].w_nnue) / 2;
+    }
+    return tt_select_stage_weights(w, turn_left)->w_nnue;
 }
 
 /* Count filled (non-EMPTY) 8-neighbors; out-of-bounds counts as filled/wall */
@@ -1247,6 +1262,19 @@ static int32_t tt_evaluate_move_inplace(
                 enemy_overwritten <= 2 &&
                 sp_gained == 0) {
                 sp_pen += (3 - enemy_overwritten) * (w->p_sp_waste / 3);
+            } else if ((int32_t)available_sp < (int32_t)turn_left * 3 &&
+                       list->count <= 5u &&
+                       enemy_overwritten <= 3 &&
+                       sp_gained <= (int32_t)sp_cost) {
+                /* Close the sp_gained==1 loophole for 3c/1sp micro SPs that paint few cells */
+                sp_pen += ((4 - enemy_overwritten) * w->p_sp_waste) / 2;
+            }
+            if (list->count <= 5u &&
+                sp_gained <= (int32_t)sp_cost &&
+                ((uint32_t)available_sp + 1u) <= 30u &&
+                ((hand_big_sp_mask & (1u << ((uint32_t)available_sp + 1u))) != 0u)) {
+                /* Preserve SP when 1 SP short of unlocking a >=8c finisher */
+                sp_pen += w->p_sp_waste;
             }
         }
         int32_t hole_pen = dead_1_count * w->p_dead_hole_1 + dead_2_count * w->p_dead_hole_2;
@@ -1545,30 +1573,37 @@ static int32_t tt_eval_candidate_mobility(
     }
 
     /* 2. Post-move brick / squeeze guard for remaining >=6c hand cards */
-    for (os = 0; os < TT_HAND_CARD_COUNT; ++os) {
-        int32_t cc;
-        int32_t after_nm;
-        int32_t sp_cushion;
-        if (os == (int32_t)cand->card_slot || !state->hand[os].valid) {
-            continue;
-        }
-        cc = (int32_t)state->hand[os].cell_count;
-        if (cc < 6 || slot_nm_counts[os] <= 0) {
-            continue;
-        }
-        if (state->turn_left == 2u &&
-            state->hand[os].sp_cost > 0u &&
-            sp_after >= state->hand[os].sp_cost) {
-            continue;
-        }
-        after_nm = tt_count_legal_capped(
-            board_after, os, cand_min_r, cand_max_r, cand_min_c, cand_max_c, false, 4
-        );
-        sp_cushion = (state->hand[os].sp_cost > 0u && sp_after >= state->hand[os].sp_cost) ? 2 : 1;
-        if (after_nm == 0) {
-            mob_score -= (cc * w->w_mobility) / (2 * sp_cushion);
-        } else if (after_nm == 1 && slot_nm_counts[os] >= 3) {
-            mob_score -= (cc * w->w_mobility) / (5 * sp_cushion);
+    {
+        int32_t played_cc = (int32_t)state->hand[cand->card_slot].cell_count;
+        for (os = 0; os < TT_HAND_CARD_COUNT; ++os) {
+            int32_t cc;
+            int32_t after_nm;
+            int32_t sp_cushion;
+            int32_t big_div;
+            if (os == (int32_t)cand->card_slot || !state->hand[os].valid) {
+                continue;
+            }
+            cc = (int32_t)state->hand[os].cell_count;
+            if (cc < 6 || slot_nm_counts[os] <= 0) {
+                continue;
+            }
+            if (state->turn_left == 2u &&
+                state->hand[os].sp_cost > 0u &&
+                sp_after >= state->hand[os].sp_cost) {
+                continue;
+            }
+            after_nm = tt_count_legal_capped(
+                board_after, os, cand_min_r, cand_max_r, cand_min_c, cand_max_c, false, 4
+            );
+            sp_cushion = (state->hand[os].sp_cost > 0u && sp_after >= state->hand[os].sp_cost) ? 2 : 1;
+            /* Shared-pocket big-card exemption: clearing our LARGEST >=10c card into a shared
+             * pocket is strictly better than leaving it for a smaller card. */
+            big_div = (!cand->use_sp && played_cc >= 10 && played_cc >= cc) ? 3 : 1;
+            if (after_nm == 0) {
+                mob_score -= (cc * w->w_mobility) / (2 * sp_cushion * big_div);
+            } else if (after_nm == 1 && slot_nm_counts[os] >= 3) {
+                mob_score -= (cc * w->w_mobility) / (5 * sp_cushion * big_div);
+            }
         }
     }
 
@@ -2360,7 +2395,7 @@ static void tt_nnue_extract_features_internal(
     int32_t eff_t = (turn_left > 0u) ? (int32_t)turn_left : 12;
     int32_t cap = eff_t * TT_EXCL_CELLS_PER_TURN;
 
-    int32_t valid_cnt = 0, sum_cells = 0, max_cells = 0, min_cells = 999;
+    int32_t valid_cnt = 0, sum_cells = 0, max_cells = 0, min_cells = 99;
     int32_t big_cnt = 0, small_cnt = 0, playable_sp_cnt = 0;
     int32_t best_sp_cells = 0, next_sp_cells = 0, max_sp_cost = 0;
     int32_t bricked_cnt = 0, bricked_sum_cells = 0, endangered_cnt = 0, playable_any_cnt = 0;
@@ -2805,6 +2840,7 @@ static void tt_eval_adversarial_candidates(
     const TableturfStatePacket_t *state,
     const BoardSummary_t *sum,
     const AI_StageWeights_t *stage_w,
+    int32_t eff_w_nnue,
     int32_t base_nnue,
     AI_Decision_t *beam,
     int32_t beam_count
@@ -2814,7 +2850,7 @@ static void tt_eval_adversarial_candidates(
     uint8_t eff_t = (state->turn_left > 0u) ? state->turn_left : 12u;
     uint8_t rem_t = (eff_t > 1u) ? (uint8_t)(eff_t - 1u) : 0u;
     bool run_adv = (stage_w->w_adversarial > 0);
-    bool run_nn = (stage_w->w_nnue > 0);
+    bool run_nn = (eff_w_nnue > 0);
     int32_t m, k;
 
     if (beam_count <= 0 || (!run_adv && !run_nn) || !sum->has_enemy_tile || state->turn_left < 2u) {
@@ -2966,6 +3002,42 @@ static void tt_eval_adversarial_candidates(
                 int32_t mean_sc = sum_w_sc / sum_w;
                 mat_score = (60 * mean_sc + 40 * worst_sc) / 100;
             }
+        } else if (run_nn) {
+            /* Symmetric fallback when enemy has 0 legal threats (must Pass for +1 SP):
+             * evaluate cand against enemy Pass so Root Pass cannot get an asymmetric NNUE bonus. */
+            int16_t nn_feat[TT_NNUE_INPUT_DIM];
+            uint8_t en_sp_after = (sum->resolved_enemy_sp < 30u)
+                                      ? (uint8_t)(sum->resolved_enemy_sp + 1u)
+                                      : 30u;
+            uint8_t my_sp_after;
+            int32_t nn_sim;
+            uint8_t u;
+            memcpy(s_sim_board, work_board, TT_BOARD_FLAT_SIZE);
+            tt_apply_card_to_board(
+                s_sim_board, mylist, (int32_t)cand->anchor_row, (int32_t)cand->anchor_col
+            );
+            my_sp_after = tt_estimate_sp_after_move(
+                s_sim_board, sum, mylist, (int32_t)cand->anchor_row, (int32_t)cand->anchor_col,
+                state->my_sp, state->hand[cand->card_slot].sp_cost, cand->use_sp != 0u
+            );
+            for (u = 0u; u < sum->enemy_unact_sp_count; ++u) {
+                if (tt_count_filled_8nb(
+                        s_sim_board, sum->enemy_unact_sp[u].r, sum->enemy_unact_sp[u].c
+                    ) == 8u &&
+                    en_sp_after < 30u) {
+                    en_sp_after++;
+                }
+            }
+            tt_bfs_empty_distances(s_sim_board, false, s_dist_my);
+            tt_bfs_empty_distances(s_sim_board, true, s_dist_en);
+            tt_nnue_extract_features_internal(
+                s_sim_board, s_dist_my, s_dist_en, state, rem_t,
+                my_sp_after, en_sp_after, (uint32_t)(1u << cand->card_slot), nn_feat
+            );
+            nn_sim = Tableturf_NNUE_EvaluateFeatures(nn_feat, rem_t);
+            nn_w_sum = nn_sim;
+            nn_w_tot = 1;
+            nn_worst = nn_sim;
         }
 
         if (run_adv) {
@@ -3013,7 +3085,7 @@ static void tt_eval_adversarial_candidates(
         if (run_nn && nn_w_tot > 0) {
             int32_t nn_mean = nn_w_sum / nn_w_tot;
             int32_t nn_adv = (60 * nn_mean + 40 * nn_worst) / 100;
-            cand->breakdown.nnue_score = ((nn_adv - base_nnue) * stage_w->w_nnue) / 100;
+            cand->breakdown.nnue_score = ((nn_adv - base_nnue) * eff_w_nnue) / 100;
         }
     }
 }
@@ -3506,6 +3578,7 @@ static int32_t tt_compute_ranked_moves(
     int32_t *nm_counts_ptr = (slot_nm_counts != NULL) ? slot_nm_counts : local_nm_counts;
     int32_t base_terr = 0;
     int32_t base_nnue = 0;
+    int32_t eff_w_nnue = 0;
     bool run_nnue;
     int32_t beam_w;
     int32_t pool_count = 0;
@@ -3523,7 +3596,8 @@ static int32_t tt_compute_ranked_moves(
     tt_summarize_board(s_work_board, state->board_center_row, state->board_center_col, &sum1);
     sum1.resolved_enemy_sp = tt_resolve_enemy_sp(state, &sum1);
     stage1_w = tt_select_stage_weights(w, state->turn_left);
-    run_nnue = (stage1_w->w_nnue > 0 && state->turn_left >= 2u);
+    eff_w_nnue = tt_effective_nnue_weight(w, state->turn_left);
+    run_nnue = (eff_w_nnue > 0 && state->turn_left >= 2u);
 
     /* Precompute exact wall-aware BFS distance maps ONCE per turn for Stage 1 frontier/contest scoring */
     if (sum1.has_enemy_tile) {
@@ -3618,7 +3692,7 @@ static int32_t tt_compute_ranked_moves(
 
         tt_promote_diverse_beam(s_diverse_pool, pool_count, eval_n, run_nnue);
         tt_eval_adversarial_candidates(
-            s_work_board, state, &sum1, stage1_w, base_nnue, s_diverse_pool, eval_n
+            s_work_board, state, &sum1, stage1_w, eff_w_nnue, base_nnue, s_diverse_pool, eval_n
         );
 
         for (i = 0; i < eval_n; ++i) {
@@ -3696,7 +3770,7 @@ static int32_t tt_compute_ranked_moves(
 
         tt_promote_diverse_beam(s_diverse_pool, pool_count, eval_n, run_nnue);
         tt_eval_adversarial_candidates(
-            s_work_board, state, &sum1, stage1_w, base_nnue, s_diverse_pool, eval_n
+            s_work_board, state, &sum1, stage1_w, eff_w_nnue, base_nnue, s_diverse_pool, eval_n
         );
 
         for (i = 0; i < eval_n; ++i) {
@@ -3835,8 +3909,8 @@ static AI_Decision_t tt_evaluate_mulligan(
         return dec;
     }
 
-    /* Double-giant opener guard: never redraw hands holding two >=12-cell giant openers */
-    strong_top2 = (max_card >= 12 && second_card >= 12);
+    /* Double-giant opener guard: keep two >=12-cell openers only when total >= 36 (blocks [12,3,12,3]=30 traps) */
+    strong_top2 = (max_card >= 12 && second_card >= 12 && total_cells >= 36);
     if ((!strong_top2 && total_cells < w->mulligan_min_total_cells) ||
         total_cells > w->mulligan_max_total_cells ||
         big_cards < w->mulligan_min_big_cards ||
@@ -3953,10 +4027,11 @@ TT_API AI_Decision_t Tableturf_AI_ComputeBestMove(
         int32_t best_pass_p2 = 0;
         int32_t best_pass_nn = 0;
         int32_t base_nn = 0;
+        int32_t pass_w_nnue = tt_effective_nnue_weight(w, state->turn_left);
         EnemyThreat_t pass_threats[TT_MAX_EN_THREATS];
         int32_t pass_threat_cnt = 0;
 
-        if (stage1_w->w_nnue > 0) {
+        if (pass_w_nnue > 0) {
             int16_t base_feat[TT_NNUE_INPUT_DIM];
             if (!sum1.has_bfs_maps) {
                 tt_bfs_empty_distances(s_work_board, false, s_base_dist_my);
@@ -4056,7 +4131,7 @@ TT_API AI_Decision_t Tableturf_AI_ComputeBestMove(
                 state,
                 w
             );
-            if (stage1_w->w_nnue > 0) {
+            if (pass_w_nnue > 0) {
                 int16_t nn_feat[TT_NNUE_INPUT_DIM];
                 uint8_t next_t = (uint8_t)(state->turn_left - 1u);
                 if (pass_threat_cnt > 0) {
@@ -4111,14 +4186,17 @@ TT_API AI_Decision_t Tableturf_AI_ComputeBestMove(
                     if (nn_w_tot > 0) {
                         int32_t nn_mean = nn_w_sum / nn_w_tot;
                         int32_t nn_adv = (60 * nn_mean + 40 * nn_worst) / 100;
-                        nnue_pass = ((nn_adv - base_nn) * stage1_w->w_nnue) / 100;
+                        nnue_pass = ((nn_adv - base_nn) * pass_w_nnue) / 100;
                     }
                 } else {
+                    uint8_t en_sp_pass = (sum1.has_enemy_tile && sum1.resolved_enemy_sp < 30u)
+                                             ? (uint8_t)(sum1.resolved_enemy_sp + 1u)
+                                             : sum1.resolved_enemy_sp;
                     tt_nnue_extract_features_internal(
                         s_work_board, s_base_dist_my, s_base_dist_en, state, next_t,
-                        sp_next, sum1.resolved_enemy_sp, (uint32_t)(1u << disc_slot), nn_feat
+                        sp_next, en_sp_pass, (uint32_t)(1u << disc_slot), nn_feat
                     );
-                    nnue_pass = ((Tableturf_NNUE_EvaluateFeatures(nn_feat, next_t) - base_nn) * stage1_w->w_nnue) / 100;
+                    nnue_pass = ((Tableturf_NNUE_EvaluateFeatures(nn_feat, next_t) - base_nn) * pass_w_nnue) / 100;
                 }
             }
             pass_eg_total = 120 + nnue_pass + (cont_pass * 95) / 100;

@@ -169,12 +169,35 @@ def build_sp_combo_control_deck() -> List[HandCardInfo]:
     return [_card_from_ascii(n, sp, pat) for n, sp, pat in specs]
 
 
+def build_titan_heavy_deck() -> List[HandCardInfo]:
+    """Real Switch high-cell heavy deck (7 >=12c giants + 3 3c/1sp bombs = 148 total cells)."""
+    specs: List[Tuple[str, int, Sequence[str]]] = [
+        ("Titan18", 6, [".#.#..", "#.###.", ".##.##", "..#.#.", "..###.", ".#.#.S"]),
+        ("Titan17", 6, ["...#..", ".##...", "S.###.", ".#..#.", "..###.", "..#..#", "..###."]),
+        ("Titan15", 5, ["...##", ".####", ".S##.", "#.#..", "..#.#", ".#.#."]),
+        ("Giant12A", 5, ["...###", "...S#.", "...#..", "###...", "##....", "#....."]),
+        ("Giant12B", 5, [".S...", "###..", ".###.", "..##.", "..###"]),
+        ("Giant12C", 5, ["##...", "##...", "##...", ".##..", "..#S.", "...##"]),
+        ("Giant12Cut", 3, ["....##", "..#.##", ".#.#..", "#.#...", ".##...", "..#..."]),
+        ("Mid9A", 4, ["S##..", "#####", "...#."]),
+        ("Mid9B", 4, ["..##S", "#####", ".#..."]),
+        ("Cut7A", 3, ["#S...", "##...", "..#..", "...#.", "....#"]),
+        ("Cut7B", 3, ["...S#", "...##", "..#..", ".#...", "#...."]),
+        ("Cross6", 3, [".#S", "###", ".#."]),
+        ("Micro3A", 1, ["#.#", ".S."]),
+        ("Micro3B", 1, [".S", "##"]),
+        ("Micro3C", 1, ["#", "#", "S"]),
+    ]
+    return [_card_from_ascii(n, sp, pat) for n, sp, pat in specs]
+
+
 def build_deck_pool() -> Dict[str, List[HandCardInfo]]:
     return {
         "starter_balanced": build_starter_deck(),
         "lv3_boss_heavy": build_lv3_boss_heavy_deck(),
         "chokepoint_rush": build_chokepoint_rush_deck(),
         "sp_combo_control": build_sp_combo_control_deck(),
+        "titan_heavy": build_titan_heavy_deck(),
     }
 
 
@@ -755,6 +778,8 @@ _V23_BD_FIELDS: Tuple[str, ...] = (
 )
 _V25_STAGE_FIELDS: Tuple[str, ...] = _V23_STAGE_FIELDS + ("w_mobility", "w_adversarial", "p_sp_waste")
 _V25_BD_FIELDS: Tuple[str, ...] = _V23_BD_FIELDS + ("mobility_score", "adversarial_score")
+_V30_STAGE_FIELDS: Tuple[str, ...] = _V25_STAGE_FIELDS + ("w_nnue",)
+_V30_BD_FIELDS: Tuple[str, ...] = _V25_BD_FIELDS + ("nnue_score",)
 
 
 def _make_legacy_abi_types(stage_fields: Tuple[str, ...], bd_fields: Tuple[str, ...]):
@@ -792,7 +817,7 @@ def _make_legacy_abi_types(stage_fields: Tuple[str, ...], bd_fields: Tuple[str, 
 
 
 class _LegacyFixedAbiBridge:
-    """Shared ABI-exact wrapper for frozen V2.3 (15-field) and V2.5 (18-field) DLLs."""
+    """Shared ABI-exact wrapper for frozen V2.3 (15-field), V2.5 (18-field), and V3.0 (19-field) DLLs."""
 
     def __init__(self, lib_path: Union[str, Path], abi: str = "v23") -> None:
         self.lib_path = Path(lib_path)
@@ -801,6 +826,8 @@ class _LegacyFixedAbiBridge:
             self._stage_fields, self._bd_fields = _V23_STAGE_FIELDS, _V23_BD_FIELDS
         elif abi == "v25":
             self._stage_fields, self._bd_fields = _V25_STAGE_FIELDS, _V25_BD_FIELDS
+        elif abi == "v30":
+            self._stage_fields, self._bd_fields = _V30_STAGE_FIELDS, _V30_BD_FIELDS
         else:
             raise ValueError(f"Unsupported legacy ABI: {abi}")
         self._StageCls, self._WeightsCls, self._DecCls = _make_legacy_abi_types(
@@ -859,6 +886,11 @@ class LegacyV23CoreBridge(_LegacyFixedAbiBridge):
 class LegacyV25CoreBridge(_LegacyFixedAbiBridge):
     def __init__(self, lib_path: Union[str, Path]) -> None:
         super().__init__(lib_path, abi="v25")
+
+
+class LegacyV30CoreBridge(_LegacyFixedAbiBridge):
+    def __init__(self, lib_path: Union[str, Path]) -> None:
+        super().__init__(lib_path, abi="v30")
 
 
 _WORKER_SIM: Optional[TableturfMatchSim] = None

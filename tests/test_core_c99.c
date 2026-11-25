@@ -1585,6 +1585,110 @@ static void test_v30_nnue_features_symmetry_and_quantized_eval(void) {
     ASSERT_EQ(d_zero.breakdown.nnue_score, 0);
 }
 
+static void test_v31_dehoard_micro_sp_guard_and_threat0_pass_symmetry(void) {
+    AI_WeightsConfig_t w = *Tableturf_AI_GetDefaultWeights();
+    AI_Decision_t moves[4];
+    AI_Decision_t best;
+    int32_t n, c;
+
+    /* 1. Micro-SP p_sp_waste guard: on turn_left=5 (non-surplus my_sp=2), a 3c/1sp SP attack
+     * that only overwrites 2 enemy cells and regains 1 SP still incurs p_sp_waste (cannot bypass
+     * via sp_gained==1) AND triggers extra guard when a 12c/3sp card is waiting at my_sp+1. */
+    w.ply2_discount_pct = 0;
+    w.stages[1].p_sp_unit = 100;
+    w.stages[1].p_sp_waste = 450;
+    w.stages[1].w_nnue = 0;
+    init_empty_packet(&g_pkt);
+    fill_playable_rect(&g_pkt, 4, 8, 4, 8);
+    g_pkt.board[5][5] = (uint8_t)CELL_MY_SPECIAL;
+    g_pkt.board[4][5] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.board[4][6] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.board[5][4] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.board[6][4] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.board[6][5] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.board[5][6] = (uint8_t)CELL_ENEMY_NORMAL;
+    g_pkt.board[6][6] = (uint8_t)CELL_ENEMY_NORMAL;
+    g_pkt.board[4][4] = (uint8_t)CELL_EMPTY; /* Empty 8th nb so 3c at (4,4)..(5,6) fills (5,5) to 8/8! */
+    g_pkt.turn_left = 5u;
+    g_pkt.my_sp = 2u;
+    /* Slot 0: 3c/1sp angled card that hits (4,4) + overwrites (5,6),(6,6) */
+    g_pkt.hand[0].valid = 1u;
+    g_pkt.hand[0].sp_cost = 1u;
+    g_pkt.hand[0].cell_count = 3u;
+    g_pkt.hand[0].grid[0][0] = (uint8_t)CARD_CELL_NORMAL; /* (4,4) */
+    g_pkt.hand[0].grid[1][2] = (uint8_t)CARD_CELL_NORMAL; /* (5,6) */
+    g_pkt.hand[0].grid[2][2] = (uint8_t)CARD_CELL_NORMAL; /* (6,6) */
+    /* Slot 1: 12c/3sp waiting at sp == my_sp + 1 */
+    set_card_rect(&g_pkt.hand[1], 0, 0, 3, 4, 3u);
+    n = Tableturf_AI_ComputeTopMoves(&g_pkt, &w, moves, 4);
+    ASSERT_TRUE(n >= 1);
+    for (c = 0; c < n; ++c) {
+        if (moves[c].card_slot == 0u && moves[c].use_sp == 1u) {
+            ASSERT_TRUE(moves[c].breakdown.sp_cost_penalty >= 100 + 450);
+            break;
+        }
+    }
+    ASSERT_TRUE(c < n);
+
+    /* 2. Shared-pocket big-card mobility exemption: 3x4 (12c) card occupying a 3x5 pocket
+     * alongside a remaining 2x5 (10c) card receives 3x gentler squeeze penalty (cc*mob / 6)
+     * than a 1x1 card squeezing the pocket. */
+    w = *Tableturf_AI_GetDefaultWeights();
+    w.ply2_discount_pct = 0;
+    w.stages[1].w_mobility = 120;
+    w.stages[1].w_nnue = 0;
+    init_empty_packet(&g_pkt);
+    fill_playable_rect(&g_pkt, 5, 8, 4, 8);
+    for (c = 4; c <= 8; ++c) {
+        g_pkt.board[5][c] = (uint8_t)CELL_MY_NORMAL;
+    }
+    g_pkt.turn_left = 7u;
+    set_card_rect(&g_pkt.hand[0], 0, 0, 3, 4, 5u); /* 12c */
+    set_card_rect(&g_pkt.hand[1], 0, 0, 2, 5, 4u); /* 10c */
+    n = Tableturf_AI_ComputeTopMoves(&g_pkt, &w, moves, 4);
+    ASSERT_TRUE(n >= 1);
+    for (c = 0; c < n; ++c) {
+        if (moves[c].card_slot == 0u) {
+            /* With 3x divisor, 10*120/6 = 200 (instead of 600!) */
+            ASSERT_TRUE(moves[c].breakdown.mobility_score >= -200);
+            break;
+        }
+    }
+    ASSERT_TRUE(c < n);
+
+    /* 3. Turn 3 threat_cnt == 0 crowded board: enemy can only pass (en_sp=0 and no legal enemy moves),
+     * while we can play 1x2 normal (+2 cells + 1 SP) or Pass (0 cells + 1 SP).
+     * Symmetric NNUE fallback MUST NOT let Pass hallucinate a +NNUE swing over Place! */
+    w = *Tableturf_AI_GetDefaultWeights();
+    init_empty_packet(&g_pkt);
+    fill_playable_rect(&g_pkt, 5, 6, 5, 7);
+    g_pkt.board[5][5] = (uint8_t)CELL_MY_SPECIAL; /* 3 empty cells: (5,6),(5,7) + walled enemy corner */
+    fill_playable_rect(&g_pkt, 9, 9, 9, 10);
+    g_pkt.board[9][9] = (uint8_t)CELL_ENEMY_NORMAL; /* 1 empty cell (9,10) -> min enemy template 6c won't fit */
+    g_pkt.turn_left = 3u;
+    g_pkt.my_sp = 0u;
+    g_pkt.deck_info.enemy_sp = 0u;
+    set_card_rect(&g_pkt.hand[0], 0, 0, 1, 2, 1u);
+    best = Tableturf_AI_ComputeBestMove(&g_pkt, &w);
+    ASSERT_EQ(best.action_type, (uint8_t)AI_ACTION_PLACE);
+
+    /* 4. Double-giant Mulligan 36-cell floor: [12, 3, 12, 3] (sum=30) -> REDRAW; [14, 2, 12, 8] (sum=36) -> KEEP */
+    init_empty_packet(&g_pkt);
+    g_pkt.game_phase = (uint8_t)PHASE_MULLIGAN;
+    set_card_rect(&g_pkt.hand[0], 0, 0, 3, 4, 5u);
+    set_card_1x1(&g_pkt.hand[1], 0, 0, 1u, false);
+    g_pkt.hand[1].cell_count = 3u;
+    g_pkt.hand[1].grid[0][1] = (uint8_t)CARD_CELL_NORMAL;
+    g_pkt.hand[1].grid[0][2] = (uint8_t)CARD_CELL_NORMAL;
+    set_card_rect(&g_pkt.hand[2], 0, 0, 3, 4, 5u);
+    set_card_1x1(&g_pkt.hand[3], 0, 0, 1u, false);
+    g_pkt.hand[3].cell_count = 3u;
+    g_pkt.hand[3].grid[0][1] = (uint8_t)CARD_CELL_NORMAL;
+    g_pkt.hand[3].grid[0][2] = (uint8_t)CARD_CELL_NORMAL;
+    best = Tableturf_AI_ComputeBestMove(&g_pkt, NULL);
+    ASSERT_EQ(best.action_type, (uint8_t)AI_ACTION_MULLIGAN_REDRAW);
+}
+
 int main(void) {
     printf("Running Tableturf C99 Core Unit Tests...\n");
     RUN_TEST(test_protocol_layout_and_crc16);
@@ -1604,6 +1708,7 @@ int main(void) {
     RUN_TEST(test_v24_l1_pass_sp_bugfix_mobility_and_sp_waste);
     RUN_TEST(test_v25_l2_adversarial_clash_nuke_and_endgame_dfs);
     RUN_TEST(test_v30_nnue_features_symmetry_and_quantized_eval);
+    RUN_TEST(test_v31_dehoard_micro_sp_guard_and_threat0_pass_symmetry);
 
     printf("\nSummary: %d/%d tests passed.\n", g_tests_run - g_tests_failed, g_tests_run);
     return (g_tests_failed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;

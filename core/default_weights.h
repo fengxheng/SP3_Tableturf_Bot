@@ -26,7 +26,7 @@ static const AI_WeightsConfig_t g_tuned_ai_weights = {
             .w_mobility        = 16,
             .w_adversarial     = 40,
             .p_sp_waste        = 450,
-            .w_nnue            = 300
+            .w_nnue            = 240
         },
         /* Stage 1: Mid game (turns 8..3) */
         {

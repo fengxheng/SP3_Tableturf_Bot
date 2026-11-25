@@ -89,8 +89,9 @@ def load_extended_maps() -> Dict[str, ts.MapSpec]:
 
 
 def build_card_catalog() -> List[HandCardInfo]:
-    """Collect deduplicated master card pool across all Tableturf archetypes."""
+    """Collect deduplicated master card pool across all Tableturf archetypes + real Switch titan deck."""
     pool = ts.build_deck_pool()
+    pool["titan_heavy"] = ts.build_titan_heavy_deck()
     seen: set[Tuple[int, int, bytes]] = set()
     catalog: List[HandCardInfo] = []
     for cards in pool.values():
@@ -280,6 +281,7 @@ def _gen_worker_init() -> None:
     _GEN_MAPS = load_extended_maps()
     _GEN_MAP_NAMES = sorted(_GEN_MAPS.keys())
     _GEN_DECKS = ts.build_deck_pool()
+    _GEN_DECKS["titan_heavy"] = ts.build_titan_heavy_deck()
     _GEN_CATALOG = build_card_catalog()
     _GEN_SUITE = list(ts.get_full_league_suite().values())
 
@@ -334,7 +336,7 @@ def _gen_play_chunk(payload: Tuple[Optional[dict], int, int, int, float, float])
     margins_list: List[float] = []
     gids_list: List[int] = []
 
-    arch_names = list(_GEN_DECKS.keys())
+    arch_names = list(ts.DECK_ARCHETYPES)
     for k in range(num_games):
         gid = start_gid + k
         rng = random.Random(base_seed + gid * 97)
@@ -344,8 +346,13 @@ def _gen_play_chunk(payload: Tuple[Optional[dict], int, int, int, float, float])
         r_sum, c_sum = mspec.r_sum, mspec.c_sum
         center_r, center_c = mspec.center_row, mspec.center_col
 
-        # 85% symmetric-deck self-play (eliminates deck-composition win confounding); 15% cross-deck
-        if rng.random() < 0.85:
+        # 35% pure symmetric titan_heavy mirrors (zero 148c-vs-108c blowout confounding);
+        # remaining 65% uses 85% symmetric + 15% cross-deck mix across the 4 balanced archetypes & randoms.
+        if rng.random() < 0.35:
+            base_deck = [copy.deepcopy(c) for c in _GEN_DECKS["titan_heavy"]]
+            deck_a = [copy.deepcopy(c) for c in base_deck]
+            deck_b = [copy.deepcopy(c) for c in base_deck]
+        elif rng.random() < 0.85:
             if rng.random() < 0.50:
                 base_deck = sample_balanced_deck(_GEN_CATALOG, rng)
             else:
@@ -565,7 +572,7 @@ def _gen_play_chunk(payload: Tuple[Optional[dict], int, int, int, float, float])
 
 
 def _ingest_real_matches(
-    bridge: TableturfCoreBridge, matches_dir: Path, start_gid: int, repeat: int = 8
+    bridge: TableturfCoreBridge, matches_dir: Path, start_gid: int, repeat: int = 4
 ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
     """Extract post-move turn transitions from real Switch debug_output/matches/*/.bin recordings."""
     if not matches_dir.is_dir():
@@ -682,7 +689,7 @@ def generate_dataset(args: argparse.Namespace) -> None:
 
     if args.include_real_matches:
         br = TableturfCoreBridge()
-        real = _ingest_real_matches(br, _REPO_ROOT / "debug_output" / "matches", start_gid=n_games + 100000, repeat=8)
+        real = _ingest_real_matches(br, _REPO_ROOT / "debug_output" / "matches", start_gid=n_games + 100000, repeat=4)
         if real is not None:
             all_x.append(real[0]); all_t.append(real[1]); all_w.append(real[2]); all_m.append(real[3]); all_g.append(real[4])
             print(f"  + Ingested {real[0].shape[0]} real Switch replay positions (weighted)", flush=True)
@@ -987,7 +994,87 @@ def run_turn12_counterfactual_check(
         f"play_{base_hand[3].cell_count}c={scores_by_slot[3]:+d} CP",
         flush=True,
     )
+    run_midgame_hoarding_check(w1, b1, w2, b2, w3, b3)
     return scores_by_slot[0], scores_by_slot[1], scores_by_slot[3]
+
+
+def run_midgame_hoarding_check(
+    w1: np.ndarray, b1: np.ndarray, w2: np.ndarray, b2: np.ndarray, w3: np.ndarray, b3: np.ndarray
+) -> Optional[Tuple[int, int]]:
+    """Verify real 223804 Turn-5->4 post-move NNUE does not prefer 3c/1sp over 17c normal."""
+    matches = sorted((_REPO_ROOT / "debug_output" / "matches").glob("match_20261124_223804*"))
+    if not matches:
+        return None
+    bins = sorted(matches[0].glob("*.bin"))
+    if not bins:
+        return None
+    raw = bins[0].read_bytes()
+    n_pkts = len(raw) // PACKET_SIZE
+    tracker = MatchDeckTracker()
+    pkt_t5: Optional[TableturfStatePacket] = None
+    for i in range(n_pkts):
+        pkt = TableturfStatePacket.unpack(raw[i * PACKET_SIZE : (i + 1) * PACKET_SIZE])
+        ds = tracker.update(
+            board=pkt.board, hand=pkt.hand, phase=GamePhase(pkt.game_phase), turn_left=pkt.turn_left
+        )
+        pkt.deck_info = ds
+        if pkt.game_phase == int(GamePhase.TURN_HAND) and pkt.turn_left == 5 and pkt_t5 is None:
+            pkt_t5 = pkt
+    if pkt_t5 is None:
+        return None
+
+    br = TableturfCoreBridge()
+    slot_17 = next((s for s, c in enumerate(pkt_t5.hand) if c.valid and c.cell_count >= 15), -1)
+    slot_3 = next((s for s, c in enumerate(pkt_t5.hand) if c.valid and c.cell_count <= 4), -1)
+    if slot_17 < 0 or slot_3 < 0:
+        return None
+
+    def _eval_post(slot: int, force_sp: bool) -> Optional[int]:
+        probe_hand = [copy.deepcopy(pkt_t5.hand[s]) for s in range(4)]
+        for s in range(4):
+            if s != slot:
+                probe_hand[s].valid = False
+        pkt_probe = copy.deepcopy(pkt_t5)
+        pkt_probe.hand = probe_hand
+        moves = br.compute_top_moves(pkt_probe, max_moves=8)
+        mv = next(
+            (
+                m
+                for m in moves
+                if m.action_type == AIActionType.PLACE and ((m.use_sp != 0) == force_sp)
+            ),
+            None,
+        )
+        if mv is None:
+            return None
+        b_post = pkt_t5.board.copy()
+        for mr, mc, is_sp in ts._extract_placed_cells(
+            pkt_t5.hand[slot], mv.rotation, mv.anchor_row, mv.anchor_col
+        ):
+            if 0 <= mr < BOARD_MAX_SIZE and 0 <= mc < BOARD_MAX_SIZE:
+                b_post[mr, mc] = int(BoardCell.MY_SPECIAL if is_sp else BoardCell.MY_NORMAL)
+        hand_post = [copy.deepcopy(c) for c in pkt_t5.hand]
+        hand_post[slot].valid = False
+        sp_post = max(0, int(pkt_t5.my_sp) - (int(pkt_t5.hand[slot].sp_cost) if force_sp else 0))
+        pkt_post = copy.deepcopy(pkt_t5)
+        pkt_post.turn_left = 4
+        pkt_post.my_sp = sp_post
+        pkt_post.hand = hand_post
+        pkt_post.board = b_post
+        feat = br.extract_nnue_features(pkt_post)
+        return int(nnue_forward_quantized_c_exact(feat, 4, w1, b1, w2, b2, w3, b3))
+
+    sc_17 = _eval_post(slot_17, False)
+    sc_3sp = _eval_post(slot_3, True)
+    if sc_17 is None or sc_3sp is None:
+        return None
+    print(
+        f"  Midgame De-Hoard Check (223804 T5->T4): "
+        f"play_{pkt_t5.hand[slot_17].cell_count}c_NM={sc_17:+d} CP | "
+        f"play_{pkt_t5.hand[slot_3].cell_count}c_SP={sc_3sp:+d} CP | diff={sc_17 - sc_3sp:+d} CP",
+        flush=True,
+    )
+    return sc_17, sc_3sp
 
 
 # ---------------------------------------------------------------------------
@@ -1058,8 +1145,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--export-header", default="core/nnue_weights.h")
     parser.add_argument("--header", default="core/nnue_weights.h")
-    parser.add_argument("--opp-dll", default="build/libtableturf_core_v25_frozen.dll")
-    parser.add_argument("--opp-abi", choices=("v23", "v25"), default="v25")
+    parser.add_argument("--opp-dll", default="build/libtableturf_core_v30_frozen.dll")
+    parser.add_argument("--opp-abi", choices=("v23", "v25", "v30"), default="v30")
     parser.add_argument("--save-best-json", default="")
     args = parser.parse_args(argv)
 
