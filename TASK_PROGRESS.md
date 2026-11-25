@@ -7,6 +7,7 @@
 > - [V2_03_平台无关C99决策引擎与PC调参方案.md](Doc/V2_03_平台无关C99决策引擎与PC调参方案.md)
 > - [V2_04_跨平台闭环控制与STM32嵌入式实现规范.md](Doc/V2_04_跨平台闭环控制与STM32嵌入式实现规范.md)
 > - [V2_05_AI决策引擎高胜率演进方案.md](Doc/V2_05_AI决策引擎高胜率演进方案.md)
+> - [V2_06_占地斗士全图与通用高胜率卡组优化报告.md](Doc/V2_06_占地斗士全图与通用高胜率卡组优化报告.md)
 
 ---
 
@@ -33,7 +34,9 @@ sp3/
 │   │   │   ├── map_config_main_street.json  # 正直大道 (Main Street) 精标配置
 │   │   │   ├── map_config_thunder_point.json# 闪电角 (Thunder Point) 精标配置
 │   │   │   ├── npc_templates.json           # 17 名实机采集道场 NPC 名称模板库
-│   │   │   └── turn_templates.json          # 1~12 回合 32x32 二值位图模板（uint32[32]）
+│   │   │   ├── turn_templates.json          # 1~12 回合 32x32 二值位图模板（uint32[32]）
+│   │   │   ├── tableturf_official_db.json   # Splatoon 3 v12.0.0 全量官方数据库（266卡/15图/30NPC/31卡组）
+│   │   │   └── optimal_decks.json           # V3.1 通用最优卡组与全 15 图专精卡组及 7,200 局盲测结果
 │   │   ├── vision/                   # 轻量化视觉与菜单子模块（兼容 Phase 3 嵌入式迁移）
 │   │   │   ├── capture_device.py     # Windows MSMF 采集设备枚举、名称匹配与启动交互选择
 │   │   │   ├── config.py             # map_config JSON 数据结构与加载/保存
@@ -53,6 +56,8 @@ sp3/
 │   │   ├── CMakeLists.txt            # [Milestone 2/3] 编译 libtableturf_core.dll/.so 与 C99 核心单测
 │   │   ├── hid_serial.py             # [Milestone 4] PC 端串口 HORI Pokken HID 驱动与 FSM 适配器
 │   │   ├── py_bridge.py              # [Milestone 3/4] ctypes 调用 C99 AI 引擎、NNUE 评估与 C99 闭环 FSM
+│   │   ├── tableturf_db.py           # [Milestone 5.6] 官方 v1200 全量占地斗士数据抓取与 15 图转换器
+│   │   ├── deck_optimizer.py         # [Milestone 5.6] V3.1 多核并行通用/分图卡组进化+迁移精调与盲测验证器
 │   │   ├── nnue_trainer.py           # [Milestone 5.4] 纯 NumPy 并行自博弈生成与 STE 量化感知训练器 (L3-NNUE)
 │   │   └── tuner_sim.py              # [Milestone 3] 离线多图并行自博弈、跨 DLL 盲测与权重调参脚本
 │   ├── stm32f103_hid/                # [Milestone 4] STM32F103C6T6 HORI Pokken USB HID 模拟手柄固件
@@ -65,6 +70,7 @@ sp3/
     ├── test_pc_vision.py
     ├── test_menu_and_session.py      # 局外界面识别、多局续战/切级/切 NPC 与实机回归测试
     ├── test_pc_bridge_and_tuner.py
+    ├── test_deck_optimizer.py        # [Milestone 5.6] 官方数据库/15图180°对称/特殊图仿真/最优卡组合法性单测
     ├── test_hid_serial.py
     └── test_core_c99.c               # [Milestone 2] C99 核心单测与跨语言协议校验
 ```
@@ -163,6 +169,7 @@ sp3/
 - [x] **5.3 L2 对抗博弈矩阵与 T3..T1 终局求解器 (V2.5)**：纯 C99 零 `malloc` 无偏同时出牌对抗矩阵（全部入束候选 + $M=5$ 威胁结算 + 敌方 SP 暴露惩罚）+ T3..T1 多回合静态 DFS 终局求解（`.bss = 20,512 B`）+ 18 维进化校准（360 局盲测胜冻结 V2.3 `54.03% (+0.71)`）
 - [x] **5.4 STM32F407 Flash 量化 L3-NNUE (V3.0)**：新增纯 C99 `int8/int32` 相位混合 `64→96→48→3` NNUE 引擎（`tableturf_nnue.c` 权重 `11,484 B` Flash / `0 B` BSS，总 `.bss = 20,832 B`，比特级一致 `max_abs_diff = 0`）、64 维镜像对称特征提取与 Stage 2/Root-Pass 同步威胁无偏接入；通过 `nnue_trainer.py` 完成 3 代 `24,013` 局（`529,048` 局后反事实局面）纯 NumPy STE 量化训练并标定 `w_nnue=(300,350,50)`：500 局盲测胜冻结 V2.5 **`58.20% (+2.53)`**（`auto_16x16` **`61.00% (+3.02)`**），504 局基准对 Switch 1-Ply Lv.3 NPCs 由 `61.6%` 跃升至 **`71.3% (+6.89)`**、对 2-Ply Masters 由 `51.6%` 跃升至 **`71.5% (+4.90)`**，实机延迟 **`3.15 ms/turn`**（峰值 `8.34 ms`），16/16 CTest + 50/50 pytest 全过
 - [x] **5.5 V3.1 实战败局复盘升级（微卡大招护栏、对称重卡训练与 32k 局 QAT）**：基于 15 局近期实机败局/平局（`20261124_204247`~`20261125_085035`，180 回合）完成 C99 五项修复（`p_sp_waste` 微卡 `<=5c` 大招防绕过与差 1 SP 解锁护栏、共口袋 ≥10c 大牌 `big_div=3` 豁免、`threat_cnt==0` 对称 NNUE、`tt_effective_nnue_weight` T3 平滑混合、`mulligan` 双大牌 36 格底线）与纯对称 `titan_heavy` 增量合练（32,041 局 / 706,220 局面，标定 `w_nnue=(240,350,50)`，`.bss = 20,832 B` 零增长，`223804 T5/T4` `17c_NM >> 3c_SP` `+554 CP`、`500g` 标准盲测胜冻结 V3.0 **`51.10%`**、`200g` 重卡盲测 **`51.25% (+0.77)`**、504 局对 Switch 1-Ply Lv.3 NPCs **`72.5% (+6.63)`**、15 局实机回放均耗 **`4.36 ms`**、48 局对称 **`0.500 (+0.00)`**，18/18 CTest + 52/52 pytest 全过）
+- [x] **5.6 全 15 官方地图与通用高胜率卡组优化 (`Doc/V2_06`, `tableturf_db.py`, `deck_optimizer.py`)**：整合 `Leanny/splat3` v12.0.0（266 卡 / 30 NPC / 31 预设卡组）与 `TableturfBattleApp` 全 15 张对称地图（向后兼容扩展 `MapSpec.initial_board` 与 `TableturfMatchSim.play_match`），基于 V3.1 C99+NNUE 引擎完成跨图进化 + 迁移学习精调（80 局高样本确认门控），输出 **1 套全图通用卡组（153 格、55 SP、仅 3 张 Fresh）** 与 **15 套分图最佳专精卡组**；在完全未见 `seed=9900000+` 的 **7,200 局盲测** 中，通用卡组综合胜率由 `titan_heavy` 的 **`71.39%`** 跃升至 **`84.17%`**（对官方 Lv.3 NPC **`92.12%`**，最弱图下限由 `43.75%` 抬升至 **`70.00%`**），分图专精进一步提升至 **`85.25%`**（对 Lv.3 NPC **`93.62%`**，`SmallSquare` 由 `43.8%` 暴涨至 **`77.9%` / +34.1%**、`WDiamond` 达 **`83.8%`**、`CenterHole` 达 **`91.2%`**），新增 `tests/test_deck_optimizer.py`（18/18 CTest + 56/56 pytest 全过）
 
 ---
 
@@ -265,4 +272,5 @@ sp3/
 | 2026-11-24 | C99 AI V3.0 (L3-NNUE 基础设施) | 完成 Milestone 5.4 第一阶段基础设施：新增 STM32F407 Flash 量化推理核 `core/tableturf_nnue.h/.c` 与权重头 `core/nnue_weights.h`，扩展 `AI_StageWeights_t.w_nnue` / `AI_ScoreBreakdown_t.nnue_score`，在 `core/tableturf_ai.c` 实现 64 维地图无关 / 180° 镜像对称特征提取 `tt_nnue_extract_features_internal` 并接入 Stage 2 同时对抗与终局 Pass；同步 `py_bridge.py`、`debug_overlay.py`（`nn=` 显示）与 `tuner_sim.py`（`LegacyV25CoreBridge`），新增 CTest Test 16 与 pytest NNUE 对称性单测（16/16 CTest + 49/49 pytest 全过） | `d4192b2` |
 | 2026-11-24 | C99 AI V3.0 (L3-NNUE 训练与盲测验收) | 完成 Milestone 5.4 全部训练、对齐、校准与盲测验收：（1）将 L3-NNUE 升级为 `64→96→48→3` 相位混合（`11,484 B` ROM、`0 B` BSS，C99↔Python STE 比特级校验 `max_abs_diff = 0`），剔除 Stage 1.5 单边状态偏差并在 Stage 2（`eff_beam = 12`、`slot_diverse` 四槽位保底入束）及 Root Pass 敌方威胁矩阵下严格无偏评估；（2）新建纯 NumPy 自博弈与 STE QAT 训练器 [nnue_trainer.py](platform/pc/nnue_trainer.py)，采用 85% 对称卡组 + 槽位反事实探索 + 严格落子后 `valid=False` 同时局面录制，累计 3 代 **`24,013` 局 / `529,048` 局面**（含实机录像状态转移动）训练并同步 `w_nnue=(300,350,50)` 至 `core/tableturf_ai.c`、`core/default_weights.h` 与 `tuned_weights.json`（Turn-12→11 反事实 `play_15c=-40 CP >> play_9c=-465 CP >> play_2c=-892 CP`）；（3）审计 `size`: `tableturf_nnue.c.obj text=12,556 B, bss=0 B`，`tableturf_ai.c.obj bss=20,832 B`；500 局盲测胜冻结 V2.5 **`58.20% (+2.53)`**（全 6 图全胜，实机新图 `auto_16x16` **`61.00% (+3.02)`**），504 局同种子基准对 Switch 1-Ply Lv.3 NPCs **`71.3% (+6.89)`**（对比 V2.5 `61.6%` 提升 `+9.7%`）、对 2-Ply Masters **`71.5% (+4.90)`**（对比 V2.5 `51.6%` 提升 `+19.9%`），48 局对称性 **`0.500 (+0.00)`**，46 回合实机延迟 **`3.15 ms/turn`**（峰值 `8.34 ms`），16/16 CTest + 50/50 pytest 全过 | `2779f72` |
 | 2026-11-25 | Vision & C99 FSM (四层防误识别与拒手自愈加固) | 基于实机截图 `snap_20261125_075431` / `075439` 定位回合结算黄光球误触发 `TURN_HAND` 污染 `prev_turn_board[12,9]=MY_NORMAL` 诱发非法大招死循环与单帧 OCR 导致 `enemy_sp` 漂移问题，完成 4 层协同加固：（1）`config.py` 与全部 6 份地图配置收紧乌贼光标阈值至 `(30,160,190)` / `130 px`，`hand_detector.py` 新增 `is_turn_hand_panel_active()` 联合守卫 `TURN_HAND`；（2）`board_detector.py` 新增非火焰高置信特殊格 12 帧自愈（绕过受污染 `prev_turn_board` 与配额耗尽）、`post_tb_new_tiles` 同回合防污染、回合防抖写冻结与 `pending_special_latch` 防闪烁；（3）`core/tableturf_fsm.h/.c` 与 `py_bridge.py` 新增同回合 8 条拒手黑名单、`Tableturf_FSM_NotifyMoveRejected()`、SP 双向切换确认与全拒手 `PASS` 兜底，`hand_detector.py` + `vision_extractor.py` 接入 3 帧红底拒手横幅快撤；（4）`hand_detector.py` 新增左上角敌方青色 SP 槽直读 `detect_enemy_sp()`，配合 `MatchDeckTracker(turn_debounce_frames=3)` 防单帧漂移；同步更新 `Doc/V2_02`、`Doc/V2_04`、`Doc/V2_05`（17/17 CTest + 52/52 pytest 全过，实机 `075431` 12 帧自愈与禁选非法 `(6,6)` 回归验证通过） | — |
-| 2026-11-25 | C99 AI V3.1 (实战败局复盘升级与重卡对称合练) | 基于 15 局近期实机败局/平局（`match_20261124_204247`~`20261125_085035`，180 回合）完成 C99 五项改进与 NNUE 增量重训：（1）`tableturf_ai.c` 堵住 `p_sp_waste` `sp_gained==1` 微卡大招漏洞并守护 `my_sp+1` 处 ≥8c 终结技，为同口袋不耗 SP 出 ≥10c 最大手牌增设 `big_div=3` 豁免，新增 `tt_effective_nnue_weight` T3 平滑过渡与 `threat_cnt==0` 对称 NNUE 兜底，收紧双大牌重抽门槛至 `total_cells >= 36`；（2）`tuner_sim.py` 与 `nnue_trainer.py` 加入 148 格实机 `titan_heavy` 卡组及 35% 纯对称重卡采样、`LegacyV30CoreBridge`（19 维 V3.0 ABI）与 `run_midgame_hoarding_check()`，合并 V3.0 3 代 + Gen-3 共 **`32,041` 局（`706,220` 局面）** 训练 `core/nnue_weights.h` 并标定固化 `w_nnue=(240,350,50)` 至 `tableturf_ai.c` / `default_weights.h` / `tuned_weights.json`（`verify-parity max_abs_diff = 0`，`tableturf_nnue.c.obj` 权重 `11,484 B` / `0 B` BSS、`tableturf_ai.c.obj bss = 20,832 B`）；（3）对冻结 V3.0 500 局标准盲测 **`51.10%`**、200 局 `titan_heavy` 盲测 **`51.25% (+0.77)`**，504 局对 Switch 1-Ply Lv.3 NPCs **`72.5% (+6.63)`**（对比 V3.0 `71.3%` 再增 `+1.2%`），15 局实机回放均耗 **`4.36 ms`**（峰值 `10.67 ms`，`223804 T5/T4` 均改出 `17c`、`212912`/`213413` 改判重抽），48 局对称 **`0.500 (+0.00)`**，18/18 CTest + 52/52 pytest 全过 | — |
+| 2026-11-25 | C99 AI V3.1 (实战败局复盘升级与重卡对称合练) | 基于 15 局近期实机败局/平局（`match_20261124_204247`~`20261125_085035`，180 回合）完成 C99 五项改进与 NNUE 增量重训：（1）`tableturf_ai.c` 堵住 `p_sp_waste` `sp_gained==1` 微卡大招漏洞并守护 `my_sp+1` 处 ≥8c 终结技，为同口袋不耗 SP 出 ≥10c 最大手牌增设 `big_div=3` 豁免，新增 `tt_effective_nnue_weight` T3 平滑过渡与 `threat_cnt==0` 对称 NNUE 兜底，收紧双大牌重抽门槛至 `total_cells >= 36`；（2）`tuner_sim.py` 与 `nnue_trainer.py` 加入 148 格实机 `titan_heavy` 卡组及 35% 纯对称重卡采样、`LegacyV30CoreBridge`（19 维 V3.0 ABI）与 `run_midgame_hoarding_check()`，合并 V3.0 3 代 + Gen-3 共 **`32,041` 局（`706,220` 局面）** 训练 `core/nnue_weights.h` 并标定固化 `w_nnue=(240,350,50)` 至 `tableturf_ai.c` / `default_weights.h` / `tuned_weights.json`（`verify-parity max_abs_diff = 0`，`tableturf_nnue.c.obj` 权重 `11,484 B` / `0 B` BSS、`tableturf_ai.c.obj bss = 20,832 B`）；（3）对冻结 V3.0 500 局标准盲测 **`51.10%`**、200 局 `titan_heavy` 盲测 **`51.25% (+0.77)`**，504 局对 Switch 1-Ply Lv.3 NPCs **`72.5% (+6.63)`**（对比 V3.0 `71.3%` 再增 `+1.2%`），15 局实机回放均耗 **`4.36 ms`**（峰值 `10.67 ms`，`223804 T5/T4` 均改出 `17c`、`212912`/`213413` 改判重抽），48 局对称 **`0.500 (+0.00)`**，18/18 CTest + 52/52 pytest 全过 | `9e6a54e` |
+| 2026-11-26 | Deck Optimization (全 15 图与通用卡组寻优) | 整合 `Leanny/splat3` v12.0.0（266 卡 / 30 NPC / 31 预设卡组）与 `TableturfBattleApp` 全 15 官方对称棋盘构建 [tableturf_db.py](platform/pc/tableturf_db.py) 与离线库 [tableturf_official_db.json](platform/pc/configs/tableturf_official_db.json)，向后兼容扩展 [tuner_sim.py](platform/pc/tuner_sim.py) 支持任意 `initial_board` 与真实官方卡组对局；实现 12 核 V3.1 闭环卡组优化器 [deck_optimizer.py](platform/pc/deck_optimizer.py)（全图联合进化 + 迁移学习分图精调 + 80 局高样本独立确认门控 + Fresh 卡无重复平替）导出 [optimal_decks.json](platform/pc/configs/optimal_decks.json) 与 [Doc/V2_06](Doc/V2_06_占地斗士全图与通用高胜率卡组优化报告.md)；在全新未见 `seed=9900000+` 7,200 局盲测中：通用卡组（153 格、55 SP、仅 3 Fresh）全图均胜率从重卡 `71.39%` 跃升至 **`84.17%`**（对 Lv.3 NPC **`92.12%`**，最弱图下限 `43.75% -> 70.00%`），分图专精达 **`85.25%`**（对 Lv.3 NPC **`93.62%`**，`SmallSquare 43.8% -> 77.9%` / `WDiamond 77.5% -> 83.8%` / `CenterHole 80.8% -> 91.2%`）；新增 [test_deck_optimizer.py](tests/test_deck_optimizer.py)，18/18 CTest + 56/56 pytest 全过 | — |

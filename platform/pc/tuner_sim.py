@@ -221,6 +221,7 @@ class MapSpec:
     spawn_b: Tuple[int, int]   # Player B starting special tile (exact 180-deg mirror of spawn_a)
     r_sum: int                 # r_min + r_max for exact 180-deg rotational symmetry
     c_sum: int                 # c_min + c_max for exact 180-deg rotational symmetry
+    initial_board: Optional[np.ndarray] = None  # Optional full initial board (multi-SP/pre-inked maps)
 
     @property
     def center_row(self) -> int:
@@ -231,6 +232,8 @@ class MapSpec:
         return self.c_sum // 2
 
     def create_initial_board(self) -> np.ndarray:
+        if self.initial_board is not None:
+            return self.initial_board.copy()
         board = np.full((BOARD_MAX_SIZE, BOARD_MAX_SIZE), int(BoardCell.WALL), dtype=np.uint8)
         board[self.playable_mask] = int(BoardCell.EMPTY)
         board[self.spawn_a[0], self.spawn_a[1]] = int(BoardCell.MY_SPECIAL)
@@ -597,16 +600,22 @@ class TableturfMatchSim:
         deck_a_name: str = "starter_balanced",
         deck_b_name: str = "starter_balanced",
         bridge_b: Optional[TableturfCoreBridge] = None,
+        map_spec: Optional[MapSpec] = None,
+        deck_a_cards: Optional[List[HandCardInfo]] = None,
+        deck_b_cards: Optional[List[HandCardInfo]] = None,
     ) -> MatchResult:
         b_engine = bridge_b if bridge_b is not None else self.bridge
         rng = random.Random(seed)
-        mspec = self.maps[map_name]
+        mspec = map_spec if map_spec is not None else self.maps[map_name]
+        eff_map_name = mspec.name
         board = mspec.create_initial_board()
         r_sum, c_sum = mspec.r_sum, mspec.c_sum
         center_r, center_c = mspec.center_row, mspec.center_col
 
-        deck_a = [copy.deepcopy(c) for c in self.decks[deck_a_name]]
-        deck_b = [copy.deepcopy(c) for c in self.decks[deck_b_name]]
+        src_a = deck_a_cards if deck_a_cards is not None else self.decks[deck_a_name]
+        src_b = deck_b_cards if deck_b_cards is not None else self.decks[deck_b_name]
+        deck_a = [copy.deepcopy(c) for c in src_a]
+        deck_b = [copy.deepcopy(c) for c in src_b]
         rng.shuffle(deck_a)
         rng.shuffle(deck_b)
 
@@ -757,7 +766,7 @@ class TableturfMatchSim:
             passes_b=passes_b,
             specials_a=specials_a,
             specials_b=specials_b,
-            map_name=map_name,
+            map_name=eff_map_name,
         )
 
 
