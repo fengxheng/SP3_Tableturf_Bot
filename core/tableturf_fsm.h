@@ -22,6 +22,17 @@ typedef enum {
 } CtrlState_e;
 
 #define TT_FSM_MAX_RELOCATE_HISTORY 4u
+#define TT_FSM_MAX_REJECTED_MOVES   8u
+
+typedef struct {
+    uint8_t card_slot;
+    uint8_t rotation;
+    uint8_t use_sp;
+    uint8_t reserved;
+    int8_t  anchor_row;
+    int8_t  anchor_col;
+    uint8_t pad[2];
+} FSM_RejectedMove_t;
 
 typedef struct {
     uint16_t btn_hold_ms;           /* Default 40 ms */
@@ -55,6 +66,9 @@ typedef struct {
     int8_t                    relocate_hist_r[TT_FSM_MAX_RELOCATE_HISTORY];
     int8_t                    relocate_hist_c[TT_FSM_MAX_RELOCATE_HISTORY];
     bool                      preview_none_tracking;
+    uint8_t                   rejected_turn;
+    uint8_t                   rejected_count;
+    FSM_RejectedMove_t        rejected_moves[TT_FSM_MAX_REJECTED_MOVES];
 } Tableturf_FSM_t;
 
 /** Populate timing config with V2-04 recommended defaults. */
@@ -93,6 +107,13 @@ TT_API void Tableturf_FSM_Step(
     Tableturf_FSM_t              *fsm,
     const TableturfStatePacket_t *state
 );
+
+/**
+ * Notify the FSM that an external visual check (e.g. bottom-right red rejection banner)
+ * detected placement rejection while awaiting next turn after pressing A.
+ * Blacklists active_decision for the current turn, presses B, and returns to CTRL_IDLE.
+ */
+TT_API void Tableturf_FSM_NotifyMoveRejected(Tableturf_FSM_t *fsm);
 
 #ifdef __cplusplus
 }

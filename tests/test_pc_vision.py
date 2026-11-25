@@ -2114,3 +2114,212 @@ def test_match_deck_tracker_enemy_sp_and_session_deck_learning() -> None:
     mid_tracker = MatchDeckTracker()
     s_mid = mid_tracker.update(board=board2, hand=deck15[:4], phase=GamePhase.TURN_HAND, turn_left=6)
     assert s_mid.enemy_sp == DECK_UNKNOWN
+
+
+def test_four_layer_vision_hardening_regressions() -> None:
+    """Comprehensive regression tests for Layers 1-4 vision & tracking hardening."""
+    from vision.deck_tracker import MatchDeckTracker
+
+    configs_dir = Path(__file__).resolve().parent.parent / "platform" / "pc" / "configs"
+    cfg = MapConfig.load(configs_dir / "map_config_auto_25x17_249c_0fdb02.json")
+    assert cfg.hand.cursor_squid_min_pixels == 130
+    assert cfg.hand.cursor_squid_hsv_low == (30, 160, 190)
+    assert cfg.board.special_self_heal_frames == 12
+
+    # --- Layer 1: Squid cursor hue/pixel rejection & TURN_HAND panel guard ---
+    hd = HandDetector(cfg)
+    f_orb = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    # Warm-yellow SP orb (OpenCV H=26, S=220, V=240) inside Pass squid box 4 (16, 938)
+    orb_bgr = tuple(int(v) for v in cv2.cvtColor(np.uint8([[[26, 220, 240]]]), cv2.COLOR_HSV2BGR)[0, 0])
+    ox4, oy4 = cfg.hand.cursor_squid_anchors[4]
+    cv2.rectangle(f_orb, (ox4 - 5, oy4 - 5), (ox4 + 5, oy4 + 5), orb_bgr, -1)
+    assert hd.detect_cursor_slot(f_orb) == CURSOR_UNKNOWN
+
+    # Real neon-lime squid (H=34, S=220, V=240, ~256 px) inside slot 1 box (280, 480)
+    squid_bgr = tuple(int(v) for v in cv2.cvtColor(np.uint8([[[34, 220, 240]]]), cv2.COLOR_HSV2BGR)[0, 0])
+    ox1, oy1 = cfg.hand.cursor_squid_anchors[1]
+    cv2.rectangle(f_orb, (ox1 - 8, oy1 - 8), (ox1 + 8, oy1 + 8), squid_bgr, -1)
+    assert hd.detect_cursor_slot(f_orb) == 1
+
+    # Pass button ROI panel checks: bright purple active, grayed-out Special mode, vs dark/dimmed TURN_BOARD
+    px, py, pw, ph = cfg.hand.pass_button.roi
+    f_panel = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    assert hd.is_turn_hand_panel_active(f_panel) is False
+    # Bright purple Pass button (V=220)
+    f_purple = f_panel.copy()
+    cv2.rectangle(f_purple, (px, py), (px + pw, py + ph), (220, 70, 90), -1)
+    assert hd.is_turn_hand_panel_active(f_purple) is True
+    # Grayed-out Pass button in Special Attack mode (S~25, V~140)
+    f_gray = f_panel.copy()
+    cv2.rectangle(f_gray, (px, py), (px + pw, py + ph), (140, 125, 130), -1)
+    assert hd.is_turn_hand_panel_active(f_gray) is True
+    # Dimmed TURN_BOARD Pass button (purple, V~130, S~130)
+    f_dim_tb = f_panel.copy()
+    cv2.rectangle(f_dim_tb, (px, py), (px + pw, py + ph), (130, 65, 70), -1)
+    assert hd.is_turn_hand_panel_active(f_dim_tb) is False
+
+    # --- Layer 2: Post-TURN_BOARD guard, debounce freeze, strong-rim self-healing, pending latch ---
+    wall = cfg.wall_mask_array()
+    bd = BoardDetector(cfg)
+    base = np.full((27, 27), int(BoardCell.EMPTY), dtype=np.uint8)
+    base[wall] = int(BoardCell.WALL)
+
+    def _board_frame(cells: np.ndarray) -> np.ndarray:
+        f = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        _draw_synthetic_board(f, cfg, cells)
+        return f
+
+    # 1) Turn 10 settled in TURN_HAND, then visit TURN_BOARD
+    f_t10 = _board_frame(base)
+    for _ in range(3):
+        bd.update(f_t10, phase=GamePhase.TURN_HAND, turn_left=10)
+    bd.update(f_t10, phase=GamePhase.TURN_BOARD, turn_left=10)
+    assert bd._saw_turn_board_this_turn is True
+
+    # Resolution animation glitch still reading turn_left=10 with newly painted tiles including MY_SPECIAL at (12, 9):
+    # post_tb_new_tiles guard must reject it and keep last_clean_board[(12, 9)] == EMPTY!
+    b_anim = base.copy()
+    b_anim[12, 9] = int(BoardCell.MY_SPECIAL)
+    b_anim[12, 8] = int(BoardCell.MY_NORMAL)
+    res_anim = bd.update(_board_frame(b_anim), phase=GamePhase.TURN_HAND, turn_left=10)
+    assert res_anim.board[12, 9] == int(BoardCell.EMPTY)
+    assert bd.last_clean_board[12, 9] == int(BoardCell.EMPTY)
+
+    # 2) Debounce freeze: Turn 9 frames 1-2 must not overwrite last_clean_board before turn commits
+    b_t9 = base.copy()
+    b_t9[12, 9] = int(BoardCell.MY_SPECIAL)
+    b_t9[12, 8] = int(BoardCell.MY_NORMAL)
+    f_t9 = _board_frame(b_t9)
+    res_d1 = bd.update(f_t9, phase=GamePhase.TURN_HAND, turn_left=9)
+    assert res_d1.pending_special_latch is True
+    assert bd.last_clean_board[12, 9] == int(BoardCell.EMPTY)
+    res_d2 = bd.update(f_t9, phase=GamePhase.TURN_HAND, turn_left=9)
+    assert res_d2.pending_special_latch is True
+    assert bd.last_clean_board[12, 9] == int(BoardCell.EMPTY)
+    res_d3 = bd.update(f_t9, phase=GamePhase.TURN_HAND, turn_left=9)
+    assert bd.prev_turn_board is not None
+    assert bd.prev_turn_board[12, 9] == int(BoardCell.EMPTY)
+    assert bd.persistent_special[12, 9] == int(BoardCell.MY_SPECIAL)
+    assert res_d3.board[12, 9] == int(BoardCell.MY_SPECIAL)
+
+    # 3) Non-flame strong-rim self-healing recovers poisoned prev_turn_board[(12, 9)] == MY_NORMAL in 12 frames,
+    #    while a cell directly above a lit special (below_sp=True) STILL never self-heals!
+    bd_heal = BoardDetector(cfg)
+    b_poison = base.copy()
+    b_poison[12, 9] = int(BoardCell.MY_NORMAL)
+    b_poison[14, 10] = int(BoardCell.MY_SPECIAL)
+    b_poison[13, 10] = int(BoardCell.MY_NORMAL)  # directly above (14, 10)
+    f_poison = _board_frame(b_poison)
+    for _ in range(4):
+        bd_heal.update(f_poison, phase=GamePhase.TURN_HAND, turn_left=9)
+    b_true = b_poison.copy()
+    b_true[12, 9] = int(BoardCell.MY_SPECIAL)
+    b_true[13, 10] = int(BoardCell.MY_SPECIAL)  # flame spillover above (14, 10)
+    f_true = _board_frame(b_true)
+    for _ in range(3):
+        bd_heal.update(f_poison, phase=GamePhase.TURN_HAND, turn_left=8)  # commit Turn 9->8 with poisoned prev_turn_board
+    assert bd_heal.prev_turn_board is not None
+    assert bd_heal.prev_turn_board[12, 9] == int(BoardCell.MY_NORMAL)
+    for _ in range(int(cfg.board.special_self_heal_frames)):
+        res_h = bd_heal.update(f_true, phase=GamePhase.TURN_HAND, turn_left=8)
+    assert bd_heal.persistent_special[12, 9] == int(BoardCell.MY_SPECIAL)
+    assert res_h.board[12, 9] == int(BoardCell.MY_SPECIAL)
+    assert bd_heal.persistent_special[13, 10] == 0  # above special -> never self-heals!
+
+    # 4) pending_special_latch survives a 1-frame flame dip at confirm_count >= 2
+    bd_pend = BoardDetector(cfg)
+    b_stack_base = base.copy()
+    b_stack_base[14, 10] = int(BoardCell.MY_SPECIAL)
+    b_stack_base[13, 10] = int(BoardCell.MY_NORMAL)
+    b_stack_sp = b_stack_base.copy()
+    b_stack_sp[13, 10] = int(BoardCell.MY_SPECIAL)
+    f_sb = _board_frame(b_stack_base)
+    f_ss = _board_frame(b_stack_sp)
+    for _ in range(4):
+        bd_pend.update(f_sb, phase=GamePhase.TURN_HAND, turn_left=7)
+    for _ in range(3):
+        bd_pend.update(f_ss, phase=GamePhase.TURN_HAND, turn_left=7)
+    res_dip = bd_pend.update(f_sb, phase=GamePhase.TURN_HAND, turn_left=7)
+    assert res_dip.pending_special_latch is True
+
+    # --- Layer 3: Red rejection banner detector ---
+    f_rej = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    assert hd.detect_turn_board_reject_banner(f_rej) is False
+    cv2.rectangle(f_rej, (1350, 968), (1880, 1008), (40, 40, 210), -1)  # bright red banner
+    cv2.rectangle(f_rej, (1420, 978), (1760, 998), (245, 245, 245), -1)  # white text band
+    assert hd.detect_turn_board_reject_banner(f_rej) is True
+
+    # --- Layer 4: Optical enemy SP detector & 3-frame turn debounce in MatchDeckTracker ---
+    f_esp = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    assert hd.detect_enemy_sp(f_esp) is None  # missing purple accent bar
+    # Draw purple accent bar at x=[26..36], y=[24..86] (OpenCV H~122, S~200, V~220)
+    purp_bgr = tuple(int(v) for v in cv2.cvtColor(np.uint8([[[122, 200, 220]]]), cv2.COLOR_HSV2BGR)[0, 0])
+    cyan_bgr = tuple(int(v) for v in cv2.cvtColor(np.uint8([[[90, 195, 250]]]), cv2.COLOR_HSV2BGR)[0, 0])
+    cv2.rectangle(f_esp, (26, 24), (36, 86), purp_bgr, -1)
+    assert hd.detect_enemy_sp(f_esp) == 0
+    # Draw 6 cyan pips (5-pip group + 6th pip with wider gap)
+    pip_xs = [56, 82, 108, 134, 160, 192]
+    for px_c in pip_xs[:2]:
+        cv2.rectangle(f_esp, (px_c - 11, 61), (px_c + 12, 84), cyan_bgr, -1)
+    assert hd.detect_enemy_sp(f_esp) == 2
+    for px_c in pip_xs[2:]:
+        cv2.rectangle(f_esp, (px_c - 11, 61), (px_c + 12, 84), cyan_bgr, -1)
+    assert hd.detect_enemy_sp(f_esp) == 6
+
+    # MatchDeckTracker(turn_debounce_frames=3) resists 1-2 frame turn OCR glitches
+    c0 = HandCardInfo(valid=1, sp_cost=2, cell_count=3)
+    c0.grid[3, 3:6] = int(CardCell.NORMAL)
+    c0.grid[4, 3] = int(CardCell.SPECIAL)
+    hand_d = [c0, HandCardInfo(), HandCardInfo(), HandCardInfo()]
+    dt = MatchDeckTracker(turn_debounce_frames=3)
+    dt.update(board=base, hand=hand_d, phase=GamePhase.MULLIGAN, turn_left=12)
+    dt.update(board=base, hand=hand_d, phase=GamePhase.TURN_HAND, turn_left=12)
+    # 1-frame OCR glitch claiming turn=10 on static board -> must NOT increment enemy_sp as Pass!
+    s_gl = dt.update(board=base, hand=hand_d, phase=GamePhase.TURN_HAND, turn_left=10)
+    assert s_gl.enemy_sp == 0
+    dt.update(board=base, hand=hand_d, phase=GamePhase.TURN_HAND, turn_left=12)
+    # 3 consecutive frames of turn=11 commit cleanly, and observed_enemy_sp overrides
+    for _ in range(2):
+        s_wait = dt.update(board=base, hand=hand_d, phase=GamePhase.TURN_HAND, turn_left=11)
+        assert s_wait.enemy_sp == 0
+    s_commit = dt.update(
+        board=base, hand=hand_d, phase=GamePhase.TURN_HAND, turn_left=11, observed_enemy_sp=2
+    )
+    assert s_commit.enemy_sp == 2
+
+    # Optional real-frame checks when debug_output snapshots exist locally
+    dbg_dir = Path(__file__).resolve().parent.parent / "debug_output"
+    p_04 = dbg_dir / "snap_20261125_075404_raw.png"
+    p_31 = dbg_dir / "snap_20261125_075431_raw.png"
+    p_39 = dbg_dir / "snap_20261125_075439_raw.png"
+    if p_04.is_file() and p_31.is_file() and p_39.is_file():
+        im04 = cv2.imread(str(p_04))
+        im31 = cv2.imread(str(p_31))
+        im39 = cv2.imread(str(p_39))
+        assert hd.is_turn_hand_panel_active(im04) is True
+        assert hd.is_turn_hand_panel_active(im31) is True
+        assert hd.is_turn_hand_panel_active(im39) is False
+        assert hd.detect_cursor_slot(im04) == 0
+        assert hd.detect_cursor_slot(im31) == 1
+        assert hd.detect_cursor_slot(im39) == CURSOR_UNKNOWN
+        assert hd.detect_turn_board_reject_banner(im39) is True
+        assert hd.detect_turn_board_reject_banner(im31) is False
+        assert hd.detect_turn_board_reject_banner(im04) is False
+        assert hd.detect_enemy_sp(im31) == 2
+        assert hd.detect_enemy_sp(im04) is None
+
+        # Real-frame self-healing on poisoned (12, 9) in snap_20261125_075431_raw.png
+        bd_real = BoardDetector(cfg)
+        for _ in range(3):
+            bd_real.update(im31, phase=GamePhase.TURN_HAND, turn_left=5)
+        bd_real.persistent_special[12, 9] = 0
+        bd_real.last_clean_board[12, 9] = int(BoardCell.MY_NORMAL)
+        bd_real._clean_seen_this_turn = True
+        for _ in range(3):
+            bd_real.update(im31, phase=GamePhase.TURN_HAND, turn_left=4)
+        assert bd_real.prev_turn_board is not None
+        assert bd_real.prev_turn_board[12, 9] == int(BoardCell.MY_NORMAL)
+        for _ in range(int(cfg.board.special_self_heal_frames)):
+            r_real = bd_real.update(im31, phase=GamePhase.TURN_HAND, turn_left=4)
+        assert bd_real.persistent_special[12, 9] == int(BoardCell.MY_SPECIAL)
+        assert r_real.board[12, 9] == int(BoardCell.MY_SPECIAL)

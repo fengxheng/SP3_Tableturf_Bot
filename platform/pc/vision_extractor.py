@@ -97,7 +97,7 @@ class VisionExtractor:
         self.turn_ocr = turn_ocr if turn_ocr is not None else TurnOCR(config.turn_counter)
         self.hand_detector = HandDetector(config)
         self.board_detector = BoardDetector(config)
-        self.deck_tracker = MatchDeckTracker()
+        self.deck_tracker = MatchDeckTracker(turn_debounce_frames=3)
         self.preview_tracker = PreviewTracker(config.board, config.wall_mask_array())
         self.map_detector: Optional[MapAutoDetector] = (
             MapAutoDetector(
@@ -153,7 +153,10 @@ class VisionExtractor:
             if (
                 raw_phase == GamePhase.TURN_HAND
                 and self.config.hand.cursor_squid_anchors
-                and self.hand_detector.detect_cursor_slot(frame_bgr) == CURSOR_UNKNOWN
+                and (
+                    self.hand_detector.detect_cursor_slot(frame_bgr) == CURSOR_UNKNOWN
+                    or not self.hand_detector.is_turn_hand_panel_active(frame_bgr)
+                )
             ):
                 raw_phase = GamePhase.IDLE_OR_LOADING
             phase = self.phase_detector.update_with_raw(raw_phase)
@@ -253,6 +256,9 @@ class VisionExtractor:
                 preview_col=PREVIEW_NONE,
             )
 
+        observed_enemy_sp = (
+            self.hand_detector.detect_enemy_sp(frame_bgr) if allow_clean_latch else None
+        )
         deck_summary = self.deck_tracker.update(
             board=board_res.board,
             hand=hand_res.hand,
@@ -260,6 +266,7 @@ class VisionExtractor:
             turn_left=turn_left,
             hand_latched=hand_res.latched,
             clean_board_ready=allow_clean_latch,
+            observed_enemy_sp=observed_enemy_sp,
         )
 
         self._seq_num = (self._seq_num + 1) & 0xFFFF
@@ -798,6 +805,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         last_ai_special_sig: Optional[bytes] = None
         hand_settle_frames = 0
         mulligan_settle_frames = 0
+        reject_banner_frames = 0
 
         try:
             while True:
@@ -929,6 +937,20 @@ def main(argv: Optional[List[str]] = None) -> int:
                             ):
                                 session_automator.observe_battle(res.packet)
                             cur_fsm_state = auto_fsm.state
+                            if (
+                                cur_fsm_state == CtrlState.WAIT_NEXT_TURN
+                                and cur_phase == GamePhase.TURN_BOARD
+                                and hid_adapter.is_queue_empty()
+                                and extractor.hand_detector.detect_turn_board_reject_banner(frame)
+                            ):
+                                reject_banner_frames += 1
+                                if reject_banner_frames >= 3:
+                                    auto_fsm.notify_move_rejected()
+                                    reject_banner_frames = 0
+                            else:
+                                reject_banner_frames = 0
+
+                            cur_fsm_state = auto_fsm.state
                             can_step = True
                             if cur_fsm_state == CtrlState.IDLE:
                                 if cur_phase == GamePhase.TURN_HAND:
@@ -952,6 +974,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         else:
                             # Outside active card play (RESULT_SKIP / confirmed menu / post-battle wait):
                             # let SessionAutomator handle result, continue/cancel, level, NPC, deck menus.
+                            reject_banner_frames = 0
                             if auto_fsm.state != CtrlState.IDLE:
                                 auto_fsm.reset()
                             sres = session_automator.step(frame, res.packet, menu_res)
@@ -964,6 +987,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                                 )
                                 if not show_window:
                                     headless_finished = True
+                    else:
+                        reject_banner_frames = 0
 
                     cur_fsm_state = auto_fsm.state
                     adec = auto_fsm.active_decision

@@ -1098,9 +1098,9 @@
       ]
     ],
     "cursor_squid_radius": 20,
-    "cursor_squid_min_pixels": 80,
+    "cursor_squid_min_pixels": 130,
     "cursor_squid_hsv_low": [
-      24,
+      30,
       160,
       190
     ],

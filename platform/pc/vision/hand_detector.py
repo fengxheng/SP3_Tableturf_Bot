@@ -237,6 +237,66 @@ class HandDetector:
         lit = np.all((hsvs >= low) & (hsvs <= high), axis=-1)
         return min(30, int(np.count_nonzero(lit)))
 
+    def detect_enemy_sp(self, frame_bgr: np.ndarray) -> Optional[int]:
+        """Count lit cyan enemy SP pips in top-left opponent HUD (0..30), or None if HUD obscured.
+
+        When Special Attack is active in TURN_HAND, the top banner covers the opponent SP bar;
+        similarly synthetic frames without the top-left purple accent bar return None so the
+        stateful DeckTracker estimator acts as a seamless fallback.
+        """
+        fh, fw = frame_bgr.shape[:2]
+        sx = fw / 1920.0
+        sy = fh / 1080.0
+
+        bx0 = max(0, min(fw - 1, int(round(26 * sx))))
+        bx1 = max(bx0 + 1, min(fw, int(round(36 * sx))))
+        by0 = max(0, min(fh - 1, int(round(24 * sy))))
+        by1 = max(by0 + 1, min(fh, int(round(86 * sy))))
+        bar = frame_bgr[by0:by1, bx0:bx1]
+        if bar.size == 0:
+            return None
+        bar_hsv = cv2.cvtColor(bar, cv2.COLOR_BGR2HSV)
+        purp = (
+            (bar_hsv[:, :, 0] >= 108)
+            & (bar_hsv[:, :, 0] <= 138)
+            & (bar_hsv[:, :, 1] >= 140)
+            & (bar_hsv[:, :, 2] >= 170)
+        )
+        if float(np.mean(purp)) < 0.35:
+            return None
+
+        rx0 = max(0, min(fw - 1, int(round(40 * sx))))
+        rx1 = max(rx0 + 1, min(fw, int(round(540 * sx))))
+        ry0 = max(0, min(fh - 1, int(round(55 * sy))))
+        ry1 = max(ry0 + 1, min(fh, int(round(90 * sy))))
+        strip = frame_bgr[ry0:ry1, rx0:rx1]
+        if strip.size == 0:
+            return None
+        strip_hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
+        cyan = (
+            (strip_hsv[:, :, 0] >= 80)
+            & (strip_hsv[:, :, 0] <= 105)
+            & (strip_hsv[:, :, 1] >= 120)
+            & (strip_hsv[:, :, 2] >= 180)
+        ).astype(np.uint8)
+        n_cc, _, stats, _ = cv2.connectedComponentsWithStats(cyan)
+
+        min_w = max(4, int(round(14.0 * sx)))
+        max_w = max(min_w + 1, int(round(34.0 * sx)))
+        min_h = max(4, int(round(14.0 * sy)))
+        max_h = max(min_h + 1, int(round(34.0 * sy)))
+        min_area = max(16, int(round(180.0 * sx * sy)))
+        max_area = max(min_area + 1, int(round(750.0 * sx * sy)))
+
+        count = 0
+        for k in range(1, n_cc):
+            w = int(stats[k, cv2.CC_STAT_WIDTH])
+            h = int(stats[k, cv2.CC_STAT_HEIGHT])
+            area = int(stats[k, cv2.CC_STAT_AREA])
+            if min_w <= w <= max_w and min_h <= h <= max_h and min_area <= area <= max_area:
+                count += 1
+        return min(30, count)
+
     def detect_special_active(self, frame_bgr: np.ndarray) -> int:
         """Detect whether Special Attack mode is currently active (0/1) via Special button glow."""
         x, y, w, h = self.hand_cfg.special_button.roi
@@ -262,6 +322,35 @@ class HandDetector:
         ):
             return 1
         return 0
+
+    def is_turn_hand_panel_active(self, frame_bgr: np.ndarray) -> bool:
+        """Verify left Pass/Special panel is genuinely active (not dimmed or turn-resolving).
+
+        During turn-resolution animations, a flying yellow SP orb can occasionally cross a
+        squid-cursor anchor while the background phase anchor stays mid-gray. In genuine
+        TURN_HAND, either the Pass button is bright purple (mean_V >= 165), grayed-out
+        during Special Attack (low-S light gray fraction >= 0.45 and mean_V >= 115), or
+        the Special button itself is glowing active.
+        """
+        x, y, w, h = self.hand_cfg.pass_button.roi
+        if w < 20 or h < 20:
+            return True
+        fh, fw = frame_bgr.shape[:2]
+        x0 = max(0, min(fw - 1, int(x)))
+        y0 = max(0, min(fh - 1, int(y)))
+        x1 = max(x0 + 1, min(fw, int(x + w)))
+        y1 = max(y0 + 1, min(fh, int(y + h)))
+        crop = frame_bgr[y0:y1, x0:x1]
+        if crop.size == 0:
+            return True
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        mean_v = float(hsv[:, :, 2].mean())
+        if mean_v >= 165.0:
+            return True
+        gray_btn_frac = float(np.mean((hsv[:, :, 1] < 55) & (hsv[:, :, 2] > 110)))
+        if gray_btn_frac >= 0.45 and mean_v >= 115.0:
+            return True
+        return self.detect_special_active(frame_bgr) == 1
 
     def detect_turn_board_special_banner(self, frame_bgr: np.ndarray) -> bool:
         """Detect the bottom-right Special Attack instruction banner visible during TURN_BOARD.
@@ -293,6 +382,32 @@ class HandDetector:
         return (int(np.count_nonzero(orange_mask)) >= min_orange_px) and (
             float(np.mean(white_mask)) >= 0.08
         )
+
+    def detect_turn_board_reject_banner(self, frame_bgr: np.ndarray) -> bool:
+        """Detect the bottom-right red placement-rejection banner during TURN_BOARD.
+
+        When pressing A on an illegal board position (e.g. overlapping a Special tile or
+        wall), Splatoon 3 displays a red warning banner ('无法放置于 ...') across
+        x=[1350..1880], y=[968..1008] (1080p) containing bright red background and white text.
+        """
+        fh, fw = frame_bgr.shape[:2]
+        sx = fw / 1920.0
+        sy = fh / 1080.0
+        x0 = max(0, min(fw - 1, int(round(1350 * sx))))
+        x1 = max(x0 + 1, min(fw, int(round(1880 * sx))))
+        y0 = max(0, min(fh - 1, int(round(968 * sy))))
+        y1 = max(y0 + 1, min(fh, int(round(1008 * sy))))
+        strip = frame_bgr[y0:y1, x0:x1]
+        if strip.size == 0:
+            return False
+        hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
+        red_mask = (
+            ((hsv[:, :, 0] <= 10) | (hsv[:, :, 0] >= 165))
+            & (hsv[:, :, 1] >= 80)
+            & (hsv[:, :, 2] >= 100)
+        )
+        white_mask = (hsv[:, :, 1] < 50) & (hsv[:, :, 2] > 180)
+        return (float(np.mean(red_mask)) >= 0.35) and (float(np.mean(white_mask)) >= 0.03)
 
     def update(
         self,

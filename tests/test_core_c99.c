@@ -1059,6 +1059,179 @@ static void test_fsm_preview_none_relocate_and_replan(void) {
     ASSERT_EQ(g_mock_q[0].btns, TT_BTN_B);
 }
 
+static void test_fsm_rejected_move_blacklist_and_sp_toggle_fallback(void) {
+    Tableturf_HAL_t hal = make_mock_hal();
+    Tableturf_FSM_t fsm;
+    AI_WeightsConfig_t w = *Tableturf_AI_GetDefaultWeights();
+    int8_t first_r, first_c, second_r, second_c;
+
+    /* Prevent Active Pass from preempting the 1x1 test placements before blacklisting */
+    w.stages[0].pass_threshold = -100000;
+    w.stages[1].pass_threshold = -100000;
+    w.stages[2].pass_threshold = -100000;
+    Tableturf_FSM_Init(&fsm, &hal, &w, NULL);
+
+    /* Case 1: 1500ms rejected-A blacklists #1 and picks #2 on next CTRL_IDLE tick */
+    init_empty_packet(&g_pkt);
+    g_pkt.seq_num = 400u;
+    g_pkt.turn_left = 8u;
+    g_pkt.board[5][5] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.board[5][6] = (uint8_t)CELL_EMPTY;
+    g_pkt.board[6][5] = (uint8_t)CELL_EMPTY;
+    set_card_1x1(&g_pkt.hand[0], 0, 0, 1u, false);
+
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* IDLE -> EXEC_MACRO (#1) */
+    ASSERT_EQ(fsm.state, CTRL_EXEC_MACRO);
+    ASSERT_EQ(fsm.active_decision.action_type, (uint8_t)AI_ACTION_PLACE);
+    first_r = fsm.active_decision.anchor_row;
+    first_c = fsm.active_decision.anchor_col;
+
+    g_mock_q_len = 0;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* EXEC_MACRO -> WAIT_SETTLE */
+    g_mock_tick += 150u;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* WAIT_SETTLE -> VISUAL_VERIFY */
+    g_pkt.game_phase = (uint8_t)PHASE_TURN_BOARD;
+    g_pkt.seq_num = 401u;
+    g_pkt.preview_row = first_r;
+    g_pkt.preview_col = first_c;
+    g_mock_q_len = 0;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* confirm A -> WAIT_NEXT_TURN */
+    ASSERT_EQ(fsm.state, CTRL_WAIT_NEXT_TURN);
+
+    g_mock_q_len = 0;
+    g_pkt.seq_num = 402u;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* start rejected-A timer */
+    g_mock_tick += 1500u;
+    g_pkt.seq_num = 403u;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* auto B-cancel & blacklist */
+    ASSERT_EQ(fsm.state, CTRL_IDLE);
+    ASSERT_EQ(fsm.rejected_count, 1u);
+    ASSERT_EQ(g_mock_q_len, 1);
+    ASSERT_EQ(g_mock_q[0].btns, TT_BTN_B);
+
+    /* Return to TURN_HAND -> must skip #1 and pick #2 */
+    g_mock_q_len = 0;
+    g_pkt.game_phase = (uint8_t)PHASE_TURN_HAND;
+    g_pkt.seq_num = 404u;
+    Tableturf_FSM_Step(&fsm, &g_pkt);
+    ASSERT_EQ(fsm.state, CTRL_EXEC_MACRO);
+    ASSERT_EQ(fsm.active_decision.action_type, (uint8_t)AI_ACTION_PLACE);
+    second_r = fsm.active_decision.anchor_row;
+    second_c = fsm.active_decision.anchor_col;
+    ASSERT_TRUE(!(second_r == first_r && second_c == first_c));
+
+    /* Case 2: Tableturf_FSM_NotifyMoveRejected enforces >=350ms guard, then B-cancels & blacklists */
+    g_mock_q_len = 0;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* -> WAIT_SETTLE */
+    g_mock_tick += 150u;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* -> VISUAL_VERIFY */
+    g_pkt.game_phase = (uint8_t)PHASE_TURN_BOARD;
+    g_pkt.seq_num = 405u;
+    g_pkt.preview_row = second_r;
+    g_pkt.preview_col = second_c;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* confirm A -> WAIT_NEXT_TURN */
+    ASSERT_EQ(fsm.state, CTRL_WAIT_NEXT_TURN);
+
+    g_mock_q_len = 0;
+    g_mock_tick += 100u;
+    Tableturf_FSM_NotifyMoveRejected(&fsm); /* <350ms -> ignored */
+    ASSERT_EQ(fsm.state, CTRL_WAIT_NEXT_TURN);
+    ASSERT_EQ(fsm.rejected_count, 1u);
+    ASSERT_EQ(g_mock_q_len, 0);
+
+    g_mock_tick += 300u; /* total 400ms >= 350ms */
+    Tableturf_FSM_NotifyMoveRejected(&fsm);
+    ASSERT_EQ(fsm.state, CTRL_IDLE);
+    ASSERT_EQ(fsm.rejected_count, 2u);
+    ASSERT_EQ(g_mock_q_len, 1);
+    ASSERT_EQ(g_mock_q[0].btns, TT_BTN_B);
+
+    /* Both legal moves rejected -> fallback to AI_ACTION_PASS */
+    g_mock_q_len = 0;
+    g_pkt.game_phase = (uint8_t)PHASE_TURN_HAND;
+    g_pkt.seq_num = 406u;
+    Tableturf_FSM_Step(&fsm, &g_pkt);
+    ASSERT_EQ(fsm.state, CTRL_EXEC_MACRO);
+    ASSERT_EQ(fsm.active_decision.action_type, (uint8_t)AI_ACTION_PASS);
+
+    /* Case 3: Turn decrement clears blacklist */
+    g_mock_q_len = 0;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* -> WAIT_NEXT_TURN */
+    ASSERT_EQ(fsm.state, CTRL_WAIT_NEXT_TURN);
+    g_pkt.turn_left = 7u;
+    g_pkt.seq_num = 407u;
+    Tableturf_FSM_Step(&fsm, &g_pkt);
+    ASSERT_EQ(fsm.state, CTRL_IDLE);
+    ASSERT_EQ(fsm.rejected_count, 0u);
+
+    /* Case 4: SP-OFF toggle when special_active==1 falls back from rejected SP move to NM move */
+    Tableturf_FSM_Reset(&fsm);
+    w.stages[2].p_sp_unit = 0;
+    w.stages[2].w_enemy_overwrite = 100;
+    Tableturf_FSM_Init(&fsm, &hal, &w, NULL);
+
+    init_empty_packet(&g_pkt);
+    g_pkt.seq_num = 500u;
+    g_pkt.turn_left = 1u;
+    g_pkt.my_sp = 3u;
+    g_pkt.special_active = 1u;
+    g_pkt.cursor_slot = 0;
+    g_pkt.board[5][5] = (uint8_t)CELL_MY_SPECIAL;
+    g_pkt.board[5][6] = (uint8_t)CELL_ENEMY_NORMAL; /* only legal with use_sp=1 */
+    g_pkt.board[15][15] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.board[15][16] = (uint8_t)CELL_EMPTY;      /* only legal with use_sp=0 */
+    set_card_1x1(&g_pkt.hand[0], 0, 0, 2u, false);
+
+    g_mock_q_len = 0;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* picks SP (5,6), special_active already 1 -> EXEC_MACRO */
+    ASSERT_EQ(fsm.state, CTRL_EXEC_MACRO);
+    ASSERT_EQ(fsm.active_decision.use_sp, 1u);
+    ASSERT_EQ(fsm.active_decision.anchor_row, 5);
+    ASSERT_EQ(fsm.active_decision.anchor_col, 6);
+
+    g_mock_q_len = 0;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* -> WAIT_SETTLE */
+    g_mock_tick += 150u;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* -> VISUAL_VERIFY */
+    g_pkt.game_phase = (uint8_t)PHASE_TURN_BOARD;
+    g_pkt.seq_num = 501u;
+    g_pkt.preview_row = 5;
+    g_pkt.preview_col = 6;
+    Tableturf_FSM_Step(&fsm, &g_pkt); /* confirm A -> WAIT_NEXT_TURN */
+    ASSERT_EQ(fsm.state, CTRL_WAIT_NEXT_TURN);
+
+    g_mock_q_len = 0;
+    g_mock_tick += 400u;
+    Tableturf_FSM_NotifyMoveRejected(&fsm); /* blacklist (5,6) SP */
+    ASSERT_EQ(fsm.state, CTRL_IDLE);
+    ASSERT_EQ(fsm.rejected_count, 1u);
+
+    /* Back in TURN_HAND with special_active still 1 -> picks (15,16) NM and toggles Special OFF */
+    g_mock_q_len = 0;
+    g_pkt.game_phase = (uint8_t)PHASE_TURN_HAND;
+    g_pkt.special_active = 1u;
+    g_pkt.cursor_slot = 0;
+    g_pkt.seq_num = 502u;
+    Tableturf_FSM_Step(&fsm, &g_pkt);
+    ASSERT_EQ(fsm.state, CTRL_WAIT_SPECIAL_ACK);
+    ASSERT_EQ(fsm.active_decision.action_type, (uint8_t)AI_ACTION_PLACE);
+    ASSERT_EQ(fsm.active_decision.use_sp, 0u);
+    ASSERT_EQ(fsm.active_decision.anchor_row, 15);
+    ASSERT_EQ(fsm.active_decision.anchor_col, 16);
+    /* Slot 0 -> Special(5) = RIGHT, DOWN, DOWN + A (4 presses) */
+    ASSERT_EQ(g_mock_q_len, 4);
+    ASSERT_EQ(g_mock_q[3].btns, TT_BTN_A);
+
+    /* Confirm Special OFF -> pushes normal PLACE macro -> EXEC_MACRO */
+    g_mock_q_len = 0;
+    g_pkt.seq_num = 503u;
+    g_pkt.special_active = 0u;
+    g_pkt.cursor_slot = 0;
+    Tableturf_FSM_Step(&fsm, &g_pkt);
+    ASSERT_EQ(fsm.state, CTRL_EXEC_MACRO);
+    ASSERT_TRUE(g_mock_q_len >= 1);
+}
+
 /* -------------------------------------------------------------------------- */
 /* Test 13: V2.3 Margin Voronoi, Sealed Conservation, Clash & Double-Giant    */
 /* -------------------------------------------------------------------------- */
@@ -1426,6 +1599,7 @@ int main(void) {
     RUN_TEST(test_v21_anti_enemy_sp_chokepoint_wall_and_endgame);
     RUN_TEST(test_v22_sp_cleanliness_diverse_beam_and_near_sp);
     RUN_TEST(test_fsm_preview_none_relocate_and_replan);
+    RUN_TEST(test_fsm_rejected_move_blacklist_and_sp_toggle_fallback);
     RUN_TEST(test_v23_margin_voronoi_capacity_clash_and_mulligan);
     RUN_TEST(test_v24_l1_pass_sp_bugfix_mobility_and_sp_waste);
     RUN_TEST(test_v25_l2_adversarial_clash_nuke_and_endgame_dfs);

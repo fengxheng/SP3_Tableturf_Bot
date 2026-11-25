@@ -111,6 +111,19 @@ class BoardDetector:
         self._recent_sp_ttl: np.ndarray = np.zeros(
             (BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=np.uint8
         )
+        self._last_strong_my_sp: np.ndarray = np.zeros(
+            (BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=bool
+        )
+        self._last_strong_en_sp: np.ndarray = np.zeros(
+            (BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=bool
+        )
+        self._my_sp_heal_counts: np.ndarray = np.zeros(
+            (BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=np.uint8
+        )
+        self._en_sp_heal_counts: np.ndarray = np.zeros(
+            (BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=np.uint8
+        )
+        self._saw_turn_board_this_turn: bool = False
         self._pending_special_latch: bool = False
 
     def _reset_turn_tracking(self) -> None:
@@ -127,6 +140,11 @@ class BoardDetector:
         self._obs_board.fill(int(BoardCell.EMPTY))
         self._flame_wall_counts.fill(0)
         self._recent_sp_ttl.fill(0)
+        self._last_strong_my_sp.fill(False)
+        self._last_strong_en_sp.fill(False)
+        self._my_sp_heal_counts.fill(0)
+        self._en_sp_heal_counts.fill(0)
+        self._saw_turn_board_this_turn = False
         self._pending_special_latch = False
 
     def reset_match_state(self) -> None:
@@ -179,6 +197,7 @@ class BoardDetector:
         self._my_special_used_prev_turn = self._special_seen_this_turn
         self._special_seen_this_turn = bool(special_active)
         self._clean_seen_this_turn = False
+        self._saw_turn_board_this_turn = False
         self._new_my_latched_this_turn = 0
         self._new_en_latched_this_turn = 0
         self.clean_special_board_lab = None
@@ -335,6 +354,12 @@ class BoardDetector:
             dyn_wall = (cls_ids == int(BoardCell.WALL)) & (~self.wall_mask)
             if np.any(dyn_wall):
                 cls_ids[dyn_wall & (ms_votes >= 3)] = int(BoardCell.MY_SPECIAL)
+            self._last_strong_my_sp = (
+                (cls_ids == int(BoardCell.MY_SPECIAL)) & (ms_votes >= 3) & (~self.wall_mask)
+            )
+            self._last_strong_en_sp = (
+                (cls_ids == int(BoardCell.ENEMY_SPECIAL)) & es_mid & (~self.wall_mask)
+            )
             return cls_ids
 
         cls_ids, _ = classify_lab_nearest(
@@ -342,6 +367,8 @@ class BoardDetector:
         )
         # Static walls are always CELL_WALL regardless of color
         cls_ids[self.wall_mask] = int(BoardCell.WALL)
+        self._last_strong_my_sp = (cls_ids == int(BoardCell.MY_SPECIAL)) & (~self.wall_mask)
+        self._last_strong_en_sp = (cls_ids == int(BoardCell.ENEMY_SPECIAL)) & (~self.wall_mask)
         return cls_ids
 
     def update(
@@ -360,6 +387,8 @@ class BoardDetector:
             self._my_sp_confirm_counts.fill(0)
             self._en_sp_confirm_counts.fill(0)
             self._wall_confirm_counts.fill(0)
+            self._my_sp_heal_counts.fill(0)
+            self._en_sp_heal_counts.fill(0)
             if phase in (GamePhase.MULLIGAN, GamePhase.RESULT_SKIP):
                 self.clean_special_board_lab = None
                 self.clean_special_board_std = None
@@ -374,13 +403,39 @@ class BoardDetector:
 
         if phase == GamePhase.TURN_HAND:
             if allow_clean_latch and not self._is_dimmed_relative_to_clean(preview_lab):
-                # Update persistent_special & normal clean_board only from un-dimmed clean frames.
-                # Keep any clean_special_board_lab latched earlier this turn until the turn changes.
-                final_board = self._apply_persistent_special(raw_board)
-                self.clean_board_lab = preview_lab.copy()
-                self.clean_board_std = preview_std.copy()
-                self.last_clean_board = final_board.copy()
-                self._clean_seen_this_turn = True
+                # Same-turn post-TURN_BOARD guard: after visiting TURN_BOARD this turn, new
+                # colored tiles on previously EMPTY cells can only come from a turn-resolution
+                # animation glitch before turn_left decrements. Ignore them so they never
+                # poison last_clean_board or prev_turn_board.
+                post_tb_new_tiles = False
+                if (
+                    self._clean_seen_this_turn
+                    and self._turn_candidate_frames == 0
+                    and self._saw_turn_board_this_turn
+                ):
+                    prev_empty = (self.last_clean_board == int(BoardCell.EMPTY)) & (~self.wall_mask)
+                    cur_colored = np.isin(
+                        raw_board,
+                        (
+                            int(BoardCell.MY_NORMAL),
+                            int(BoardCell.MY_SPECIAL),
+                            int(BoardCell.ENEMY_NORMAL),
+                            int(BoardCell.ENEMY_SPECIAL),
+                        ),
+                    )
+                    post_tb_new_tiles = bool(np.any(prev_empty & cur_colored))
+
+                if post_tb_new_tiles:
+                    final_board = self.last_clean_board.copy()
+                else:
+                    # Update persistent_special & normal clean_board only from un-dimmed clean frames.
+                    # Keep any clean_special_board_lab latched earlier this turn until the turn changes.
+                    final_board = self._apply_persistent_special(raw_board)
+                    self.clean_board_lab = preview_lab.copy()
+                    self.clean_board_std = preview_std.copy()
+                    if self._turn_candidate_frames == 0 or not self._clean_seen_this_turn:
+                        self.last_clean_board = final_board.copy()
+                        self._clean_seen_this_turn = True
             else:
                 if latch_special_clean or (allow_clean_latch and self._is_dimmed_relative_to_clean(preview_lab)):
                     # Capture dimmed clean board for Special Attack TURN_BOARD preview diffing
@@ -393,6 +448,7 @@ class BoardDetector:
                     else self._apply_persistent_special(raw_board)
                 )
         elif phase == GamePhase.TURN_BOARD:
+            self._saw_turn_board_this_turn = True
             # During TURN_BOARD, return last clean board if available (preview is tracked separately)
             final_board = (
                 self.last_clean_board.copy()
@@ -496,6 +552,7 @@ class BoardDetector:
 
         latch_frames = max(1, int(self.cfg.special_latch_frames))
         latch_above = max(latch_frames, int(self.cfg.special_latch_frames_above_special))
+        heal_frames = max(latch_frames + 3, int(self.cfg.special_self_heal_frames))
         wall_clear_frames = max(1, int(self.cfg.wall_clear_frames))
         persist_clear_frames = max(wall_clear_frames, int(self.cfg.persistent_special_clear_frames))
         # Last directly-observed (never hold-substituted) value per cell: prevents the display
@@ -588,10 +645,33 @@ class BoardDetector:
             )
             relatch = cand & known_my
             new = self._select_new_latches(cand & (~known_my), self._my_sp_confirm_counts, my_quota)
-            self.persistent_special[relatch | new] = my_sp_v
+
+            # Non-flame strong-rim self-healing: recover any real MY_SPECIAL that was previously
+            # missed/poisoned into prev_turn_board (e.g. from a transient glitch) without
+            # consuming the current turn's new-special quota.
+            strong_my = is_my_sp & self._last_strong_my_sp & (~below_sp) & (~self.wall_mask)
+            self._my_sp_heal_counts[strong_my] = np.minimum(
+                self._my_sp_heal_counts[strong_my] + 1, 255
+            )
+            my_heal_decay = is_my_team & (~strong_my) & (~below_sp)
+            self._my_sp_heal_counts[my_heal_decay] = np.where(
+                self._my_sp_heal_counts[my_heal_decay] > 0,
+                self._my_sp_heal_counts[my_heal_decay] - 1,
+                0,
+            )
+            self._my_sp_heal_counts[(~is_my_team) | below_sp] = 0
+            heal_my = (
+                (self._my_sp_heal_counts >= heal_frames)
+                & (self.persistent_special != my_sp_v)
+                & (~self.wall_mask)
+                & (~below_sp)
+            )
+
+            self.persistent_special[relatch | new | heal_my] = my_sp_v
             self._new_my_latched_this_turn += int(np.count_nonzero(new))
         else:
             self._my_sp_confirm_counts.fill(0)
+            self._my_sp_heal_counts.fill(0)
 
         new_en_sp_cnt = int(np.count_nonzero(is_enemy_sp & (self.persistent_special != en_sp_v)))
         if new_en_sp_cnt < self._mass_guard_limit(is_en_team):
@@ -618,10 +698,30 @@ class BoardDetector:
             )
             relatch = cand & known_en
             new = self._select_new_latches(cand & (~known_en), self._en_sp_confirm_counts, en_quota)
-            self.persistent_special[relatch | new] = en_sp_v
+
+            strong_en = is_enemy_sp & self._last_strong_en_sp & (~below_sp) & (~self.wall_mask)
+            self._en_sp_heal_counts[strong_en] = np.minimum(
+                self._en_sp_heal_counts[strong_en] + 1, 255
+            )
+            en_heal_decay = is_en_team & (~strong_en) & (~below_sp)
+            self._en_sp_heal_counts[en_heal_decay] = np.where(
+                self._en_sp_heal_counts[en_heal_decay] > 0,
+                self._en_sp_heal_counts[en_heal_decay] - 1,
+                0,
+            )
+            self._en_sp_heal_counts[(~is_en_team) | below_sp] = 0
+            heal_en = (
+                (self._en_sp_heal_counts >= heal_frames)
+                & (self.persistent_special != en_sp_v)
+                & (~self.wall_mask)
+                & (~below_sp)
+            )
+
+            self.persistent_special[relatch | new | heal_en] = en_sp_v
             self._new_en_latched_this_turn += int(np.count_nonzero(new))
         else:
             self._en_sp_confirm_counts.fill(0)
+            self._en_sp_heal_counts.fill(0)
 
         # Static wall cells can never be persistent special
         self.persistent_special[self.wall_mask] = 0
@@ -680,31 +780,37 @@ class BoardDetector:
         # waits up to latch_above frames instead of firing onto a newly-placed stacked special).
         my_can_latch = (my_quota is None) or (my_quota > 0)
         en_can_latch = (en_quota is None) or (en_quota > 0)
-        pending_my = (
-            my_can_latch
-            and bool(
-                np.any(
-                    is_my_sp
-                    & (self.persistent_special != my_sp_v)
-                    & (~self.wall_mask)
-                    & allow_my
-                    & (self._my_sp_confirm_counts > 0)
-                )
+        my_confirming = (is_my_sp & (self._my_sp_confirm_counts > 0)) | (
+            self._my_sp_confirm_counts >= 2
+        )
+        my_healing = (
+            (self._my_sp_heal_counts >= 3)
+            & (self.persistent_special != my_sp_v)
+            & (~below_sp)
+        )
+        pending_my = bool(
+            np.any(
+                (~self.wall_mask)
+                & (self.persistent_special != my_sp_v)
+                & ((my_can_latch & allow_my & my_confirming) | my_healing)
             )
         )
-        pending_en = (
-            en_can_latch
-            and bool(
-                np.any(
-                    is_enemy_sp
-                    & (self.persistent_special != en_sp_v)
-                    & (~self.wall_mask)
-                    & allow_en
-                    & (self._en_sp_confirm_counts > 0)
-                )
+        en_confirming = (is_enemy_sp & (self._en_sp_confirm_counts > 0)) | (
+            self._en_sp_confirm_counts >= 2
+        )
+        en_healing = (
+            (self._en_sp_heal_counts >= 3)
+            & (self.persistent_special != en_sp_v)
+            & (~below_sp)
+        )
+        pending_en = bool(
+            np.any(
+                (~self.wall_mask)
+                & (self.persistent_special != en_sp_v)
+                & ((en_can_latch & allow_en & en_confirming) | en_healing)
             )
         )
-        self._pending_special_latch = pending_my or pending_en
+        self._pending_special_latch = pending_my or pending_en or (self._turn_candidate_frames > 0)
 
         # Record directly-observed values only (held cells keep their previous observation)
         observed = ~unl & ~flame_wall

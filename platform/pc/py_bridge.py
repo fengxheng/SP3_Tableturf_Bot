@@ -134,6 +134,19 @@ class _CHAL(ctypes.Structure):
 
 
 _FSM_MAX_RELOCATE_HISTORY = 4
+_FSM_MAX_REJECTED_MOVES = 8
+
+
+class _CFSMRejectedMove(ctypes.Structure):
+    _fields_ = [
+        ("card_slot", ctypes.c_uint8),
+        ("rotation", ctypes.c_uint8),
+        ("use_sp", ctypes.c_uint8),
+        ("reserved", ctypes.c_uint8),
+        ("anchor_row", ctypes.c_int8),
+        ("anchor_col", ctypes.c_int8),
+        ("pad", ctypes.c_uint8 * 2),
+    ]
 
 
 class _CFSMTimingConfig(ctypes.Structure):
@@ -170,6 +183,9 @@ class _CFSM(ctypes.Structure):
         ("relocate_hist_r", ctypes.c_int8 * _FSM_MAX_RELOCATE_HISTORY),
         ("relocate_hist_c", ctypes.c_int8 * _FSM_MAX_RELOCATE_HISTORY),
         ("preview_none_tracking", ctypes.c_bool),
+        ("rejected_turn", ctypes.c_uint8),
+        ("rejected_count", ctypes.c_uint8),
+        ("rejected_moves", _CFSMRejectedMove * _FSM_MAX_REJECTED_MOVES),
     ]
 
 
@@ -552,6 +568,9 @@ class TableturfCoreBridge:
         lib.Tableturf_FSM_Step.argtypes = [ctypes.POINTER(_CFSM), ctypes.c_char_p]
         lib.Tableturf_FSM_Step.restype = None
 
+        lib.Tableturf_FSM_NotifyMoveRejected.argtypes = [ctypes.POINTER(_CFSM)]
+        lib.Tableturf_FSM_NotifyMoveRejected.restype = None
+
         lib.Tableturf_NNUE_EvaluateFeatures.argtypes = [
             ctypes.POINTER(ctypes.c_int16),
             ctypes.c_uint8,
@@ -780,6 +799,14 @@ class TableturfCoreFSM:
     @property
     def relocate_retries(self) -> int:
         return int(self._c_fsm.relocate_retries)
+
+    @property
+    def rejected_count(self) -> int:
+        return int(self._c_fsm.rejected_count)
+
+    def notify_move_rejected(self) -> None:
+        """Notify the C99 FSM that the active move triggered an on-screen rejection banner."""
+        self._lib.Tableturf_FSM_NotifyMoveRejected(ctypes.byref(self._c_fsm))
 
     def set_weights(self, weights: Optional[WeightsConfig]) -> None:
         """Hot-swap the AI weights pointer used by the C99 FSM."""

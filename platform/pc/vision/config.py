@@ -98,8 +98,8 @@ class HandConfig:
     # When non-empty, detect_cursor_slot uses squid pixel counting (zero button-color interference).
     cursor_squid_anchors: List[Tuple[int, int]] = field(default_factory=list)
     cursor_squid_radius: int = 30
-    cursor_squid_min_pixels: int = 80
-    cursor_squid_hsv_low: Tuple[int, int, int] = (24, 160, 190)
+    cursor_squid_min_pixels: int = 130
+    cursor_squid_hsv_low: Tuple[int, int, int] = (30, 160, 190)
     cursor_squid_hsv_high: Tuple[int, int, int] = (46, 255, 255)
 
 
@@ -134,6 +134,8 @@ class BoardConfig:
     # Stricter leaky-integrator latch threshold for cells sitting directly above a special tile
     # (rising flames periodically paint them orange / white -> must never latch from flicker)
     special_latch_frames_above_special: int = 15
+    # Consecutive clean non-flame strong-rim frames to self-heal an unlatched special
+    special_self_heal_frames: int = 12
     # Max NEW persistent_special latches per team per turn (1 card = 1 special cell)
     max_new_specials_per_turn: int = 1
     # Inconsistent-frame streak needed to clear a special that survived a turn boundary or sits
@@ -207,6 +209,7 @@ class MapConfig:
             special_latch_frames_above_special=int(
                 b_raw.get("special_latch_frames_above_special", 15)
             ),
+            special_self_heal_frames=int(b_raw.get("special_self_heal_frames", 12)),
             max_new_specials_per_turn=int(b_raw.get("max_new_specials_per_turn", 1)),
             persistent_special_clear_frames=int(b_raw.get("persistent_special_clear_frames", 45)),
             diff_threshold=float(b_raw.get("diff_threshold", 22.0)),
@@ -248,8 +251,8 @@ class MapConfig:
             special_active_min_v=float(h_raw.get("special_active_min_v", 185.0)),
             cursor_squid_anchors=[tuple(pt) for pt in h_raw.get("cursor_squid_anchors", [])],
             cursor_squid_radius=int(h_raw.get("cursor_squid_radius", 30)),
-            cursor_squid_min_pixels=int(h_raw.get("cursor_squid_min_pixels", 80)),
-            cursor_squid_hsv_low=tuple(h_raw.get("cursor_squid_hsv_low", (24, 160, 190))),
+            cursor_squid_min_pixels=int(h_raw.get("cursor_squid_min_pixels", 130)),
+            cursor_squid_hsv_low=tuple(h_raw.get("cursor_squid_hsv_low", (30, 160, 190))),
             cursor_squid_hsv_high=tuple(h_raw.get("cursor_squid_hsv_high", (46, 255, 255))),
         )
 

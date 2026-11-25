@@ -142,6 +142,127 @@ static void tt_clear_relocate_state(Tableturf_FSM_t *fsm, int8_t est_r, int8_t e
     }
 }
 
+static void tt_clear_rejected_moves(Tableturf_FSM_t *fsm) {
+    fsm->rejected_turn = 0u;
+    fsm->rejected_count = 0u;
+    memset(fsm->rejected_moves, 0, sizeof(fsm->rejected_moves));
+}
+
+static bool tt_is_move_rejected(const Tableturf_FSM_t *fsm, const AI_Decision_t *dec) {
+    uint8_t i;
+    if (fsm == NULL || dec == NULL || dec->action_type != (uint8_t)AI_ACTION_PLACE) {
+        return false;
+    }
+    for (i = 0u; i < fsm->rejected_count && i < TT_FSM_MAX_REJECTED_MOVES; ++i) {
+        const FSM_RejectedMove_t *rm = &fsm->rejected_moves[i];
+        if (rm->card_slot == dec->card_slot &&
+            rm->rotation == dec->rotation &&
+            rm->use_sp == dec->use_sp &&
+            rm->anchor_row == dec->anchor_row &&
+            rm->anchor_col == dec->anchor_col) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void tt_record_rejected_move(
+    Tableturf_FSM_t *fsm,
+    uint8_t turn,
+    const AI_Decision_t *dec
+) {
+    if (fsm == NULL || dec == NULL || dec->action_type != (uint8_t)AI_ACTION_PLACE) {
+        return;
+    }
+    if (fsm->rejected_turn != turn) {
+        tt_clear_rejected_moves(fsm);
+        fsm->rejected_turn = turn;
+    }
+    if (tt_is_move_rejected(fsm, dec)) {
+        return;
+    }
+    if (fsm->rejected_count < TT_FSM_MAX_REJECTED_MOVES) {
+        FSM_RejectedMove_t *dst = &fsm->rejected_moves[fsm->rejected_count++];
+        dst->card_slot = dec->card_slot;
+        dst->rotation = dec->rotation;
+        dst->use_sp = dec->use_sp;
+        dst->reserved = 0u;
+        dst->anchor_row = dec->anchor_row;
+        dst->anchor_col = dec->anchor_col;
+        dst->pad[0] = 0u;
+        dst->pad[1] = 0u;
+    }
+}
+
+static AI_Decision_t tt_select_decision_with_blacklist(
+    Tableturf_FSM_t *fsm,
+    const TableturfStatePacket_t *state
+) {
+    AI_Decision_t best;
+    AI_Decision_t top[16];
+    AI_Decision_t pass_dec;
+    int32_t n;
+    int32_t i;
+    uint8_t best_slot = 0u;
+    uint8_t best_cells = 255u;
+    bool found_valid = false;
+
+    if (fsm->rejected_turn != state->turn_left) {
+        tt_clear_rejected_moves(fsm);
+        fsm->rejected_turn = state->turn_left;
+    }
+
+    best = Tableturf_AI_ComputeBestMove(state, fsm->weights);
+    if (fsm->rejected_count == 0u || !tt_is_move_rejected(fsm, &best)) {
+        return best;
+    }
+
+    n = Tableturf_AI_ComputeTopMoves(state, fsm->weights, top, 16);
+    for (i = 0; i < n; ++i) {
+        if (!tt_is_move_rejected(fsm, &top[i])) {
+            tt_fsm_log(fsm, "FSM: skipping rejected move -> fallback candidate");
+            return top[i];
+        }
+    }
+
+    memset(&pass_dec, 0, sizeof(pass_dec));
+    pass_dec.action_type = (uint8_t)AI_ACTION_PASS;
+    pass_dec.anchor_row = TT_PREVIEW_NONE;
+    pass_dec.anchor_col = TT_PREVIEW_NONE;
+    for (i = 0; i < TT_HAND_CARD_COUNT; ++i) {
+        if (state->hand[i].valid && state->hand[i].cell_count < best_cells) {
+            best_cells = state->hand[i].cell_count;
+            best_slot = (uint8_t)i;
+            found_valid = true;
+        }
+    }
+    if (found_valid) {
+        pass_dec.card_slot = best_slot;
+        tt_fsm_log(fsm, "FSM: all candidates rejected -> fallback PASS");
+        return pass_dec;
+    }
+    return best;
+}
+
+static void tt_push_pass_macro(
+    Tableturf_FSM_t *fsm,
+    int8_t start_slot
+) {
+    uint16_t hold = fsm->timing.btn_hold_ms;
+    uint16_t rel = fsm->timing.btn_release_ms;
+    /* V2-04 §2.1: Nav to Pass(4) -> A -> wait ui_menu_wait_ms -> cursor at Slot 0 -> Nav to discard -> A */
+    Tableturf_FSM_PushNav2D(&fsm->hal, start_slot, (int8_t)CURSOR_BTN_PASS, hold, rel);
+    fsm->hal.push_btn(TT_BTN_A, TT_HAT_NEUTRAL, hold, fsm->timing.ui_menu_wait_ms);
+    Tableturf_FSM_PushNav2D(
+        &fsm->hal,
+        (int8_t)CURSOR_HAND_TL,
+        (int8_t)fsm->active_decision.card_slot,
+        hold,
+        rel
+    );
+    fsm->hal.push_btn(TT_BTN_A, TT_HAT_NEUTRAL, hold, rel);
+}
+
 static bool tt_find_clear_zone_anchor(
     const TableturfStatePacket_t *state,
     uint8_t card_slot,
@@ -508,6 +629,7 @@ TT_API void Tableturf_FSM_Init(
     fsm->active_decision.anchor_row = TT_PREVIEW_NONE;
     fsm->active_decision.anchor_col = TT_PREVIEW_NONE;
     tt_clear_relocate_state(fsm, TT_PREVIEW_NONE, TT_PREVIEW_NONE);
+    tt_clear_rejected_moves(fsm);
 }
 
 TT_API void Tableturf_FSM_Reset(Tableturf_FSM_t *fsm) {
@@ -525,6 +647,7 @@ TT_API void Tableturf_FSM_Reset(Tableturf_FSM_t *fsm) {
     fsm->active_decision.anchor_row = TT_PREVIEW_NONE;
     fsm->active_decision.anchor_col = TT_PREVIEW_NONE;
     tt_clear_relocate_state(fsm, TT_PREVIEW_NONE, TT_PREVIEW_NONE);
+    tt_clear_rejected_moves(fsm);
 }
 
 TT_API int32_t Tableturf_FSM_PushNav2D(
@@ -573,6 +696,7 @@ TT_API void Tableturf_FSM_Step(
 
     /* Global phase-jump protection (V2-04 §3.1 rule 3) */
     if (state->game_phase == (uint8_t)PHASE_RESULT_SKIP) {
+        tt_clear_rejected_moves(fsm);
         if (fsm->state != CTRL_IDLE) {
             fsm->hal.clear_queue();
             fsm->state = CTRL_IDLE;
@@ -587,6 +711,7 @@ TT_API void Tableturf_FSM_Step(
     }
 
     if (state->game_phase == (uint8_t)PHASE_MULLIGAN) {
+        tt_clear_rejected_moves(fsm);
         if (fsm->state != CTRL_IDLE) {
             fsm->hal.clear_queue();
             fsm->state = CTRL_IDLE;
@@ -619,7 +744,7 @@ TT_API void Tableturf_FSM_Step(
                 break;
             }
 
-            fsm->active_decision = Tableturf_AI_ComputeBestMove(state, fsm->weights);
+            fsm->active_decision = tt_select_decision_with_blacklist(fsm, state);
             fsm->active_turn = state->turn_left;
             fsm->verify_retries = 0u;
             fsm->preview_none_tracking = false;
@@ -631,30 +756,27 @@ TT_API void Tableturf_FSM_Step(
                            ? state->cursor_slot
                            : (int8_t)CURSOR_HAND_TL;
 
-            if (fsm->active_decision.action_type == (uint8_t)AI_ACTION_PASS) {
-                /* V2-04 §2.1: Nav to Pass(4) -> A -> wait 120ms -> cursor at Slot 0 -> Nav to discard -> A */
-                Tableturf_FSM_PushNav2D(&fsm->hal, cur_slot, (int8_t)CURSOR_BTN_PASS, hold, rel);
-                fsm->hal.push_btn(TT_BTN_A, TT_HAT_NEUTRAL, hold, fsm->timing.ui_menu_wait_ms);
-                Tableturf_FSM_PushNav2D(
-                    &fsm->hal,
-                    (int8_t)CURSOR_HAND_TL,
-                    (int8_t)fsm->active_decision.card_slot,
-                    hold,
-                    rel
-                );
-                fsm->hal.push_btn(TT_BTN_A, TT_HAT_NEUTRAL, hold, rel);
-                fsm->state = CTRL_EXEC_MACRO;
-                fsm->state_enter_ms = now_ms;
-                tt_fsm_log(fsm, "FSM: TURN_HAND -> PASS macro");
-            } else if (fsm->active_decision.action_type == (uint8_t)AI_ACTION_PLACE) {
-                if (fsm->active_decision.use_sp && !state->special_active) {
-                    /* V2-04 §2.1: Activate Special first, then wait for visual confirmation */
+            if (fsm->active_decision.action_type == (uint8_t)AI_ACTION_PASS ||
+                fsm->active_decision.action_type == (uint8_t)AI_ACTION_PLACE) {
+                bool want_sp = (fsm->active_decision.action_type == (uint8_t)AI_ACTION_PLACE &&
+                                fsm->active_decision.use_sp != 0u);
+                if (want_sp != (state->special_active != 0u)) {
+                    /* V2-04 §2.1: Toggle Special button first, then wait for visual confirmation */
                     Tableturf_FSM_PushNav2D(&fsm->hal, cur_slot, (int8_t)CURSOR_BTN_SPEC, hold, rel);
                     fsm->hal.push_btn(TT_BTN_A, TT_HAT_NEUTRAL, hold, fsm->timing.ui_menu_wait_ms);
                     fsm->baseline_seq = state->seq_num;
                     fsm->state = CTRL_WAIT_SPECIAL_ACK;
                     fsm->state_enter_ms = now_ms;
-                    tt_fsm_log(fsm, "FSM: TURN_HAND -> activate Special, awaiting ack");
+                    tt_fsm_log(
+                        fsm,
+                        want_sp ? "FSM: TURN_HAND -> activate Special, awaiting ack"
+                                : "FSM: TURN_HAND -> deactivate Special, awaiting ack"
+                    );
+                } else if (fsm->active_decision.action_type == (uint8_t)AI_ACTION_PASS) {
+                    tt_push_pass_macro(fsm, cur_slot);
+                    fsm->state = CTRL_EXEC_MACRO;
+                    fsm->state_enter_ms = now_ms;
+                    tt_fsm_log(fsm, "FSM: TURN_HAND -> PASS macro");
                 } else {
                     tt_push_placement_macro(fsm, state, cur_slot);
                     fsm->state = CTRL_EXEC_MACRO;
@@ -666,17 +788,29 @@ TT_API void Tableturf_FSM_Step(
         }
 
         case CTRL_WAIT_SPECIAL_ACK: {
+            bool want_sp;
             if (!fsm->hal.is_queue_empty()) {
                 break;
             }
-            if (state->seq_num != fsm->baseline_seq && state->special_active) {
+            want_sp = (fsm->active_decision.action_type == (uint8_t)AI_ACTION_PLACE &&
+                       fsm->active_decision.use_sp != 0u);
+            if (state->seq_num != fsm->baseline_seq && ((state->special_active != 0u) == want_sp)) {
                 int8_t actual_slot = (state->cursor_slot >= 0 && state->cursor_slot <= 5)
                                          ? state->cursor_slot
                                          : (int8_t)CURSOR_HAND_TL;
-                tt_push_placement_macro(fsm, state, actual_slot);
+                if (fsm->active_decision.action_type == (uint8_t)AI_ACTION_PASS) {
+                    tt_push_pass_macro(fsm, actual_slot);
+                    tt_fsm_log(fsm, "FSM: Special off confirmed -> PASS macro");
+                } else {
+                    tt_push_placement_macro(fsm, state, actual_slot);
+                    tt_fsm_log(
+                        fsm,
+                        want_sp ? "FSM: Special active confirmed -> PLACE macro"
+                                : "FSM: Special off confirmed -> PLACE macro"
+                    );
+                }
                 fsm->state = CTRL_EXEC_MACRO;
                 fsm->state_enter_ms = now_ms;
-                tt_fsm_log(fsm, "FSM: Special active confirmed -> PLACE macro");
             } else if ((uint32_t)(now_ms - fsm->state_enter_ms) >= fsm->timing.special_ack_timeout_ms) {
                 fsm->hal.clear_queue();
                 fsm->state = CTRL_IDLE;
@@ -813,6 +947,7 @@ TT_API void Tableturf_FSM_Step(
         case CTRL_WAIT_NEXT_TURN: {
             /* V2-04 §3.1 rule 2: Require turn_left decrement (or anti-stall / rejected-A guard) */
             if (state->turn_left > 0u && state->turn_left != fsm->active_turn) {
+                tt_clear_rejected_moves(fsm);
                 fsm->preview_none_tracking = false;
                 fsm->state = CTRL_IDLE;
                 tt_fsm_log(fsm, "FSM: next turn detected -> IDLE");
@@ -821,11 +956,12 @@ TT_API void Tableturf_FSM_Step(
                        fsm->hal.is_queue_empty()) {
                 /* Legal placement confirmation leaves TURN_BOARD within ~200-400 ms; staying
                  * continuously in PHASE_TURN_BOARD for >= 1500 ms means A was rejected/dropped.
-                 * Press B to return cleanly to TURN_HAND instead of stranding IDLE on TURN_BOARD! */
+                 * Blacklist this move for the turn and press B to return cleanly to TURN_HAND! */
                 if (!fsm->preview_none_tracking) {
                     fsm->preview_none_tracking = true;
                     fsm->preview_none_since_ms = now_ms;
                 } else if ((uint32_t)(now_ms - fsm->preview_none_since_ms) >= 1500u) {
+                    tt_record_rejected_move(fsm, fsm->active_turn, &fsm->active_decision);
                     fsm->hal.push_btn(TT_BTN_B, TT_HAT_NEUTRAL, hold, fsm->timing.ui_menu_wait_ms);
                     fsm->preview_none_tracking = false;
                     fsm->state = CTRL_IDLE;
@@ -835,6 +971,7 @@ TT_API void Tableturf_FSM_Step(
                 fsm->hal.clear_queue();
                 fsm->preview_none_tracking = false;
                 if (state->game_phase == (uint8_t)PHASE_TURN_BOARD) {
+                    tt_record_rejected_move(fsm, fsm->active_turn, &fsm->active_decision);
                     fsm->hal.push_btn(TT_BTN_B, TT_HAT_NEUTRAL, hold, fsm->timing.ui_menu_wait_ms);
                     fsm->state = CTRL_IDLE;
                     tt_fsm_log(fsm, "FSM: WAIT_NEXT_TURN timeout on TURN_BOARD -> B cancel");
@@ -852,4 +989,34 @@ TT_API void Tableturf_FSM_Step(
             fsm->state = CTRL_IDLE;
             break;
     }
+}
+
+TT_API void Tableturf_FSM_NotifyMoveRejected(Tableturf_FSM_t *fsm) {
+    uint32_t now_ms;
+    uint16_t hold;
+
+    if (fsm == NULL ||
+        fsm->hal.get_tick_ms == NULL ||
+        fsm->hal.push_btn == NULL ||
+        fsm->hal.is_queue_empty == NULL) {
+        return;
+    }
+    if (fsm->state != CTRL_WAIT_NEXT_TURN ||
+        fsm->active_decision.action_type != (uint8_t)AI_ACTION_PLACE) {
+        return;
+    }
+    if (!fsm->hal.is_queue_empty()) {
+        return;
+    }
+    now_ms = fsm->hal.get_tick_ms();
+    if ((uint32_t)(now_ms - fsm->state_enter_ms) < 350u) {
+        return;
+    }
+
+    hold = fsm->timing.btn_hold_ms;
+    tt_record_rejected_move(fsm, fsm->active_turn, &fsm->active_decision);
+    fsm->hal.push_btn(TT_BTN_B, TT_HAT_NEUTRAL, hold, fsm->timing.ui_menu_wait_ms);
+    fsm->preview_none_tracking = false;
+    fsm->state = CTRL_IDLE;
+    tt_fsm_log(fsm, "FSM: reject banner detected -> B cancel & blacklist move");
 }

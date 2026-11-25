@@ -78,7 +78,12 @@ def _is_8nb_filled(board: np.ndarray, r: int, c: int) -> bool:
 class MatchDeckTracker:
     """Stateful per-match tracker for DeckSummary (1/2-cell, rem_big_cards, enemy_sp)."""
 
-    def __init__(self, known_deck: Optional[Sequence[HandCardInfo]] = None) -> None:
+    def __init__(
+        self,
+        known_deck: Optional[Sequence[HandCardInfo]] = None,
+        turn_debounce_frames: int = 1,
+    ) -> None:
+        self._turn_debounce_frames: int = max(1, int(turn_debounce_frames))
         self._learned_deck: Optional[Dict[CardSig, int]] = None
         if known_deck is not None:
             self.set_known_deck(known_deck)
@@ -102,6 +107,8 @@ class MatchDeckTracker:
         """Reset per-match state while retaining any learned 15-card session deck."""
         self._first_seen_turn: Optional[int] = None
         self._prev_turn: Optional[int] = None
+        self._turn_cand: Optional[int] = None
+        self._turn_cand_frames: int = 0
         self._last_hand_turn: Optional[int] = None
         self._prev_board: Optional[np.ndarray] = None
         self._prev_hand_sigs: list[Optional[CardSig]] = [None, None, None, None]
@@ -182,6 +189,7 @@ class MatchDeckTracker:
         turn_left: int,
         hand_latched: bool = True,
         clean_board_ready: bool = True,
+        observed_enemy_sp: Optional[int] = None,
     ) -> DeckSummary:
         """Advance tracker on the latest extracted state and return a fresh DeckSummary."""
         if phase == GamePhase.MULLIGAN:
@@ -215,10 +223,26 @@ class MatchDeckTracker:
             else:
                 # Joined mid-match: cannot know enemy SP spent/passed prior to joining
                 self._enemy_sp = None
+            if observed_enemy_sp is not None:
+                self._enemy_sp = min(30, max(0, int(observed_enemy_sp)))
             self._record_settled_hand(hand, t)
             return self.build_summary()
 
-        if t < (self._prev_turn if self._prev_turn is not None else t):
+        if t < self._prev_turn:
+            if self._turn_cand != t:
+                self._turn_cand = t
+                self._turn_cand_frames = 1
+            else:
+                self._turn_cand_frames += 1
+
+            if self._turn_cand_frames < self._turn_debounce_frames:
+                if observed_enemy_sp is not None:
+                    self._enemy_sp = min(30, max(0, int(observed_enemy_sp)))
+                return self.build_summary()
+
+            self._turn_cand = None
+            self._turn_cand_frames = 0
+
             # Settled turn transition: resolve enemy Pass / SP Attack / newly activated SP
             if self._prev_board is not None and self._enemy_sp is not None:
                 en_mask_prev = (self._prev_board == int(BoardCell.ENEMY_NORMAL)) | (
@@ -251,10 +275,15 @@ class MatchDeckTracker:
             self._prev_board = board.copy()
             self._prev_turn = t
         else:
+            self._turn_cand = None
+            self._turn_cand_frames = 0
             # Same turn (e.g. delayed 15-frame ENEMY_SPECIAL latch completing on frame >=5)
             added_sp = self._scan_new_enemy_sp_activations(board)
             if self._enemy_sp is not None and added_sp > 0:
                 self._enemy_sp = min(30, self._enemy_sp + added_sp)
+
+        if observed_enemy_sp is not None:
+            self._enemy_sp = min(30, max(0, int(observed_enemy_sp)))
 
         self._record_settled_hand(hand, t)
         return self.build_summary()

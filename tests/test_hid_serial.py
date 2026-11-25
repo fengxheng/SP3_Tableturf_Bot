@@ -445,3 +445,81 @@ def test_c99_fsm_relocate_to_clear_zone_and_replan() -> None:
         pkt.preview_col = card_c
         assert fsm.step(pkt) == CtrlState.WAIT_NEXT_TURN
         assert mock_ser.received_cmds[-1][1] == int(Btn.A)
+
+
+def test_c99_fsm_rejected_move_blacklist_and_notify_via_bridge() -> None:
+    """Verify TableturfCoreFSM.notify_move_rejected(), rejected_count, and #1->#2 fallback."""
+    bridge = TableturfCoreBridge()
+    mock_ser = _FakeStm32Serial()
+
+    board = np.full((BOARD_MAX_SIZE, BOARD_MAX_SIZE), int(BoardCell.WALL), dtype=np.uint8)
+    board[5, 5] = int(BoardCell.MY_NORMAL)
+    board[5, 6] = int(BoardCell.EMPTY)
+    board[6, 5] = int(BoardCell.EMPTY)
+
+    g = np.zeros((8, 8), dtype=np.uint8)
+    g[0, 0] = int(CardCell.NORMAL)
+    hand = [HandCardInfo(valid=1, sp_cost=1, cell_count=1, grid=g)] + [HandCardInfo() for _ in range(3)]
+
+    pkt = TableturfStatePacket(
+        seq_num=1,
+        game_phase=GamePhase.TURN_HAND,
+        turn_left=8,
+        my_sp=0,
+        special_active=0,
+        cursor_slot=0,
+        board_center_row=13,
+        board_center_col=13,
+        hand=hand,
+        board=board,
+    )
+
+    now_ms = [1000]
+    w = bridge.get_default_weights()
+    for st in w.stages:
+        st.pass_threshold = -100000
+    with SerialHidGamepad(serial_obj=mock_ser, timeout=0.5) as pad:
+        adapter = SerialHidFsmAdapter(pad, poll_interval_s=0.0)
+        timing = FSMTimingConfig.for_capture_card()
+        fsm = TableturfCoreFSM(
+            bridge,
+            push_btn=adapter.push_btn,
+            is_queue_empty=adapter.is_queue_empty,
+            clear_queue=adapter.clear_queue,
+            get_tick_ms=lambda: now_ms[0],
+            weights=w,
+            timing=timing,
+        )
+
+        # 1. Place #1 and confirm A -> WAIT_NEXT_TURN
+        assert fsm.step(pkt) == CtrlState.EXEC_MACRO
+        dec1 = fsm.active_decision
+        assert dec1.action_type == AIActionType.PLACE
+        mock_ser.queue_count = 0
+        assert fsm.step(pkt) == CtrlState.WAIT_SETTLE
+        now_ms[0] += timing.settle_wait_ms + 10
+        assert fsm.step(pkt) == CtrlState.VISUAL_VERIFY
+        pkt.seq_num = 2
+        pkt.game_phase = GamePhase.TURN_BOARD
+        pkt.preview_row = dec1.anchor_row
+        pkt.preview_col = dec1.anchor_col
+        assert fsm.step(pkt) == CtrlState.WAIT_NEXT_TURN
+        assert fsm.rejected_count == 0
+
+        # 2. NotifyMoveRejected after >=350ms -> B cancel, blacklisted, IDLE
+        mock_ser.queue_count = 0
+        now_ms[0] += 400
+        fsm.notify_move_rejected()
+        assert fsm.state == CtrlState.IDLE
+        assert fsm.rejected_count == 1
+        assert mock_ser.received_cmds[-1][1] == int(Btn.B)
+        # Simulate STM32 draining the B cancel from HID queue before next turn-hand step
+        mock_ser.queue_count = 0
+
+        # 3. Return to TURN_HAND -> skips #1 and chooses #2
+        pkt.game_phase = GamePhase.TURN_HAND
+        pkt.seq_num = 3
+        assert fsm.step(pkt) == CtrlState.EXEC_MACRO
+        dec2 = fsm.active_decision
+        assert dec2.action_type == AIActionType.PLACE
+        assert (dec2.anchor_row, dec2.anchor_col) != (dec1.anchor_row, dec1.anchor_col)
