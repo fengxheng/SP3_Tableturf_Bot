@@ -1689,6 +1689,159 @@ static void test_v31_dehoard_micro_sp_guard_and_threat0_pass_symmetry(void) {
     ASSERT_EQ(best.action_type, (uint8_t)AI_ACTION_MULLIGAN_REDRAW);
 }
 
+static void test_v32_compact_smallsquare_discard_endgame_and_sp_discipline(void) {
+    AI_WeightsConfig_t w = *Tableturf_AI_GetDefaultWeights();
+    AI_Decision_t dec;
+    TableturfStatePacket_t pkt_b;
+    int16_t feat_small[TT_NNUE_INPUT_DIM];
+    int16_t feat_sym[TT_NNUE_INPUT_DIM];
+    int16_t feat_big[TT_NNUE_INPUT_DIM];
+    int32_t r, c, i;
+
+    /* 1. Compact-board (10x10, 100 playable cells) Mulligan:
+     * Balanced 29c hand [10, 5, 2, 12] -> KEEP; 4-giant 52c hand [12, 12, 10, 18] -> REDRAW. */
+    init_empty_packet(&g_pkt);
+    fill_playable_rect(&g_pkt, 5, 14, 5, 14);
+    g_pkt.game_phase = (uint8_t)PHASE_MULLIGAN;
+    set_card_rect(&g_pkt.hand[0], 0, 0, 2, 5, 4u); /* 10 */
+    set_card_rect(&g_pkt.hand[1], 0, 0, 1, 5, 2u); /* 5 */
+    set_card_rect(&g_pkt.hand[2], 0, 0, 1, 2, 1u); /* 2 */
+    set_card_rect(&g_pkt.hand[3], 0, 0, 3, 4, 4u); /* 12 */
+    dec = Tableturf_AI_ComputeBestMove(&g_pkt, NULL);
+    ASSERT_EQ(dec.action_type, (uint8_t)AI_ACTION_MULLIGAN_KEEP);
+
+    set_card_rect(&g_pkt.hand[0], 0, 0, 3, 4, 4u); /* 12 */
+    set_card_rect(&g_pkt.hand[1], 0, 0, 3, 4, 4u); /* 12 */
+    set_card_rect(&g_pkt.hand[2], 0, 0, 2, 5, 4u); /* 10 */
+    set_card_rect(&g_pkt.hand[3], 0, 0, 3, 6, 6u); /* 18 */
+    dec = Tableturf_AI_ComputeBestMove(&g_pkt, NULL);
+    ASSERT_EQ(dec.action_type, (uint8_t)AI_ACTION_MULLIGAN_REDRAW);
+
+    /* 2. Smart Pass Discard on cramped board (dead 18c brick discarding vs protecting 5c/2sp):
+     * 3x5 all-ENEMY_NORMAL zone -> 4x5 (minus 2 = 18c/6sp) cannot fit geometrically,
+     * whereas 1x5 (5c/2sp) and 2x4 (8c/3sp) fit via SP once SP reaches 2..3. */
+    init_empty_packet(&g_pkt);
+    fill_playable_rect(&g_pkt, 5, 7, 5, 9);
+    for (r = 5; r <= 7; ++r) {
+        for (c = 5; c <= 9; ++c) {
+            g_pkt.board[r][c] = (uint8_t)CELL_ENEMY_NORMAL;
+        }
+    }
+    g_pkt.board[5][5] = (uint8_t)CELL_MY_SPECIAL;
+    g_pkt.turn_left = 6u;
+    g_pkt.my_sp = 1u;
+    set_card_rect(&g_pkt.hand[0], 0, 0, 4, 5, 6u);
+    g_pkt.hand[0].grid[0][0] = (uint8_t)CARD_CELL_EMPTY;
+    g_pkt.hand[0].grid[0][1] = (uint8_t)CARD_CELL_EMPTY;
+    g_pkt.hand[0].cell_count = 18u; /* Geometrically unfittable 18c/6sp brick */
+    set_card_rect(&g_pkt.hand[1], 0, 0, 2, 7, 5u); /* Also geometrically unfittable (len 7 > 5) */
+    set_card_rect(&g_pkt.hand[2], 0, 0, 1, 5, 2u); /* Fits via SP at sp_next=2 */
+    set_card_rect(&g_pkt.hand[3], 0, 0, 2, 4, 3u); /* Fits via SP at sp=3 */
+    dec = Tableturf_AI_ComputeBestMove(&g_pkt, NULL);
+    ASSERT_EQ(dec.action_type, (uint8_t)AI_ACTION_PASS);
+    ASSERT_TRUE(dec.card_slot == 0u || dec.card_slot == 1u); /* Discards dead brick, keeps 5c & 8c */
+
+    /* 3. Turn-2 Endgame Overwrite Accuracy (enemy_sp=0):
+     * 2-turn combo (12c/3sp SP on (5..7,6..9) unlocking (8..10,6..8) for 9c NM = +33 net)
+     * MUST beat PASS -> 15c/4sp SP on (5..7,6..10) (+30 net)! */
+    init_empty_packet(&g_pkt);
+    for (r = 5; r <= 7; ++r) {
+        for (c = 6; c <= 10; ++c) {
+            g_pkt.board[r][c] = (uint8_t)CELL_ENEMY_NORMAL;
+        }
+    }
+    for (r = 8; r <= 10; ++r) {
+        for (c = 6; c <= 8; ++c) {
+            g_pkt.board[r][c] = (uint8_t)CELL_EMPTY;
+        }
+    }
+    g_pkt.board[5][5] = (uint8_t)CELL_MY_SPECIAL;
+    g_pkt.turn_left = 2u;
+    g_pkt.my_sp = 3u;
+    g_pkt.deck_info.enemy_sp = 0u;
+    set_card_rect(&g_pkt.hand[0], 0, 0, 3, 4, 3u); /* 12c / 3sp */
+    set_card_rect(&g_pkt.hand[1], 0, 0, 3, 5, 4u); /* 15c / 4sp */
+    set_card_rect(&g_pkt.hand[2], 0, 0, 3, 3, 4u); /* 9c / 4sp */
+    dec = Tableturf_AI_ComputeBestMove(&g_pkt, NULL);
+    ASSERT_EQ(dec.action_type, (uint8_t)AI_ACTION_PLACE);
+    ASSERT_EQ(dec.card_slot, 0u);
+    ASSERT_EQ(dec.use_sp, 1u);
+
+    /* 4. Turn-3 Active-Pass must not short-circuit before Endgame DFS:
+     * With pass_threshold=900 (< 10000), 1-Ply scores are below pass_score yet T3 SP+NM wins cleanly. */
+    w = *Tableturf_AI_GetDefaultWeights();
+    w.stages[1].pass_threshold = 900;
+    w.stages[1].w_nnue = 0;
+    w.stages[2].w_nnue = 0;
+    init_empty_packet(&g_pkt);
+    fill_playable_rect(&g_pkt, 5, 10, 5, 10);
+    for (r = 6; r <= 8; ++r) {
+        for (c = 6; c <= 8; ++c) {
+            g_pkt.board[r][c] = (uint8_t)CELL_ENEMY_NORMAL;
+        }
+    }
+    g_pkt.board[5][5] = (uint8_t)CELL_MY_SPECIAL;
+    g_pkt.board[5][6] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.turn_left = 3u;
+    g_pkt.my_sp = 5u;
+    g_pkt.deck_info.enemy_sp = 0u;
+    set_card_rect(&g_pkt.hand[0], 0, 0, 3, 3, 5u); /* 9c / 5sp */
+    dec = Tableturf_AI_ComputeBestMove(&g_pkt, &w);
+    ASSERT_EQ(dec.action_type, (uint8_t)AI_ACTION_PLACE);
+
+    /* 5. Turn-4 Bricked Strategic Pass:
+     * All normal moves bricked (0 empty cells), weak 2c/3sp SP drains SP to 0 -> forced passes,
+     * whereas Pass at T4 unlocks 16c/4sp finisher at T3. */
+    init_empty_packet(&g_pkt);
+    fill_playable_rect(&g_pkt, 5, 9, 5, 9);
+    for (r = 5; r <= 9; ++r) {
+        for (c = 5; c <= 9; ++c) {
+            g_pkt.board[r][c] = (uint8_t)CELL_ENEMY_NORMAL;
+        }
+    }
+    g_pkt.board[5][5] = (uint8_t)CELL_MY_SPECIAL;
+    g_pkt.turn_left = 4u;
+    g_pkt.my_sp = 3u;
+    g_pkt.deck_info.enemy_sp = 0u;
+    set_card_rect(&g_pkt.hand[0], 0, 0, 1, 2, 3u); /* 2c / 3sp weak SP */
+    set_card_rect(&g_pkt.hand[1], 0, 0, 4, 4, 4u); /* 16c / 4sp finisher unlocked on Pass */
+    dec = Tableturf_AI_ComputeBestMove(&g_pkt, NULL);
+    ASSERT_EQ(dec.action_type, (uint8_t)AI_ACTION_PASS);
+    ASSERT_EQ(dec.card_slot, 0u);
+
+    /* 6. NNUE Board-Size Feature & 180-deg Symmetry: feat[63] reflects compact vs standard size. */
+    init_empty_packet(&g_pkt);
+    fill_playable_rect(&g_pkt, 5, 14, 5, 14); /* 10x10 = 100c */
+    g_pkt.board[12][7] = (uint8_t)CELL_MY_SPECIAL;
+    g_pkt.board[7][12] = (uint8_t)CELL_ENEMY_SPECIAL;
+    g_pkt.turn_left = 10u;
+    set_card_rect(&g_pkt.hand[0], 0, 0, 2, 3, 2u);
+    Tableturf_NNUE_ExtractFeatures(&g_pkt, feat_small);
+
+    init_empty_packet(&pkt_b);
+    fill_playable_rect(&pkt_b, 5, 14, 5, 14);
+    pkt_b.board[7][12] = (uint8_t)CELL_MY_SPECIAL;
+    pkt_b.board[12][7] = (uint8_t)CELL_ENEMY_SPECIAL;
+    pkt_b.turn_left = 10u;
+    set_card_rect(&pkt_b.hand[0], 0, 0, 2, 3, 2u);
+    Tableturf_NNUE_ExtractFeatures(&pkt_b, feat_sym);
+    for (i = 0; i < TT_NNUE_INPUT_DIM; ++i) {
+        ASSERT_TRUE(feat_small[i] >= -127 && feat_small[i] <= 127);
+        ASSERT_EQ(feat_small[i], feat_sym[i]);
+    }
+
+    init_empty_packet(&g_pkt);
+    fill_playable_rect(&g_pkt, 2, 17, 2, 16); /* 16x15 = 240c */
+    g_pkt.board[15][9] = (uint8_t)CELL_MY_SPECIAL;
+    g_pkt.board[4][9] = (uint8_t)CELL_ENEMY_SPECIAL;
+    g_pkt.turn_left = 10u;
+    set_card_rect(&g_pkt.hand[0], 0, 0, 2, 3, 2u);
+    Tableturf_NNUE_ExtractFeatures(&g_pkt, feat_big);
+    ASSERT_TRUE(feat_small[63] >= 44 && feat_small[63] <= 52);
+    ASSERT_TRUE(feat_big[63] >= 113 && feat_big[63] <= 121);
+    ASSERT_TRUE(feat_big[63] > feat_small[63] + 50);
+}
+
 int main(void) {
     printf("Running Tableturf C99 Core Unit Tests...\n");
     RUN_TEST(test_protocol_layout_and_crc16);
@@ -1709,6 +1862,7 @@ int main(void) {
     RUN_TEST(test_v25_l2_adversarial_clash_nuke_and_endgame_dfs);
     RUN_TEST(test_v30_nnue_features_symmetry_and_quantized_eval);
     RUN_TEST(test_v31_dehoard_micro_sp_guard_and_threat0_pass_symmetry);
+    RUN_TEST(test_v32_compact_smallsquare_discard_endgame_and_sp_discipline);
 
     printf("\nSummary: %d/%d tests passed.\n", g_tests_run - g_tests_failed, g_tests_run);
     return (g_tests_failed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;

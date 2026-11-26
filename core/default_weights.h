@@ -26,7 +26,7 @@ static const AI_WeightsConfig_t g_tuned_ai_weights = {
             .w_mobility        = 16,
             .w_adversarial     = 40,
             .p_sp_waste        = 450,
-            .w_nnue            = 240
+            .w_nnue            = 400
         },
         /* Stage 1: Mid game (turns 8..3) */
         {
@@ -35,7 +35,7 @@ static const AI_WeightsConfig_t g_tuned_ai_weights = {
             .w_near_sp      = 90,
             .w_advance      = 20,
             .w_block        = 50,
-            .p_sp_unit      = 580,
+            .p_sp_unit      = 650,
             .p_dead_hole_1     = 360,
             .p_dead_hole_2     = 187,
             .pass_threshold    = -120,
@@ -48,7 +48,7 @@ static const AI_WeightsConfig_t g_tuned_ai_weights = {
             .w_mobility        = 43,
             .w_adversarial     = 34,
             .p_sp_waste        = 450,
-            .w_nnue            = 350
+            .w_nnue            = 460
         },
         /* Stage 2: Late game (turns 2..1) */
         {

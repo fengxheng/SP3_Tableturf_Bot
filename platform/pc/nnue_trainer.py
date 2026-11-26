@@ -54,6 +54,7 @@ from protocol import (
     TableturfStatePacket,
 )
 from py_bridge import AIActionType, TableturfCoreBridge, WeightsConfig
+from tableturf_db import card_to_hand_info, load_official_db, stage_to_map_spec
 import tuner_sim as ts
 from vision.deck_tracker import MatchDeckTracker
 
@@ -69,7 +70,7 @@ NNUE_Q_SCALE = 64
 # ---------------------------------------------------------------------------
 
 def load_extended_maps() -> Dict[str, ts.MapSpec]:
-    """Load all 6 arena maps plus any extra calibrated auto_*.json maps."""
+    """Load all 6 arena maps, auto_16x16, and all 15 official Splatoon 3 stages."""
     maps = ts.build_arena_maps()
     auto_16 = ts._load_playable_mask_from_json(_CONFIGS_DIR / "map_config_auto_16x16_240c_4ce1cb.json")
     if auto_16 is not None and "auto_16x16" not in maps:
@@ -79,21 +80,39 @@ def load_extended_maps() -> Dict[str, ts.MapSpec]:
         c_mid = (c_min + c_max) // 2
         spawn_r = max(r_min, r_max - 2)
         if not auto_16[spawn_r, c_mid]:
-            # Find nearest playable cell to lower-center
             cands = [(abs(int(r) - spawn_r) + abs(int(c) - c_mid), int(r), int(c)) for r, c in zip(rs, cs) if int(r) > (r_min + r_max) // 2]
             if cands:
                 cands.sort()
                 _, spawn_r, c_mid = cands[0]
         maps["auto_16x16"] = ts._make_map_spec("auto_16x16", auto_16, spawn_a=(spawn_r, c_mid))
+
+    off_db_path = _CONFIGS_DIR / "tableturf_official_db.json"
+    if off_db_path.is_file():
+        db = load_official_db(off_db_path)
+        for st in db.get("stages", []):
+            code = str(st["code_name"])
+            if code not in maps:
+                maps[code] = stage_to_map_spec(st)
     return maps
 
 
 def build_card_catalog() -> List[HandCardInfo]:
-    """Collect deduplicated master card pool across all Tableturf archetypes + real Switch titan deck."""
+    """Collect deduplicated master card pool across official 266 cards + archetypes + titan_heavy."""
     pool = ts.build_deck_pool()
     pool["titan_heavy"] = ts.build_titan_heavy_deck()
     seen: set[Tuple[int, int, bytes]] = set()
     catalog: List[HandCardInfo] = []
+
+    off_db_path = _CONFIGS_DIR / "tableturf_official_db.json"
+    if off_db_path.is_file():
+        db = load_official_db(off_db_path)
+        for card_d in db.get("cards", []):
+            card = card_to_hand_info(card_d)
+            key = (int(card.sp_cost), int(card.cell_count), card.grid.tobytes())
+            if key not in seen:
+                seen.add(key)
+                catalog.append(card)
+
     for cards in pool.values():
         for card in cards:
             key = (int(card.sp_cost), int(card.cell_count), card.grid.tobytes())
@@ -269,21 +288,88 @@ def export_nnue_header(
 
 _GEN_BRIDGE: Optional[TableturfCoreBridge] = None
 _GEN_MAPS: Optional[Dict[str, ts.MapSpec]] = None
-_GEN_MAP_NAMES: Optional[List[str]] = None
+_GEN_WEIGHTED_MAP_NAMES: Optional[List[str]] = None
 _GEN_DECKS: Optional[Dict[str, List[HandCardInfo]]] = None
+_GEN_OPT_DECKS: Optional[Dict[str, List[HandCardInfo]]] = None
+_GEN_NPC_PRESETS: Optional[Dict[str, List[HandCardInfo]]] = None
+_GEN_STAGE_NPCS: Optional[Dict[str, List[str]]] = None
+_GEN_PRESET_KEYS: Optional[List[str]] = None
 _GEN_CATALOG: Optional[List[HandCardInfo]] = None
 _GEN_SUITE: Optional[List[WeightsConfig]] = None
 
 
 def _gen_worker_init() -> None:
-    global _GEN_BRIDGE, _GEN_MAPS, _GEN_MAP_NAMES, _GEN_DECKS, _GEN_CATALOG, _GEN_SUITE
+    global _GEN_BRIDGE, _GEN_MAPS, _GEN_WEIGHTED_MAP_NAMES, _GEN_DECKS
+    global _GEN_OPT_DECKS, _GEN_NPC_PRESETS, _GEN_STAGE_NPCS, _GEN_PRESET_KEYS
+    global _GEN_CATALOG, _GEN_SUITE
     _GEN_BRIDGE = TableturfCoreBridge()
     _GEN_MAPS = load_extended_maps()
-    _GEN_MAP_NAMES = sorted(_GEN_MAPS.keys())
+    tricky_maps = {"ManyHole", "WDiamond", "Divide", "Painted", "Square", "Cross", "ManySp", "CenterHole"}
+    w_names: List[str] = []
+    for m_name in sorted(_GEN_MAPS.keys()):
+        rep = 3 if m_name == "SmallSquare" else (2 if m_name in tricky_maps else 1)
+        w_names.extend([m_name] * rep)
+    _GEN_WEIGHTED_MAP_NAMES = w_names
+
     _GEN_DECKS = ts.build_deck_pool()
     _GEN_DECKS["titan_heavy"] = ts.build_titan_heavy_deck()
+    _GEN_OPT_DECKS = {}
+    _GEN_NPC_PRESETS = {}
+    _GEN_STAGE_NPCS = {}
+
+    off_db_path = _CONFIGS_DIR / "tableturf_official_db.json"
+    opt_path = _CONFIGS_DIR / "optimal_decks.json"
+    if off_db_path.is_file():
+        db = load_official_db(off_db_path)
+        by_num = {int(c["number"]): card_to_hand_info(c) for c in db.get("cards", [])}
+        for pname, cids in db.get("preset_decks", {}).items():
+            if len(cids) == 15 and all(int(cid) in by_num for cid in cids):
+                _GEN_NPC_PRESETS[str(pname)] = [copy.deepcopy(by_num[int(cid)]) for cid in cids]
+        for npc in db.get("npcs", []):
+            lv3_m = str(npc.get("lv3_map", ""))
+            lv3_d = str(npc.get("lv3_deck", ""))
+            if lv3_m and lv3_d in _GEN_NPC_PRESETS:
+                _GEN_STAGE_NPCS.setdefault(lv3_m, []).append(lv3_d)
+        if opt_path.is_file():
+            opt = json.loads(opt_path.read_text(encoding="utf-8"))
+            u_ids = opt.get("universal_deck", {}).get("card_ids", [])
+            if len(u_ids) == 15 and all(int(cid) in by_num for cid in u_ids):
+                _GEN_OPT_DECKS["universal"] = [copy.deepcopy(by_num[int(cid)]) for cid in u_ids]
+            for sp_k, sp_v in opt.get("specialist_decks", {}).items():
+                s_ids = sp_v.get("card_ids", [])
+                if len(s_ids) == 15 and all(int(cid) in by_num for cid in s_ids):
+                    _GEN_OPT_DECKS[str(sp_k)] = [copy.deepcopy(by_num[int(cid)]) for cid in s_ids]
+
+    _GEN_PRESET_KEYS = sorted(_GEN_NPC_PRESETS.keys())
     _GEN_CATALOG = build_card_catalog()
     _GEN_SUITE = list(ts.get_full_league_suite().values())
+
+
+def _sample_real_or_random_deck(
+    map_name: str,
+    rng: random.Random,
+    allow_stage_opt: bool = True,
+) -> List[HandCardInfo]:
+    assert _GEN_DECKS is not None and _GEN_OPT_DECKS is not None
+    assert _GEN_NPC_PRESETS is not None and _GEN_STAGE_NPCS is not None
+    assert _GEN_PRESET_KEYS is not None and _GEN_CATALOG is not None
+    arch_names = list(ts.DECK_ARCHETYPES)
+    roll = rng.random()
+    if allow_stage_opt and map_name in _GEN_OPT_DECKS and roll < 0.30:
+        return [copy.deepcopy(c) for c in _GEN_OPT_DECKS[map_name]]
+    if "universal" in _GEN_OPT_DECKS and roll < 0.45:
+        return [copy.deepcopy(c) for c in _GEN_OPT_DECKS["universal"]]
+    if _GEN_STAGE_NPCS.get(map_name) and roll < 0.62:
+        dname = rng.choice(_GEN_STAGE_NPCS[map_name])
+        return [copy.deepcopy(c) for c in _GEN_NPC_PRESETS[dname]]
+    if _GEN_PRESET_KEYS and roll < 0.72:
+        dname = rng.choice(_GEN_PRESET_KEYS)
+        return [copy.deepcopy(c) for c in _GEN_NPC_PRESETS[dname]]
+    if roll < 0.84:
+        return sample_balanced_deck(_GEN_CATALOG, rng)
+    if roll < 0.92:
+        return [copy.deepcopy(c) for c in _GEN_DECKS["titan_heavy"]]
+    return [copy.deepcopy(c) for c in _GEN_DECKS[rng.choice(arch_names)]]
 
 
 def _choose_exploratory_move(
@@ -297,7 +383,7 @@ def _choose_exploratory_move(
     if pkt.turn_left >= 4 and explore_prob > 0.0:
         stage_idx = 0 if pkt.turn_left >= 9 else (1 if pkt.turn_left >= 3 else 2)
         p_draw = rng.random()
-        if p_draw < 0.08:
+        if p_draw < 0.14:
             # Slot-counterfactual exploration: sample uniformly across legal distinct card slots
             top12 = bridge.compute_top_moves(pkt, w, max_moves=12)
             if top12 and top12[0].breakdown.ply1_score >= w.stages[stage_idx].pass_threshold:
@@ -307,7 +393,7 @@ def _choose_exploratory_move(
                         best_by_slot[m.card_slot] = m
                 if len(best_by_slot) >= 2:
                     return rng.choice(list(best_by_slot.values()))
-        elif p_draw < (0.08 + explore_prob):
+        elif p_draw < (0.14 + explore_prob):
             top6 = bridge.compute_top_moves(pkt, w, max_moves=6)
             if len(top6) >= 2 and top6[0].breakdown.ply1_score >= w.stages[stage_idx].pass_threshold:
                 scores = np.array([m.total_score for m in top6], dtype=np.float64)
@@ -325,8 +411,9 @@ def _choose_exploratory_move(
 
 def _gen_play_chunk(payload: Tuple[Optional[dict], int, int, int, float, float]):
     """Play self-play games and emit exact POST-MOVE simultaneous (features[N,64], rem_turn[N], y_win[N], y_margin[N], game_id[N])."""
-    assert _GEN_BRIDGE is not None and _GEN_MAPS is not None and _GEN_MAP_NAMES is not None
+    assert _GEN_BRIDGE is not None and _GEN_MAPS is not None and _GEN_WEIGHTED_MAP_NAMES is not None
     assert _GEN_DECKS is not None and _GEN_CATALOG is not None and _GEN_SUITE is not None
+    assert _GEN_OPT_DECKS is not None and _GEN_NPC_PRESETS is not None
     w_chal_d, start_gid, num_games, base_seed, explore_prob, temp = payload
     w_chal = ts._weights_from_dict(w_chal_d) if w_chal_d is not None else _GEN_BRIDGE.get_default_weights()
 
@@ -336,38 +423,46 @@ def _gen_play_chunk(payload: Tuple[Optional[dict], int, int, int, float, float])
     margins_list: List[float] = []
     gids_list: List[int] = []
 
-    arch_names = list(ts.DECK_ARCHETYPES)
     for k in range(num_games):
         gid = start_gid + k
         rng = random.Random(base_seed + gid * 97)
-        map_name = _GEN_MAP_NAMES[gid % len(_GEN_MAP_NAMES)]
+        map_name = _GEN_WEIGHTED_MAP_NAMES[gid % len(_GEN_WEIGHTED_MAP_NAMES)]
         mspec = _GEN_MAPS[map_name]
         board = mspec.create_initial_board()
         r_sum, c_sum = mspec.r_sum, mspec.c_sum
         center_r, center_c = mspec.center_row, mspec.center_col
 
-        # 35% pure symmetric titan_heavy mirrors (zero 148c-vs-108c blowout confounding);
-        # remaining 65% uses 85% symmetric + 15% cross-deck mix across the 4 balanced archetypes & randoms.
-        if rng.random() < 0.35:
-            base_deck = [copy.deepcopy(c) for c in _GEN_DECKS["titan_heavy"]]
-            deck_a = [copy.deepcopy(c) for c in base_deck]
-            deck_b = [copy.deepcopy(c) for c in base_deck]
-        elif rng.random() < 0.85:
-            if rng.random() < 0.50:
-                base_deck = sample_balanced_deck(_GEN_CATALOG, rng)
+        # 85% exact symmetric mirror decks across official/specialist/NPC/random 266-card pools
+        # (prevents deck-strength confounding); 15% realistic cross-deck matchups.
+        if map_name == "SmallSquare":
+            r_ss = rng.random()
+            if r_ss < 0.35 and "SmallSquare" in _GEN_OPT_DECKS:
+                base_deck = [copy.deepcopy(c) for c in _GEN_OPT_DECKS["SmallSquare"]]
+                deck_a = [copy.deepcopy(c) for c in base_deck]
+                deck_b = [copy.deepcopy(c) for c in base_deck]
+            elif r_ss < 0.60 and "MiniGame_Mother" in _GEN_NPC_PRESETS:
+                base_deck = [copy.deepcopy(c) for c in _GEN_NPC_PRESETS["MiniGame_Mother"]]
+                deck_a = [copy.deepcopy(c) for c in base_deck]
+                deck_b = [copy.deepcopy(c) for c in base_deck]
+            elif r_ss < 0.85:
+                base_deck = _sample_real_or_random_deck(map_name, rng)
+                deck_a = [copy.deepcopy(c) for c in base_deck]
+                deck_b = [copy.deepcopy(c) for c in base_deck]
+            elif "SmallSquare" in _GEN_OPT_DECKS and "MiniGame_Mother" in _GEN_NPC_PRESETS:
+                da = [copy.deepcopy(c) for c in _GEN_OPT_DECKS["SmallSquare"]]
+                db = [copy.deepcopy(c) for c in _GEN_NPC_PRESETS["MiniGame_Mother"]]
+                deck_a, deck_b = (da, db) if (gid % 2 == 0) else (db, da)
             else:
-                base_deck = [copy.deepcopy(c) for c in _GEN_DECKS[rng.choice(arch_names)]]
-            deck_a = [copy.deepcopy(c) for c in base_deck]
-            deck_b = [copy.deepcopy(c) for c in base_deck]
+                deck_a = _sample_real_or_random_deck(map_name, rng)
+                deck_b = _sample_real_or_random_deck(map_name, rng)
         else:
-            if rng.random() < 0.50:
-                deck_a = sample_balanced_deck(_GEN_CATALOG, rng)
+            if rng.random() < 0.85:
+                base_deck = _sample_real_or_random_deck(map_name, rng)
+                deck_a = [copy.deepcopy(c) for c in base_deck]
+                deck_b = [copy.deepcopy(c) for c in base_deck]
             else:
-                deck_a = [copy.deepcopy(c) for c in _GEN_DECKS[rng.choice(arch_names)]]
-            if rng.random() < 0.50:
-                deck_b = sample_balanced_deck(_GEN_CATALOG, rng)
-            else:
-                deck_b = [copy.deepcopy(c) for c in _GEN_DECKS[rng.choice(arch_names)]]
+                deck_a = _sample_real_or_random_deck(map_name, rng)
+                deck_b = _sample_real_or_random_deck(map_name, rng)
         rng.shuffle(deck_a)
         rng.shuffle(deck_b)
 
@@ -995,6 +1090,7 @@ def run_turn12_counterfactual_check(
         flush=True,
     )
     run_midgame_hoarding_check(w1, b1, w2, b2, w3, b3)
+    run_smallsquare_check(w1, b1, w2, b2, w3, b3)
     return scores_by_slot[0], scores_by_slot[1], scores_by_slot[3]
 
 
@@ -1075,6 +1171,66 @@ def run_midgame_hoarding_check(
         flush=True,
     )
     return sc_17, sc_3sp
+
+
+def run_smallsquare_check(
+    w1: np.ndarray, b1: np.ndarray, w2: np.ndarray, b2: np.ndarray, w3: np.ndarray, b3: np.ndarray
+) -> None:
+    """Verify SmallSquare Turn-12->11 12c-no-special vs 8c-with-special does not show extreme out[6] penalty."""
+    off_db_path = _CONFIGS_DIR / "tableturf_official_db.json"
+    if not off_db_path.is_file():
+        return
+    db = load_official_db(off_db_path)
+    st_ss = next((s for s in db["stages"] if s["code_name"] == "SmallSquare"), None)
+    if st_ss is None:
+        return
+    by_num = {int(c["number"]): card_to_hand_info(c) for c in db["cards"]}
+    if 188 not in by_num or 15 not in by_num or 36 not in by_num or 127 not in by_num:
+        return
+    br = TableturfCoreBridge()
+    ms = stage_to_map_spec(st_ss)
+    base_hand = [by_num[188], by_num[15], by_num[36], by_num[127]]  # 12c(no-sp), 8c(sp), 7c(sp), 2c(sp)
+    init_b = ms.create_initial_board()
+
+    scores: Dict[int, int] = {}
+    for slot in (0, 1):
+        probe = [copy.deepcopy(c) for c in base_hand]
+        for s in range(4):
+            probe[s].valid = (s == slot)
+        pkt_p = TableturfStatePacket(
+            seq_num=1,
+            game_phase=GamePhase.TURN_HAND,
+            turn_left=12,
+            my_sp=0,
+            board_center_row=ms.center_row,
+            board_center_col=ms.center_col,
+            hand=probe,
+            board=init_b,
+        )
+        mv = br.compute_top_moves(pkt_p, max_moves=1)
+        b_post = init_b.copy()
+        if mv and mv[0].action_type == AIActionType.PLACE:
+            for mr, mc, is_sp in ts._extract_placed_cells(base_hand[slot], mv[0].rotation, mv[0].anchor_row, mv[0].anchor_col):
+                b_post[mr, mc] = int(BoardCell.MY_SPECIAL if is_sp else BoardCell.MY_NORMAL)
+        hand_post = [copy.deepcopy(c) for c in base_hand]
+        hand_post[slot].valid = False
+        pkt_post = TableturfStatePacket(
+            seq_num=1,
+            game_phase=GamePhase.TURN_HAND,
+            turn_left=11,
+            my_sp=0,
+            board_center_row=ms.center_row,
+            board_center_col=ms.center_col,
+            hand=hand_post,
+            board=b_post,
+        )
+        feat = br.extract_nnue_features(pkt_post)
+        scores[slot] = int(nnue_forward_quantized_c_exact(feat, 11, w1, b1, w2, b2, w3, b3))
+    print(
+        f"  SmallSquare T12->11 Check: play_12c_noSP(#188)={scores[0]:+d} CP | "
+        f"play_8c_withSP(#15)={scores[1]:+d} CP | diff={scores[0] - scores[1]:+d} CP",
+        flush=True,
+    )
 
 
 # ---------------------------------------------------------------------------
