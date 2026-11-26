@@ -27,6 +27,7 @@ import cv2
 import numpy as np
 
 from protocol import GamePhase
+from vision.stage_catalog import StageCatalog, get_default_stage_catalog
 
 _NPC_MASK_W = 96
 _NPC_MASK_H = 20
@@ -76,6 +77,8 @@ class MenuDetectionResult:
     # DECK_SELECT state
     deck_slot: int = -1           # 0..15 on current page, or -1 if unknown
     deck_page: int = -1           # 0 (decks 1..16), 1 (decks 17..32), or -1
+    deck_map_code: str = ""       # Stage code_name identified from bottom-left minimap
+    deck_map_score: float = 0.0   # Minimap recognition confidence (0..1)
 
     # RESULT_SCORE state
     match_outcome: MatchOutcome = MatchOutcome.UNKNOWN
@@ -340,9 +343,13 @@ class MenuDetector:
         self,
         debounce_frames: int = 3,
         npc_library: Optional[NpcTemplateLibrary] = None,
+        stage_catalog: Optional[StageCatalog] = None,
     ) -> None:
         self.debounce_frames = max(1, int(debounce_frames))
         self.npc_library = npc_library if npc_library is not None else NpcTemplateLibrary()
+        self.stage_catalog = (
+            stage_catalog if stage_catalog is not None else get_default_stage_catalog()
+        )
 
         self._stable_screen: MenuScreen = MenuScreen.NONE
         self._candidate_screen: MenuScreen = MenuScreen.NONE
@@ -934,11 +941,14 @@ class MenuDetector:
         deck_info = self._detect_deck_select(frame_bgr)
         if deck_info is not None:
             d_slot, d_page = deck_info
+            stage, stage_score = self.stage_catalog.identify_deck_select_minimap(frame_bgr)
             return MenuDetectionResult(
                 screen=MenuScreen.DECK_SELECT,
                 raw_screen=MenuScreen.DECK_SELECT,
                 deck_slot=d_slot,
                 deck_page=d_page,
+                deck_map_code=(stage.code_name if stage is not None else ""),
+                deck_map_score=stage_score,
             )
 
         if turn_left <= 0:

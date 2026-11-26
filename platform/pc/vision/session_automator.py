@@ -33,6 +33,7 @@ import numpy as np
 
 from hid_serial import Btn, Hat
 from protocol import GamePhase, TableturfStatePacket
+from vision.deck_config import DeckMapConfig
 from vision.menu_detector import (
     DOJO_LOBBY_SCREENS,
     MatchOutcome,
@@ -41,6 +42,7 @@ from vision.menu_detector import (
     NpcTemplateLibrary,
     panel_signature_diff,
 )
+from vision.stage_catalog import StageCatalog, get_default_stage_catalog
 
 
 class NpcMode(Enum):
@@ -157,6 +159,8 @@ class SessionConfig:
     locked_level_policy: LockedLevelPolicy = LockedLevelPolicy.CLIMB
     loop_npcs: bool = False
     deck_slot: int = 0            # 0 = keep highlighted deck; 1..32 = select exact slot
+    map_decks: Dict[str, int] = field(default_factory=dict)
+    deck_names: Dict[int, str] = field(default_factory=dict)
 
     # Button & closed-loop menu timing (ms)
     btn_hold_ms: int = 56
@@ -183,6 +187,16 @@ class SessionConfig:
         if not multi_stage:
             return 0  # Unlimited per stage (bounded only by max_battles)
         return 3 if self.count_mode == CountMode.WINS else 1
+
+    def resolve_deck_for_map(
+        self, map_code: str, catalog: Optional[StageCatalog] = None
+    ) -> Tuple[int, str, str]:
+        """Resolve effective deck slot & name for the given stage code or name."""
+        return DeckMapConfig(
+            default_deck=self.deck_slot,
+            map_decks=self.map_decks,
+            deck_names=self.deck_names,
+        ).resolve_deck(map_code, catalog=catalog)
 
 
 @dataclass
@@ -215,6 +229,9 @@ class SessionStepResult:
     should_pause: bool = False
     session_completed: bool = False
     log: str = ""
+    selected_deck_slot: int = 0
+    selected_deck_map: str = ""
+    recorded_outcome: MatchOutcome = MatchOutcome.UNKNOWN
 
 
 class SessionAutomator:
@@ -229,6 +246,7 @@ class SessionAutomator:
         clear_queue: Callable[[], None],
         get_tick_ms: Optional[Callable[[], int]] = None,
         on_log: Optional[Callable[[str], None]] = None,
+        stage_catalog: Optional[StageCatalog] = None,
     ) -> None:
         self.config = config
         self._push_btn = push_btn
@@ -236,6 +254,9 @@ class SessionAutomator:
         self._clear_queue = clear_queue
         self._get_tick_ms = get_tick_ms or (lambda: int(time.monotonic_ns() // 1_000_000) & 0xFFFFFFFF)
         self._on_log = on_log
+        self._stage_catalog = (
+            stage_catalog if stage_catalog is not None else get_default_stage_catalog()
+        )
 
         self.stats = SessionStats()
         self.last_log: str = ""
@@ -263,6 +284,10 @@ class SessionAutomator:
         self._want_wrap_to_top: bool = False
         self._known_list_idx: Optional[int] = None
         self._current_npc_name: str = ""
+        self._npc_from_dojo_fresh: bool = False
+        self._last_battle_map_code: str = ""
+        self._active_deck_slot: int = 0
+        self._active_deck_map_code: str = ""
 
         # NPC_LIST closed-loop step state
         self._list_nav_mode: str = ""        # "" | "TO_TOP" | "TO_INDEX" | "FIND_NAME" | "STEP_NEXT"
@@ -380,6 +405,7 @@ class SessionAutomator:
         self._last_action_ms = 0
         self._action_lock_ms = 0
         self._action_lock_screen = MenuScreen.NONE
+        self._npc_from_dojo_fresh = False
 
     def reset_session(self) -> None:
         """Reset all counters and schedule cursors for a brand-new run."""
@@ -398,6 +424,10 @@ class SessionAutomator:
         self._want_next_sequential_npc = False
         self._want_wrap_to_top = False
         self._known_list_idx = None
+        self._npc_from_dojo_fresh = False
+        self._last_battle_map_code = ""
+        self._active_deck_slot = 0
+        self._active_deck_map_code = ""
 
     def observe_battle(self, packet: TableturfStatePacket) -> None:
         """Notify automator that the C99 battle FSM is actively playing a match."""
@@ -410,6 +440,14 @@ class SessionAutomator:
                 self._post_static_ref = None
                 self._post_static_since_ms = None
                 self._reset_list_nav()
+
+    def observe_battle_map(self, map_code: str) -> None:
+        """Record the confirmed stage code observed during battle (for REMATCH fallback)."""
+        cleaned = map_code.strip()
+        if not cleaned:
+            return
+        st = self._stage_catalog.resolve_stage_name(cleaned)
+        self._last_battle_map_code = st.code_name if st is not None else cleaned
 
     # ------------------------------------------------------------------
     # Post-battle decision & schedule advancement
@@ -549,16 +587,22 @@ class SessionAutomator:
         if not ready and not timed_out:
             return SessionStepResult()
 
+        recorded_now = MatchOutcome.UNKNOWN
         if not self._match_outcome_recorded:
             self._post_action = self._record_match_result_and_decide(menu_res.match_outcome)
             self._post_battle_pending = True
+            recorded_now = menu_res.match_outcome
 
         if self._cooldown_ready(now_ms, self.config.confirm_cooldown_ms):
             self._tap(btns=Btn.A, now_ms=now_ms, lock_ms=self.config.confirm_cooldown_ms)
             self._post_static_ref = None
             self._post_static_since_ms = None
-            return SessionStepResult(acted=True, log=self.last_log)
-        return SessionStepResult()
+            return SessionStepResult(
+                acted=True,
+                recorded_outcome=recorded_now,
+                log=self.last_log,
+            )
+        return SessionStepResult(recorded_outcome=recorded_now)
 
     def _step_post_battle_waiting(
         self, frame_bgr: np.ndarray, menu_res: MenuDetectionResult, now_ms: int
@@ -691,6 +735,7 @@ class SessionAutomator:
 
         if menu_res.npc_name:
             self._current_npc_name = menu_res.npc_name
+            self._npc_from_dojo_fresh = True
 
         # 1. Session finished? Pause cleanly right here!
         if self._post_action == PostBattleAction.STOP or self._global_limit_reached():
@@ -837,6 +882,8 @@ class SessionAutomator:
         self._reset_list_nav()
         who = menu_res.npc_name or (f"#{self._known_list_idx}" if self._known_list_idx else "current")
         self._current_npc_name = menu_res.npc_name
+        self._npc_from_dojo_fresh = bool(menu_res.npc_name)
+        self._last_battle_map_code = ""
         return SessionStepResult(
             acted=True, log=self._log(f"NPC_LIST -> enter opponent {who} (A)")
         )
@@ -900,6 +947,7 @@ class SessionAutomator:
 
         if menu_res.npc_name:
             self._current_npc_name = menu_res.npc_name
+            self._npc_from_dojo_fresh = True
 
         # 0. Check if we just pressed A to enter an NPC from NPC_LIST
         if self._entering_npc_from_list:
@@ -1069,6 +1117,22 @@ class SessionAutomator:
 
         return SessionStepResult()
 
+    def _resolve_deck_select_map(self, menu_res: MenuDetectionResult) -> str:
+        """Resolve stage code on DECK_SELECT: Dojo NPC > live minimap > NPC > battle map."""
+        if self._npc_from_dojo_fresh and self._current_npc_name:
+            st = self._stage_catalog.resolve_npc_stage(self._current_npc_name)
+            if st is not None:
+                return st.code_name
+        if menu_res.deck_map_code:
+            return menu_res.deck_map_code
+        if self._current_npc_name:
+            st = self._stage_catalog.resolve_npc_stage(self._current_npc_name)
+            if st is not None:
+                return st.code_name
+        if self._last_battle_map_code:
+            return self._last_battle_map_code
+        return ""
+
     def _step_deck_select(
         self, menu_res: MenuDetectionResult, now_ms: int
     ) -> SessionStepResult:
@@ -1079,12 +1143,28 @@ class SessionAutomator:
         if menu_res.stable_frames < 3:
             return SessionStepResult()
 
-        target_deck = int(self.config.deck_slot)
+        map_code = self._resolve_deck_select_map(menu_res)
+        target_deck, deck_name, rule_src = self.config.resolve_deck_for_map(
+            map_code, catalog=self._stage_catalog
+        )
+        self._active_deck_map_code = map_code
+
         if target_deck <= 0:
             if self._cooldown_ready(now_ms, self.config.confirm_cooldown_ms):
+                observed_slot = (
+                    (menu_res.deck_page * 16 + menu_res.deck_slot + 1)
+                    if (menu_res.deck_page in (0, 1) and 0 <= menu_res.deck_slot <= 15)
+                    else 0
+                )
+                self._active_deck_slot = observed_slot
                 self._tap(btns=Btn.A, now_ms=now_ms, lock_ms=self.config.confirm_cooldown_ms)
+                map_tag = f" [map={map_code}]" if map_code else ""
+                slot_tag = f" #{observed_slot}" if observed_slot > 0 else ""
                 return SessionStepResult(
-                    acted=True, log=self._log("DECK_SELECT -> confirm current deck (A)")
+                    acted=True,
+                    selected_deck_slot=observed_slot,
+                    selected_deck_map=map_code,
+                    log=self._log(f"DECK_SELECT -> confirm current deck{slot_tag}{map_tag} (A)"),
                 )
             return SessionStepResult()
 
@@ -1130,9 +1210,17 @@ class SessionAutomator:
 
         # 3. Aligned (or cursor unknown fallback) -> confirm with A
         if self._cooldown_ready(now_ms, self.config.confirm_cooldown_ms):
+            self._active_deck_slot = clamped
             self._tap(btns=Btn.A, now_ms=now_ms, lock_ms=self.config.confirm_cooldown_ms)
+            map_tag = f" for {map_code}" if map_code else ""
+            name_tag = f" ({deck_name})" if deck_name else ""
             return SessionStepResult(
-                acted=True, log=self._log(f"DECK_SELECT -> confirm Deck #{clamped} (A)")
+                acted=True,
+                selected_deck_slot=clamped,
+                selected_deck_map=map_code,
+                log=self._log(
+                    f"DECK_SELECT -> confirm Deck #{clamped}{name_tag}{map_tag} [{rule_src}] (A)"
+                ),
             )
         return SessionStepResult()
 
@@ -1263,12 +1351,13 @@ class SessionAutomator:
             else:
                 screen_str = sc.name
 
+        deck_tag = f" Deck#{self._active_deck_slot}" if self._active_deck_slot > 0 else ""
         log_ascii = self._hud_ascii(self.last_log, fallback="Menu action in progress...")
         return {
             "mode": self.config.npc_mode.value.upper(),
             "completed": self.session_completed,
             "progress": f"{g_str} {s_str} | W:{self.stats.total_wins} L:{self.stats.total_losses} D:{self.stats.total_draws}",
-            "target": f"Target: {tgt_npc} {tgt_lv} | Next: {self._post_action.value}",
+            "target": f"Target: {tgt_npc} {tgt_lv}{deck_tag} | Next: {self._post_action.value}",
             "screen": screen_str,
             "last_log": log_ascii if self.last_log else "Waiting for menu or match result...",
         }

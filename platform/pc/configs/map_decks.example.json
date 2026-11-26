@@ -1,0 +1,21 @@
+{
+  "_comment": "V2-06 recommended per-map deck slots (copy or pass via --deck-config platform/pc/configs/map_decks.example.json after configuring your Switch deck slots 1..7).",
+  "default_deck": 1,
+  "deck_names": {
+    "1": "通用最优",
+    "2": "小巧竞技场专精",
+    "3": "双子岛专精",
+    "4": "轻飘湖专精",
+    "5": "罚分花园专精",
+    "6": "钢骨建筑专精",
+    "7": "清脆饼干专精"
+  },
+  "map_decks": {
+    "SmallSquare": 2,
+    "WDiamond": 3,
+    "CenterHole": 4,
+    "Cross": 5,
+    "IShape": 6,
+    "Stairs": 7
+  }
+}

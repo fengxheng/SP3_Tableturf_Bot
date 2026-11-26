@@ -1,0 +1,723 @@
+"""Tests for per-map deck configuration, visual minimap recognition, and win-rate statistics."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import sys
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+import pytest
+
+_ROOT = Path(__file__).resolve().parents[1]
+_PC_DIR = _ROOT / "platform" / "pc"
+if str(_PC_DIR) not in sys.path:
+    sys.path.insert(0, str(_PC_DIR))
+
+from hid_serial import Btn, Hat
+from protocol import GamePhase, TableturfStatePacket
+from vision.config import MapConfig, create_default_config
+from vision.deck_config import (
+    DeckMapConfig,
+    format_deck_label,
+    parse_map_decks_spec,
+)
+from vision.menu_detector import (
+    MatchOutcome,
+    MenuDetectionResult,
+    MenuDetector,
+    MenuScreen,
+    NpcTemplateLibrary,
+)
+from vision.session_automator import (
+    NpcMode,
+    NpcTarget,
+    SessionAutomator,
+    SessionConfig,
+)
+from vision.stage_catalog import StageCatalog, StageInfo, get_default_stage_catalog
+from vision.winrate_stats import (
+    MatchStatRecord,
+    WinRateTracker,
+    aggregate_records,
+    append_match_record,
+    filter_records,
+    format_console_report,
+    load_match_history,
+    render_markdown_report,
+)
+from vision_extractor import build_session_config, resolve_deck_config
+import winrate_stats as winrate_cli
+
+
+def _hsv_bgr(h: int, s: int, v: int) -> Tuple[int, int, int]:
+    px = np.array([[[h, s, v]]], dtype=np.uint8)
+    bgr = cv2.cvtColor(px, cv2.COLOR_HSV2BGR)[0, 0]
+    return int(bgr[0]), int(bgr[1]), int(bgr[2])
+
+
+def _make_deck_select_with_minimap(
+    stage: StageInfo,
+    *,
+    deck_page: int = 0,
+    deck_slot: int = 0,
+) -> np.ndarray:
+    """Build a synthetic 1080p DECK_SELECT frame containing a realistic bottom-left minimap."""
+    frame = np.full((1080, 1920, 3), (65, 25, 45), dtype=np.uint8)
+    violet = _hsv_bgr(130, 130, 175)
+    cv2.rectangle(frame, (330, 65), (1860, 1015), violet, -1)
+
+    # Bottom-left minimap card container & yellow checkmark
+    cv2.rectangle(frame, (28, 740), (299, 1033), (83, 17, 38), -1)
+    yel = _hsv_bgr(32, 220, 240)
+    cv2.rectangle(frame, (55, 742), (108, 784), yel, -1)
+
+    # Page indicator dots + squid cursor
+    bright = (210, 140, 150)
+    dim = (115, 45, 55)
+    cv2.circle(frame, (754, 985), 9, bright if deck_page == 0 else dim, -1)
+    cv2.circle(frame, (782, 985), 9, bright if deck_page == 1 else dim, -1)
+    col = deck_slot // 8
+    row = deck_slot % 8
+    sq_x = 406 if col == 0 else 752
+    sq_y = int(round(307 + row * 95.0))
+    lime = _hsv_bgr(36, 220, 240)
+    cv2.circle(frame, (sq_x, sq_y), 22, lime, -1)
+
+    # Render realistic minimap centered at (162, 898) inside the left card
+    rows, cols = stage.rows, stage.cols
+    cell_px = max(7, min(12, int(min(170 // cols, 220 // rows))))
+    mm_w = cols * cell_px
+    mm_h = rows * cell_px
+    ox = 162 - mm_w // 2
+    oy = 898 - mm_h // 2
+
+    # White/light-gray outer frame around playable bounding box
+    cv2.rectangle(
+        frame,
+        (ox - 3, oy - 3),
+        (ox + mm_w + 2, oy + mm_h + 2),
+        (205, 205, 205),
+        3,
+    )
+
+    cyan_bgr = _hsv_bgr(96, 210, 235)
+    oran_bgr = _hsv_bgr(16, 220, 240)
+    for r in range(rows):
+        for c in range(cols):
+            if not stage.playable_mask[r, c]:
+                continue
+            x0 = ox + c * cell_px
+            y0 = oy + r * cell_px
+            x1 = x0 + cell_px - 1
+            y1 = y0 + cell_px - 1
+            cv2.rectangle(frame, (x0, y0), (x1, y1), (150, 150, 150), -1)
+            fill = (25, 26, 28)
+            if stage.spawn_a_mask[r, c]:
+                fill = oran_bgr
+            elif stage.spawn_b_mask[r, c]:
+                fill = cyan_bgr
+            cv2.rectangle(frame, (x0 + 1, y0 + 1), (x1 - 1, y1 - 1), fill, -1)
+
+    return frame
+
+
+# ---------------------------------------------------------------------------
+# 1. StageCatalog & Map/NPC/Minimap Recognition Tests
+# ---------------------------------------------------------------------------
+
+
+def test_stage_catalog_lookup_map_configs_and_npc_aliases() -> None:
+    cat = get_default_stage_catalog()
+    assert len(cat.stages) == 15
+    assert len(cat.npcs) == 30
+
+    # Multi-language / alias resolution
+    for q in ("SmallSquare", "smallsquare", "小巧竞技场", "Box Seats", "box_seats"):
+        st = cat.resolve_stage_name(q)
+        assert st is not None and st.code_name == "SmallSquare"
+
+    assert cat.resolve_stage_name("main_street").code_name == "Rectangle"
+    assert cat.resolve_stage_name("thunder_point").code_name == "Zigzag"
+    assert cat.resolve_stage_name("不存在的地图") is None
+    assert cat.format_stage_label("WDiamond") == "双子岛 (WDiamond)"
+    assert cat.format_stage_label("") == "未知地图"
+
+    # NPC -> Stage resolution including template #10 alias ('竹英雄' -> '竹荚雄')
+    assert cat.normalize_npc_name("竹英雄") == "竹荚雄"
+    assert cat.resolve_npc_stage("竹英雄", 3).code_name == "SmallSquare"
+    assert cat.resolve_npc_stage("竹荚雄", 1).code_name == "SmallSquare"
+    assert cat.resolve_npc_stage("豆豆武器子", 3).code_name == "WDiamond"
+    assert cat.resolve_npc_stage("丹尼", 2).code_name == "IShape"
+
+    tmpl_lib = NpcTemplateLibrary.load(_PC_DIR / "configs" / "npc_templates.json")
+    assert tmpl_lib.resolve_query_name("竹荚雄") == "竹英雄"
+
+    # Match all local calibrated map_config_*.json files (including flipped Zigzag/SShape)
+    configs_dir = _PC_DIR / "configs"
+    expected_map_codes = {
+        "map_config_main_street.json": "Rectangle",
+        "map_config_thunder_point.json": "Zigzag",
+        "map_config_auto_10x10_100c_72d1c2.json": "SmallSquare",
+        "map_config_auto_15x15_225c_eef899.json": "Square",
+        "map_config_auto_16x16_240c_4ce1cb.json": "CenterHole",
+        "map_config_auto_18x17_246c_fe56a7.json": "IShape",
+        "map_config_auto_23x19_245c_0b1f69.json": "Cross",
+        "map_config_auto_25x17_245c_b922c0.json": "SShape",
+        "map_config_auto_25x17_249c_0fdb02.json": "WDiamond",
+    }
+    for fname, expected_code in expected_map_codes.items():
+        p = configs_dir / fname
+        if p.is_file():
+            cfg = MapConfig.load(p)
+            st = cat.identify_map_config(cfg)
+            assert st is not None and st.code_name == expected_code, fname
+
+
+def test_deck_select_minimap_recognition() -> None:
+    cat = get_default_stage_catalog()
+    md = MenuDetector(debounce_frames=1, stage_catalog=cat)
+
+    # 1. Real 1080p DECK_SELECT snapshot (if present)
+    snap_deck = _ROOT / "debug_output" / "snap_20261120_001623_raw.png"
+    if snap_deck.is_file():
+        res = md.detect_once(cv2.imread(str(snap_deck)))
+        assert res.screen == MenuScreen.DECK_SELECT
+        assert res.deck_map_code == "Rectangle"
+        assert res.deck_map_score >= 0.85
+
+    # 2. Synthetic minimaps across diverse & confusable stages (esp. Square 15x15 vs SmallSquare 10x10)
+    for code in ("SmallSquare", "Square", "CenterHole", "WDiamond", "ManySp", "Painted"):
+        stage = cat.resolve_stage_name(code)
+        assert stage is not None
+        frame = _make_deck_select_with_minimap(stage, deck_page=0, deck_slot=2)
+        res = md.detect_once(frame)
+        assert res.screen == MenuScreen.DECK_SELECT
+        assert res.deck_map_code == code, f"Expected {code}, got {res.deck_map_code!r} (score={res.deck_map_score:.3f})"
+
+    # 3. Blank synthetic DECK_SELECT without minimap -> gracefully returns empty deck_map_code
+    blank_deck = np.full((1080, 1920, 3), (65, 25, 45), dtype=np.uint8)
+    cv2.rectangle(blank_deck, (330, 65), (1860, 1015), _hsv_bgr(130, 130, 175), -1)
+    cv2.rectangle(blank_deck, (55, 742), (112, 788), _hsv_bgr(32, 220, 240), -1)
+    res_blank = md.detect_once(blank_deck)
+    assert res_blank.screen == MenuScreen.DECK_SELECT
+    assert res_blank.deck_map_code == ""
+    assert res_blank.deck_map_score == 0.0
+
+
+# ---------------------------------------------------------------------------
+# 2. DeckMapConfig & CLI Precedence Tests
+# ---------------------------------------------------------------------------
+
+
+def test_deck_map_config_load_save_parse_and_cli_precedence(tmp_path: Path) -> None:
+    cat = get_default_stage_catalog()
+
+    # Load JSON supporting both integer slots and {slot, name} objects + Chinese keys
+    cfg_path = tmp_path / "decks.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "_comment": "test",
+                "default_deck": 1,
+                "deck_names": {"1": "通用最优", "3": "双子岛专精"},
+                "map_decks": {
+                    "小巧竞技场": {"slot": 2, "name": "小巧竞技场专精"},
+                    "WDiamond": 3,
+                    "Box Seats": 4,  # normalized to SmallSquare (overwrites or merges)
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    loaded = DeckMapConfig.load(cfg_path, catalog=cat)
+    assert loaded.default_deck == 1
+    assert loaded.get_deck_name(2) == "小巧竞技场专精"
+    assert loaded.map_decks["WDiamond"] == 3
+    assert loaded.resolve_deck("CenterHole", catalog=cat) == (1, "通用最优", "default")
+    assert loaded.resolve_deck("WDiamond", catalog=cat) == (3, "双子岛专精", "map:WDiamond")
+
+    # Roundtrip save -> load
+    rt_path = loaded.save(tmp_path / "decks_rt.json")
+    rt = DeckMapConfig.load(rt_path, catalog=cat)
+    assert rt == loaded
+
+    # CLI spec parser (Chinese + code + comma/semicolon + =/:)
+    parsed = parse_map_decks_spec("小巧竞技场=2;双子岛:3,CenterHole=4", catalog=cat)
+    assert parsed == {"SmallSquare": 2, "WDiamond": 3, "CenterHole": 4}
+
+    with pytest.raises(ValueError):
+        parse_map_decks_spec("SmallSquare=33", catalog=cat)
+    with pytest.raises(ValueError):
+        parse_map_decks_spec("SmallSquare_2", catalog=cat)
+
+    # CLI precedence: --map-decks > --deck-config > --deck > default_deck
+    ns = argparse.Namespace(
+        npc_mode="auto-switch",
+        max_battles=0,
+        battles_per_stage=1,
+        count_mode="battles",
+        npc="",
+        npc_list="1,2",
+        levels="3",
+        locked_level="climb",
+        loop_npcs=False,
+        deck=9,
+        deck_config=str(cfg_path),
+        map_decks="SmallSquare=5,Cross=6",
+        hold_ms=48,
+        release_ms=56,
+    )
+    resolved = resolve_deck_config(ns, catalog=cat)
+    assert resolved.default_deck == 9  # --deck overrides JSON default_deck=1
+    assert resolved.map_decks["SmallSquare"] == 5  # --map-decks overrides JSON
+    assert resolved.map_decks["Cross"] == 6
+    assert resolved.map_decks["WDiamond"] == 3  # preserved from JSON
+
+    scfg = build_session_config(ns, stage_catalog=cat)
+    assert scfg.deck_slot == 9
+    assert scfg.map_decks["SmallSquare"] == 5
+    assert scfg.resolve_deck_for_map("轻飘湖", catalog=cat)[0] == 9
+    assert scfg.resolve_deck_for_map("小巧竞技场", catalog=cat)[0] == 5
+
+    # Backward compatibility: Namespace without deck_config / map_decks attrs still works
+    ns_legacy = argparse.Namespace(
+        npc_mode="",
+        max_battles=2,
+        battles_per_stage=0,
+        count_mode="battles",
+        npc="",
+        npc_list="",
+        levels="",
+        locked_level="climb",
+        loop_npcs=False,
+        deck=7,
+        hold_ms=48,
+        release_ms=56,
+    )
+    scfg_legacy = build_session_config(ns_legacy)
+    assert scfg_legacy.deck_slot == 7
+
+
+# ---------------------------------------------------------------------------
+# 3. SessionAutomator Per-Map Deck Switching Tests
+# ---------------------------------------------------------------------------
+
+
+class _DeckSessionHarness:
+    def __init__(self, cfg: SessionConfig) -> None:
+        self.now_ms = 1000
+        self.presses: List[Tuple[int, int]] = []
+        self.logs: List[str] = []
+        self.auto = SessionAutomator(
+            cfg,
+            push_btn=lambda b, h, _ho, _re: (self.presses.append((int(b), int(h))), True)[1],
+            is_queue_empty=lambda: True,
+            clear_queue=lambda: None,
+            get_tick_ms=lambda: self.now_ms,
+            on_log=self.logs.append,
+        )
+        self.blank = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+    def tick(
+        self,
+        menu_res: MenuDetectionResult,
+        phase: GamePhase = GamePhase.IDLE_OR_LOADING,
+        dt_ms: int = 1200,
+    ):
+        self.now_ms += dt_ms
+        return self.auto.step(self.blank, TableturfStatePacket(game_phase=phase), menu_res)
+
+
+def _drive_deck_select(
+    h: _DeckSessionHarness,
+    *,
+    init_page: int = 0,
+    init_slot: int = 0,
+    deck_map_code: str = "",
+) -> Tuple[int, str]:
+    page, slot = init_page, init_slot
+    for _ in range(20):
+        res = h.tick(
+            MenuDetectionResult(
+                screen=MenuScreen.DECK_SELECT,
+                raw_screen=MenuScreen.DECK_SELECT,
+                stable_frames=4,
+                deck_page=page,
+                deck_slot=slot,
+                deck_map_code=deck_map_code,
+            )
+        )
+        if not res.acted:
+            continue
+        btns, hat = h.presses[-1]
+        if btns == int(Btn.R):
+            page = 1
+        elif btns == int(Btn.L):
+            page = 0
+        elif hat == int(Hat.RIGHT):
+            slot = 8 + (slot % 8)
+        elif hat == int(Hat.LEFT):
+            slot = slot % 8
+        elif hat == int(Hat.DOWN):
+            slot = (slot // 8) * 8 + min(7, (slot % 8) + 1)
+        elif hat == int(Hat.UP):
+            slot = (slot // 8) * 8 + max(0, (slot % 8) - 1)
+        elif btns == int(Btn.A):
+            assert res.selected_deck_slot == (page * 16 + slot + 1)
+            return res.selected_deck_slot, res.selected_deck_map
+    raise AssertionError("DECK_SELECT did not confirm")
+
+
+def test_session_per_map_deck_switching_auto_switch_minimap_and_rematch() -> None:
+    cfg = SessionConfig(
+        npc_mode=NpcMode.AUTO_SWITCH,
+        levels=[3],
+        battles_per_stage=1,
+        deck_slot=1,
+        map_decks={"SmallSquare": 2, "WDiamond": 3},
+        deck_names={1: "通用最优", 2: "小巧竞技场专精", 3: "双子岛专精"},
+    )
+    h = _DeckSessionHarness(cfg)
+
+    # 1. AUTO_SWITCH across 3 NPCs on Rectangle -> SmallSquare -> WDiamond
+    def _sig_for(idx: int) -> np.ndarray:
+        return np.random.default_rng(idx * 131 + 7).uniform(20.0, 220.0, (48, 48)).astype(np.float32)
+
+    npc_schedule = [
+        ("新手水母", _sig_for(1), 1, "Rectangle"),
+        ("阿母", _sig_for(2), 2, "SmallSquare"),
+        ("豆豆武器子", _sig_for(3), 3, "WDiamond"),
+    ]
+    chosen_slots: List[Tuple[str, int, str]] = []
+    for idx, (npc_name, _, expected_slot, expected_map) in enumerate(npc_schedule):
+        if idx > 0:
+            # Post-cancel return to previous NPC's NPC_LEVEL_SELECT -> B to exit to NPC_LIST
+            prev_name = npc_schedule[idx - 1][0]
+            h.tick(
+                MenuDetectionResult(
+                    screen=MenuScreen.NPC_LEVEL_SELECT,
+                    raw_screen=MenuScreen.NPC_LEVEL_SELECT,
+                    stable_frames=4,
+                    npc_level=3,
+                    max_unlocked_level=3,
+                    level_focus="level_bar",
+                    npc_name=prev_name,
+                )
+            )
+            assert h.presses[-1] == (int(Btn.B), int(Hat.NEUTRAL))
+
+            # NPC_LIST: step DOWN to next NPC, settle, then press A to enter
+            prev_sig = npc_schedule[idx - 1][1]
+            cur_sig = npc_schedule[idx][1]
+            h.tick(
+                MenuDetectionResult(
+                    screen=MenuScreen.NPC_LIST,
+                    raw_screen=MenuScreen.NPC_LIST,
+                    stable_frames=5,
+                    npc_name=prev_name,
+                    list_panel_sig=prev_sig,
+                    list_max_unlocked_level=3,
+                )
+            )
+            assert h.presses[-1] == (int(Btn.NONE), int(Hat.DOWN))
+            h.tick(
+                MenuDetectionResult(
+                    screen=MenuScreen.NPC_LIST,
+                    raw_screen=MenuScreen.NPC_LIST,
+                    stable_frames=5,
+                    npc_name=npc_name,
+                    list_panel_sig=cur_sig,
+                    list_max_unlocked_level=3,
+                ),
+                dt_ms=100,
+            )
+            h.tick(
+                MenuDetectionResult(
+                    screen=MenuScreen.NPC_LIST,
+                    raw_screen=MenuScreen.NPC_LIST,
+                    stable_frames=6,
+                    npc_name=npc_name,
+                    list_panel_sig=cur_sig,
+                    list_max_unlocked_level=3,
+                ),
+                dt_ms=1200,
+            )
+            assert h.presses[-1] == (int(Btn.A), int(Hat.NEUTRAL))
+
+        # NPC_LEVEL_SELECT -> start battle
+        h.tick(
+            MenuDetectionResult(
+                screen=MenuScreen.NPC_LEVEL_SELECT,
+                raw_screen=MenuScreen.NPC_LEVEL_SELECT,
+                stable_frames=4,
+                npc_level=3,
+                max_unlocked_level=3,
+                level_focus="start_btn",
+                npc_name=npc_name,
+            )
+        )
+        assert h.presses[-1] == (int(Btn.A), int(Hat.NEUTRAL))
+
+        # Game remembers last highlighted slot across matches, so start at slot 0 then previous slot
+        init_sl = (chosen_slots[-1][1] - 1) if chosen_slots else 0
+        sel_slot, sel_map = _drive_deck_select(h, init_page=0, init_slot=init_sl)
+        chosen_slots.append((npc_name, sel_slot, sel_map))
+        assert sel_slot == expected_slot
+        assert sel_map == expected_map
+
+        # HUD remains strictly ASCII even with Chinese deck/NPC names!
+        hud = h.auto.get_hud_status(
+            MenuDetectionResult(screen=MenuScreen.DECK_SELECT, deck_page=0, deck_slot=sel_slot - 1)
+        )
+        for k, v in hud.items():
+            if isinstance(v, str):
+                assert v.isascii(), f"HUD field {k} must be ASCII: {v!r}"
+
+        # Finish battle -> continue(cancel) -> return to NPC_LEVEL_SELECT
+        h.tick(MenuDetectionResult(), phase=GamePhase.TURN_HAND)
+        r_res = h.tick(
+            MenuDetectionResult(
+                screen=MenuScreen.RESULT_SCORE,
+                raw_screen=MenuScreen.RESULT_SCORE,
+                stable_frames=3,
+                match_outcome=MatchOutcome.WIN,
+                result_ready=True,
+            ),
+            phase=GamePhase.RESULT_SKIP,
+        )
+        assert r_res.recorded_outcome == MatchOutcome.WIN
+        h.tick(
+            MenuDetectionResult(
+                screen=MenuScreen.CONTINUE_DIALOG,
+                raw_screen=MenuScreen.CONTINUE_DIALOG,
+                stable_frames=4,
+                continue_focus="cancel",
+            )
+        )
+
+    assert chosen_slots == [
+        ("新手水母", 1, "Rectangle"),
+        ("阿母", 2, "SmallSquare"),
+        ("豆豆武器子", 3, "WDiamond"),
+    ]
+
+    # 2. Starting directly on DECK_SELECT with visual minimap (no prior NPC menu visit)
+    cfg_minimap = SessionConfig(
+        npc_mode=NpcMode.REMATCH,
+        deck_slot=1,
+        map_decks={"SmallSquare": 2, "WDiamond": 19},
+    )
+    h2 = _DeckSessionHarness(cfg_minimap)
+    sel2, map2 = _drive_deck_select(h2, init_page=0, init_slot=0, deck_map_code="SmallSquare")
+    assert sel2 == 2 and map2 == "SmallSquare"
+
+    # 3. REMATCH fallback via observe_battle_map when minimap wasn't detected
+    h3 = _DeckSessionHarness(cfg_minimap)
+    h3.auto.observe_battle(TableturfStatePacket(game_phase=GamePhase.TURN_HAND))
+    h3.auto.observe_battle_map("双子岛")
+    sel3, map3 = _drive_deck_select(h3, init_page=0, init_slot=0, deck_map_code="")
+    assert sel3 == 19 and map3 == "WDiamond"
+
+
+# ---------------------------------------------------------------------------
+# 4. WinRateTracker, Aggregation, Exit Auto-Generation & CLI Tests
+# ---------------------------------------------------------------------------
+
+
+def test_winrate_tracker_dedup_stale_guard_and_exit_reports(tmp_path: Path) -> None:
+    cat = get_default_stage_catalog()
+    deck_cfg = DeckMapConfig(
+        default_deck=1,
+        map_decks={"SmallSquare": 2, "WDiamond": 3},
+        deck_names={1: "通用最优", 2: "小巧竞技场专精", 3: "双子岛专精"},
+    )
+
+    # Prior historical session already exists in match_history.jsonl
+    hist_path = tmp_path / "stats" / "match_history.jsonl"
+    append_match_record(
+        hist_path,
+        MatchStatRecord(
+            timestamp="2026-11-25T21:00:00",
+            session_id="20261125_210000",
+            outcome="LOSE",
+            npc_name="丹尼",
+            npc_level=3,
+            map_code="IShape",
+            map_name_zh="钢骨建筑",
+            raw_map_name="auto_18x17_246c_fe56a7",
+            deck_slot=1,
+            deck_name="通用最优",
+            duration_sec=110.0,
+        ),
+    )
+
+    tracker = WinRateTracker(
+        stats_dir=tmp_path / "stats",
+        history_path=hist_path,
+        deck_config=deck_cfg,
+        catalog=cat,
+        session_id="20261126_010000",
+        default_deck_slot=1,
+    )
+
+    # Guard 1: Stale RESULT_SCORE on startup before any match activity MUST be ignored
+    assert tracker.record_result("WIN") is None
+    assert len(tracker.session_records) == 0
+
+    # Guard 2: If exit happens with 0 completed matches, generate_exit_reports() creates no clutter files
+    assert tracker.generate_exit_reports() is None
+    assert not (tmp_path / "stats" / "winrate_report_latest.md").exists()
+
+    # Match 1: 丹尼 Lv.3 (IShape) with Deck #1 -> WIN (plus duplicate RESULT_SCORE ignored!)
+    tracker.on_npc_list("丹尼")
+    tracker.set_lobby_context(npc_name="丹尼", npc_level=3)
+    tracker.set_deck_context(deck_slot=1)
+    ishape_cfg = MapConfig.load(_PC_DIR / "configs" / "map_config_auto_18x17_246c_fe56a7.json")
+    tracker.on_battle_frame(
+        TableturfStatePacket(game_phase=GamePhase.MULLIGAN, turn_left=12),
+        ishape_cfg,
+        now=100.0,
+    )
+    tracker.on_battle_frame(
+        TableturfStatePacket(game_phase=GamePhase.TURN_HAND, turn_left=12),
+        ishape_cfg,
+        map_confirmed=True,
+        now=105.0,
+    )
+    rec1 = tracker.record_result("WIN", now=220.0)
+    assert rec1 is not None
+    assert rec1.npc_name == "丹尼" and rec1.npc_level == 3
+    assert rec1.map_code == "IShape" and rec1.map_name_zh == "钢骨建筑"
+    assert rec1.deck_slot == 1 and rec1.deck_name == "通用最优"
+    assert rec1.duration_sec == pytest.approx(120.0, abs=0.1)
+    assert tracker.record_result("WIN", now=221.0) is None  # Deduped!
+
+    # Match 2: 竹英雄 (normalized -> 竹荚雄, SmallSquare) with Deck #2 -> DRAW
+    tracker.on_npc_list("竹英雄")
+    tracker.set_lobby_context(npc_name="竹英雄", npc_level=3)
+    tracker.set_deck_context(deck_slot=2)
+    small_cfg = create_default_config("default")
+    tracker.on_battle_frame(
+        TableturfStatePacket(game_phase=GamePhase.TURN_HAND, turn_left=12),
+        small_cfg,
+        map_confirmed=False,  # map falls back cleanly to NPC -> SmallSquare!
+        now=300.0,
+    )
+    rec2 = tracker.record_result("DRAW", now=390.0)
+    assert rec2 is not None
+    assert rec2.npc_name == "竹荚雄"
+    assert rec2.map_code == "SmallSquare"
+    assert rec2.deck_slot == 2 and rec2.deck_name == "小巧竞技场专精"
+
+    # Match 3: 豆豆武器子 (WDiamond via DECK_SELECT minimap) with Deck #3 -> LOSE
+    tracker.on_npc_list("豆豆武器子")
+    tracker.set_lobby_context(npc_name="豆豆武器子", npc_level=2, map_code="WDiamond")
+    tracker.set_deck_context(deck_slot=3)
+    rec3 = tracker.record_result("LOSE", now=450.0)
+    assert rec3 is not None
+    assert rec3.map_code == "WDiamond" and rec3.deck_slot == 3
+
+    # Generate exit reports and inspect all artifacts
+    paths = tracker.generate_exit_reports()
+    assert paths is not None
+    assert paths["session_md"].is_file()
+    assert paths["latest_md"].is_file()
+    assert paths["latest_csv"].is_file()
+    assert paths["history_jsonl"].is_file()
+
+    md_text = paths["latest_md"].read_text(encoding="utf-8")
+    assert "本次运行胜率统计" in md_text
+    assert "历史累计胜率统计" in md_text  # Includes prior session's record too!
+    assert "丹尼" in md_text and "竹荚雄" in md_text and "小巧竞技场 (SmallSquare)" in md_text
+    assert "Deck #2 (小巧竞技场专精)" in md_text
+
+    # CSV has UTF-8 BOM and cumulative rows (4 total matches: 1 prior + 3 session)
+    raw_csv_bytes = paths["latest_csv"].read_bytes()
+    assert raw_csv_bytes.startswith(b"\xef\xbb\xbf")
+    with paths["latest_csv"].open("r", encoding="utf-8-sig") as f:
+        csv_rows = list(csv.DictReader(f))
+    overall_row = next(r for r in csv_rows if r["dimension"] == "overall")
+    assert overall_row["total"] == "4"
+    assert overall_row["wins"] == "1"
+    assert overall_row["losses"] == "2"
+    assert overall_row["draws"] == "1"
+    assert overall_row["win_rate_pct"] == "25.00"
+
+
+def test_winrate_aggregation_filtering_and_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    cat = get_default_stage_catalog()
+    hist_path = tmp_path / "match_history.jsonl"
+
+    sample_records = [
+        MatchStatRecord("2026-11-25T10:00:00", "s1", "WIN", "丹尼", 3, "IShape", "钢骨建筑", "IShape", 1, "通用"),
+        MatchStatRecord("2026-11-25T10:05:00", "s1", "LOSE", "丹尼", 3, "IShape", "钢骨建筑", "IShape", 1, "通用"),
+        MatchStatRecord("2026-11-26T01:00:00", "s2", "WIN", "阿母", 3, "SmallSquare", "小巧竞技场", "SmallSquare", 2, "小图专精"),
+        MatchStatRecord("2026-11-26T01:05:00", "s2", "WIN", "阿母", 3, "SmallSquare", "小巧竞技场", "SmallSquare", 2, "小图专精"),
+        MatchStatRecord("2026-11-26T01:10:00", "s2", "DRAW", "小评审", 2, "WDiamond", "双子岛", "WDiamond", 1, ""),
+    ]
+    for rec in sample_records:
+        append_match_record(hist_path, rec)
+    loaded = load_match_history(hist_path)
+    assert len(loaded) == 5
+
+    # Aggregation math across NPC, Map, Deck, Map x Deck
+    by_npc = {r.key: r for r in aggregate_records(loaded, "npc", catalog=cat)}
+    assert by_npc["丹尼"].total == 2 and by_npc["丹尼"].wins == 1 and by_npc["丹尼"].win_rate == pytest.approx(50.0)
+    assert by_npc["阿母"].total == 2 and by_npc["阿母"].wins == 2 and by_npc["阿母"].win_rate == pytest.approx(100.0)
+    assert by_npc["小评审"].draws == 1 and by_npc["小评审"].win_rate == pytest.approx(0.0)
+
+    by_map = {r.key: r for r in aggregate_records(loaded, "map", catalog=cat)}
+    assert by_map["SmallSquare"].total == 2 and by_map["SmallSquare"].win_rate == pytest.approx(100.0)
+
+    # Deck slot #1 inherits friendly name "通用" even for record 5 with blank deck_name
+    by_deck = {r.key: r for r in aggregate_records(loaded, "deck", catalog=cat)}
+    assert by_deck["slot:1"].total == 3 and by_deck["slot:1"].wins == 1
+    assert by_deck["slot:1"].label == format_deck_label(1, "通用")
+    assert by_deck["slot:2"].total == 2 and by_deck["slot:2"].wins == 2
+
+    # Filtering by map Chinese name, deck slot, level, since, latest-session
+    assert len(filter_records(loaded, map_query="小巧竞技场", catalog=cat)) == 2
+    assert len(filter_records(loaded, deck="1", catalog=cat)) == 3
+    assert len(filter_records(loaded, npc="丹尼", level=3, catalog=cat)) == 2
+    assert len(filter_records(loaded, since="2026-11-26", catalog=cat)) == 3
+
+    # CLI execution: --by npc / --by map / --by deck + exports
+    export_md = tmp_path / "cli_report.md"
+    export_csv = tmp_path / "cli_report.csv"
+    rc = winrate_cli.main(
+        [
+            "--history",
+            str(hist_path),
+            "--by",
+            "deck",
+            "--latest-session",
+            "--sort",
+            "winrate",
+            "--export-md",
+            str(export_md),
+            "--export-csv",
+            str(export_csv),
+        ]
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "按卡组胜率统计" in out
+    assert "Deck #2 (小图专精)" in out
+    assert "100.0%" in out
+    assert export_md.is_file() and export_csv.is_file()
+    md_out = export_md.read_text(encoding="utf-8")
+    assert "本次运行胜率统计" in md_out
+    assert "历史累计胜率统计" in md_out
+
+    # Console report covers all dimensions cleanly
+    full_console = format_console_report(loaded, by="all", catalog=cat)
+    assert "按 NPC 胜率统计" in full_console
+    assert "按地图胜率统计" in full_console
+    assert "按卡组胜率统计" in full_console
+    assert "按地图×卡组胜率统计" in full_console

@@ -34,6 +34,12 @@ from vision.board_detector import BoardDetectionResult, BoardDetector
 from vision.capture_device import list_capture_devices, resolve_capture_source
 from vision.config import MapConfig, create_default_config
 from vision.debug_overlay import render_debug_overlay
+from vision.deck_config import (
+    DEFAULT_DECK_CONFIG_PATH,
+    DeckMapConfig,
+    format_deck_label,
+    parse_map_decks_spec,
+)
 from vision.deck_tracker import MatchDeckTracker
 from vision.hand_detector import HandDetectionResult, HandDetector
 from vision.map_detector import MapAutoDetector, discover_map_configs
@@ -60,6 +66,7 @@ from vision.session_automator import (
     parse_levels,
     parse_npc_spec,
 )
+from vision.stage_catalog import StageCatalog, get_default_stage_catalog
 from vision.transport import (
     FileRecorderSender,
     MultiSender,
@@ -69,6 +76,7 @@ from vision.transport import (
     UdpSender,
 )
 from vision.turn_ocr import TurnOCR
+from vision.winrate_stats import WinRateTracker
 
 
 @dataclass
@@ -337,9 +345,36 @@ def should_session_own_tick(
     return False
 
 
+def resolve_deck_config(
+    args: argparse.Namespace,
+    catalog: Optional[StageCatalog] = None,
+) -> DeckMapConfig:
+    """Resolve --deck-config, --deck, and --map-decks into a merged DeckMapConfig."""
+    cat = catalog if catalog is not None else get_default_stage_catalog()
+    raw_cfg_path = (getattr(args, "deck_config", "") or "").strip()
+    if raw_cfg_path.lower() in ("none", "off", "false"):
+        base_cfg = DeckMapConfig()
+    elif raw_cfg_path:
+        base_cfg = DeckMapConfig.load(raw_cfg_path, catalog=cat)
+    elif DEFAULT_DECK_CONFIG_PATH.is_file():
+        base_cfg = DeckMapConfig.load(DEFAULT_DECK_CONFIG_PATH, catalog=cat)
+    else:
+        base_cfg = DeckMapConfig()
+
+    cli_deck = max(0, min(32, int(getattr(args, "deck", 0) or 0)))
+    raw_map_decks = (getattr(args, "map_decks", "") or "").strip()
+    map_override = parse_map_decks_spec(raw_map_decks, catalog=cat) if raw_map_decks else None
+    return base_cfg.merged_with(
+        default_deck_override=cli_deck,
+        map_decks_override=map_override,
+        catalog=cat,
+    )
+
+
 def build_session_config(
     args: argparse.Namespace,
     npc_library: Optional[NpcTemplateLibrary] = None,
+    stage_catalog: Optional[StageCatalog] = None,
 ) -> SessionConfig:
     """Resolve CLI arguments into a validated SessionConfig."""
     levels = parse_levels(getattr(args, "levels", "") or "")
@@ -366,6 +401,8 @@ def build_session_config(
         else:
             npc_targets = list(single_npc_targets)
 
+    deck_cfg = resolve_deck_config(args, catalog=stage_catalog)
+
     return SessionConfig(
         npc_mode=npc_mode,
         max_battles=max(0, int(getattr(args, "max_battles", 0))),
@@ -376,7 +413,9 @@ def build_session_config(
         levels=levels,
         locked_level_policy=LockedLevelPolicy(getattr(args, "locked_level", "climb")),
         loop_npcs=bool(getattr(args, "loop_npcs", False)),
-        deck_slot=max(0, min(32, int(getattr(args, "deck", 0)))),
+        deck_slot=deck_cfg.default_deck,
+        map_decks=dict(deck_cfg.map_decks),
+        deck_names=dict(deck_cfg.deck_names),
         btn_hold_ms=max(40, int(getattr(args, "hold_ms", 48))),
         btn_release_ms=max(48, int(getattr(args, "release_ms", 56))),
     )
@@ -514,7 +553,27 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--deck",
         type=int,
         default=0,
-        help="Target deck slot 1..32 on deck select screen (0 = keep currently highlighted deck)",
+        help="Target default deck slot 1..32 on deck select screen (0 = keep currently highlighted deck)",
+    )
+    parser.add_argument(
+        "--deck-config",
+        default="",
+        help="Path to per-map deck JSON config (omit to auto-load configs/map_decks.json; 'none' to disable)",
+    )
+    parser.add_argument(
+        "--map-decks",
+        default="",
+        help="Inline per-map deck overrides (e.g. SmallSquare=2,WDiamond=3 or 小巧竞技场=2,双子岛=3)",
+    )
+    parser.add_argument(
+        "--stats-dir",
+        default="",
+        help="Directory to store match_history.jsonl and auto-generated exit win-rate tables (default: debug_output/stats)",
+    )
+    parser.add_argument(
+        "--no-stats",
+        action="store_true",
+        help="Disable persistent match win-rate tracking and auto-generated exit reports",
     )
     parser.add_argument(
         "--no-menu-auto",
@@ -568,15 +627,28 @@ def main(argv: Optional[List[str]] = None) -> int:
             ai_weights = ai_bridge.get_default_weights()
         print(f"Loaded C99 core library: {ai_bridge.lib_path}")
 
+    stage_catalog = get_default_stage_catalog()
+    try:
+        deck_config = resolve_deck_config(args, catalog=stage_catalog)
+    except Exception as exc:
+        print(f"卡组配置加载失败: {exc}", file=sys.stderr)
+        return 1
+
     npc_tmpl_path = (
         Path(args.npc_templates)
         if args.npc_templates
         else (_PC_DIR / "configs" / "npc_templates.json")
     )
     npc_library = NpcTemplateLibrary.load(npc_tmpl_path)
-    menu_detector = MenuDetector(debounce_frames=3, npc_library=npc_library)
+    menu_detector = MenuDetector(
+        debounce_frames=3,
+        npc_library=npc_library,
+        stage_catalog=stage_catalog,
+    )
     if npc_library.entries:
         print(f"[Menu] Loaded {len(npc_library.entries)} NPC name template(s) from {npc_tmpl_path}")
+    if deck_config.default_deck > 0 or deck_config.map_decks:
+        print(f"[DECK] Per-map deck config: {deck_config.describe(stage_catalog)}")
 
     hid_gamepad = None
     hid_adapter = None
@@ -617,7 +689,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             timing=fsm_timing,
         )
         if not args.no_menu_auto:
-            session_cfg = build_session_config(args, npc_library=npc_library)
+            session_cfg = build_session_config(
+                args, npc_library=npc_library, stage_catalog=stage_catalog
+            )
             session_automator = SessionAutomator(
                 session_cfg,
                 push_btn=hid_adapter.push_btn,
@@ -625,6 +699,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 clear_queue=hid_adapter.clear_queue,
                 get_tick_ms=hid_adapter.get_tick_ms,
                 on_log=lambda msg: print(f"[SESSION {datetime.now().strftime('%H:%M:%S')}] {msg}"),
+                stage_catalog=stage_catalog,
             )
             tgt_desc = (
                 ",".join(t.label for t in session_cfg.npc_targets)
@@ -795,6 +870,27 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f"{auto_loss_txt}; unsaved cache auto-clears on next match)"
             )
 
+        stats_root = (
+            Path(args.stats_dir)
+            if args.stats_dir
+            else (_PC_DIR.parent.parent / "debug_output" / "stats")
+        )
+        winrate_tracker: Optional[WinRateTracker] = (
+            None
+            if args.no_stats
+            else WinRateTracker(
+                stats_dir=stats_root,
+                deck_config=deck_config,
+                catalog=stage_catalog,
+                default_deck_slot=deck_config.default_deck,
+            )
+        )
+        if winrate_tracker is not None:
+            print(
+                f"[STATS] Win-rate tracker READY (press [t] to print live table | "
+                f"history={winrate_tracker.history_path})"
+            )
+
         min_period = 1.0 / args.fps_limit if args.fps_limit > 0 else 0.0
         ema_fps = 0.0
         prev_t = time.perf_counter()
@@ -806,6 +902,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         hand_settle_frames = 0
         mulligan_settle_frames = 0
         reject_banner_frames = 0
+        last_active_deck_slot = 0
 
         try:
             while True:
@@ -869,6 +966,29 @@ def main(argv: Optional[List[str]] = None) -> int:
                 sender.send_packet(res.packet)
 
                 cur_phase = res.packet.game_phase
+                map_confirmed = bool(
+                    res.map_switched
+                    or (args.no_auto_map and args.config)
+                    or (
+                        cur_phase == GamePhase.TURN_HAND
+                        and res.packet.special_active == 0
+                        and extractor.map_detector is not None
+                        and extractor.map_detector.last_scores
+                        and extractor.map_detector.last_scores[0].map_name == config.map_name
+                        and extractor.map_detector.last_scores[0].score
+                        >= extractor.map_detector.min_score
+                    )
+                )
+                if (
+                    map_confirmed
+                    and session_automator is not None
+                    and cur_phase in (GamePhase.MULLIGAN, GamePhase.TURN_HAND, GamePhase.TURN_BOARD)
+                ):
+                    st_cfg = stage_catalog.identify_map_config(config)
+                    session_automator.observe_battle_map(
+                        st_cfg.code_name if st_cfg is not None else config.map_name
+                    )
+
                 if cur_phase == GamePhase.TURN_HAND and res.hand_result.latched:
                     hand_settle_frames += 1
                 else:
@@ -978,6 +1098,39 @@ def main(argv: Optional[List[str]] = None) -> int:
                             if auto_fsm.state != CtrlState.IDLE:
                                 auto_fsm.reset()
                             sres = session_automator.step(frame, res.packet, menu_res)
+                            if sres.selected_deck_slot > 0:
+                                if winrate_tracker is not None:
+                                    winrate_tracker.set_deck_context(
+                                        deck_slot=sres.selected_deck_slot
+                                    )
+                                if match_recorder is not None:
+                                    match_recorder.set_match_context(
+                                        deck_slot=sres.selected_deck_slot,
+                                        deck_name=deck_config.get_deck_name(
+                                            sres.selected_deck_slot
+                                        ),
+                                    )
+                                if (
+                                    last_active_deck_slot > 0
+                                    and sres.selected_deck_slot != last_active_deck_slot
+                                ):
+                                    extractor.deck_tracker.reset_session()
+                                last_active_deck_slot = sres.selected_deck_slot
+                            if (
+                                sres.recorded_outcome != MatchOutcome.UNKNOWN
+                                and winrate_tracker is not None
+                            ):
+                                stat_rec = winrate_tracker.record_result(
+                                    sres.recorded_outcome.name
+                                )
+                                if stat_rec is not None:
+                                    print(
+                                        f"[STATS] Recorded #{len(winrate_tracker.session_records)}: "
+                                        f"{stat_rec.outcome} | npc={stat_rec.npc_name or '-'} "
+                                        f"lv={stat_rec.npc_level or '-'} | "
+                                        f"map={stage_catalog.format_stage_label(stat_rec.map_code or stat_rec.raw_map_name)} | "
+                                        f"deck={format_deck_label(stat_rec.deck_slot, stat_rec.deck_name)}"
+                                    )
                             if sres.should_pause:
                                 auto_enabled = False
                                 auto_fsm.reset()
@@ -1083,6 +1236,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                         and menu_res.npc_name
                     ):
                         match_recorder.set_match_context(npc_name=menu_res.npc_name)
+                    elif (
+                        menu_res.screen == MenuScreen.DECK_SELECT
+                        and menu_res.raw_screen == MenuScreen.DECK_SELECT
+                        and menu_res.deck_page in (0, 1)
+                        and 0 <= menu_res.deck_slot <= 15
+                    ):
+                        obs_slot = menu_res.deck_page * 16 + menu_res.deck_slot + 1
+                        match_recorder.set_match_context(
+                            deck_slot=obs_slot,
+                            deck_name=deck_config.get_deck_name(obs_slot),
+                        )
 
                     rec_notice = match_recorder.on_frame(
                         packet=res.packet,
@@ -1111,6 +1275,53 @@ def main(argv: Optional[List[str]] = None) -> int:
                         )
                         if res_notice:
                             print(res_notice)
+
+                if winrate_tracker is not None:
+                    if (
+                        menu_res.screen == MenuScreen.NPC_LIST
+                        and menu_res.raw_screen == MenuScreen.NPC_LIST
+                        and menu_res.npc_name
+                    ):
+                        winrate_tracker.on_npc_list(menu_res.npc_name)
+                    elif (
+                        menu_res.screen == MenuScreen.NPC_LEVEL_SELECT
+                        and menu_res.raw_screen == MenuScreen.NPC_LEVEL_SELECT
+                    ):
+                        winrate_tracker.set_lobby_context(
+                            npc_name=menu_res.npc_name, npc_level=menu_res.npc_level
+                        )
+                    elif (
+                        menu_res.screen == MenuScreen.DECK_SELECT
+                        and menu_res.raw_screen == MenuScreen.DECK_SELECT
+                    ):
+                        if menu_res.deck_map_code:
+                            winrate_tracker.set_lobby_context(map_code=menu_res.deck_map_code)
+                        if menu_res.deck_page in (0, 1) and 0 <= menu_res.deck_slot <= 15:
+                            obs_slot = menu_res.deck_page * 16 + menu_res.deck_slot + 1
+                            winrate_tracker.set_deck_context(deck_slot=obs_slot)
+
+                    winrate_tracker.on_battle_frame(
+                        res.packet,
+                        config,
+                        map_confirmed=map_confirmed,
+                    )
+
+                    if (
+                        menu_res.screen == MenuScreen.RESULT_SCORE
+                        and menu_res.raw_screen == MenuScreen.RESULT_SCORE
+                        and menu_res.result_ready
+                        and menu_res.stable_frames >= 2
+                        and menu_res.match_outcome != MatchOutcome.UNKNOWN
+                    ):
+                        stat_rec = winrate_tracker.record_result(menu_res.match_outcome.name)
+                        if stat_rec is not None:
+                            print(
+                                f"[STATS] Recorded #{len(winrate_tracker.session_records)}: "
+                                f"{stat_rec.outcome} | npc={stat_rec.npc_name or '-'} "
+                                f"lv={stat_rec.npc_level or '-'} | "
+                                f"map={stage_catalog.format_stage_label(stat_rec.map_code or stat_rec.raw_map_name)} | "
+                                f"deck={format_deck_label(stat_rec.deck_slot, stat_rec.deck_name)}"
+                            )
 
                 if show_window:
                     display_frame = vis if (debug_overlay and vis is not None) else frame
@@ -1185,6 +1396,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                             )
                         else:
                             print("[REC] No match recorded yet (still in STANDBY)")
+                    elif key == ord("t") and winrate_tracker is not None:
+                        print("\n" + winrate_tracker.format_session_console_report(by="all"))
                     elif key == ord("p"):
                         snap_dir = _PC_DIR.parent.parent / "debug_output"
                         snap_dir.mkdir(parents=True, exist_ok=True)
@@ -1242,6 +1455,23 @@ def main(argv: Optional[List[str]] = None) -> int:
         except KeyboardInterrupt:
             print("\nInterrupted by user; stopping safely.")
         finally:
+            if winrate_tracker is not None:
+                if winrate_tracker.session_records:
+                    print("\n" + winrate_tracker.format_session_console_report(by="all"))
+                    report_paths = winrate_tracker.generate_exit_reports()
+                    if report_paths is not None:
+                        print(
+                            f"[STATS] 已自动生成胜率表:\n"
+                            f"  - 本次报告 (Markdown): {report_paths['session_md']}\n"
+                            f"  - 最新汇总 (Markdown): {report_paths['latest_md']}\n"
+                            f"  - 累计汇总 (CSV):      {report_paths['latest_csv']}\n"
+                            f"  - 历史记录 (JSONL):    {report_paths['history_jsonl']}"
+                        )
+                else:
+                    print(
+                        "[STATS] 本次运行无完赛对局，未生成新的胜率表"
+                        "（可使用 platform/pc/winrate_stats.py 查看历史统计）。"
+                    )
             if match_recorder is not None:
                 match_recorder.close()
             if auto_fsm is not None:

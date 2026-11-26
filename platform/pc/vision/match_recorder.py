@@ -66,6 +66,8 @@ class MatchAutoRecorder:
         self.match_outcome: str = "UNKNOWN"
         self.npc_name: str = ""
         self.npc_level: int = 0
+        self.deck_slot: int = 0
+        self.deck_name: str = ""
         self.packets_recorded: int = 0
         self.keyframes_recorded: int = 0
         self.matches_cleared: int = 0
@@ -75,6 +77,8 @@ class MatchAutoRecorder:
         # Pre-match lobby context (applied when the next match starts)
         self._pending_npc_name: str = ""
         self._pending_npc_level: int = 0
+        self._pending_deck_slot: int = 0
+        self._pending_deck_name: str = ""
 
         # Match boundary detection state
         self._saw_active_play: bool = False
@@ -173,12 +177,27 @@ class MatchAutoRecorder:
     # Match Lifecycle & Rollover Logic
     # ------------------------------------------------------------------
 
-    def set_match_context(self, npc_name: str = "", npc_level: int = 0) -> None:
-        """Update known opponent NPC name / difficulty level observed on Dojo menus."""
+    def set_match_context(
+        self,
+        npc_name: str = "",
+        npc_level: int = 0,
+        deck_slot: int = 0,
+        deck_name: str = "",
+    ) -> None:
+        """Update known opponent NPC name / difficulty level / deck observed on Dojo menus."""
         if npc_name:
             self._pending_npc_name = str(npc_name)
         if npc_level in (1, 2, 3):
             self._pending_npc_level = int(npc_level)
+        if deck_slot > 0:
+            prev_slot = self._pending_deck_slot
+            self._pending_deck_slot = int(deck_slot)
+            if deck_name:
+                self._pending_deck_name = str(deck_name)
+            elif prev_slot != self._pending_deck_slot:
+                self._pending_deck_name = ""
+        elif deck_name:
+            self._pending_deck_name = str(deck_name)
 
     def _begin_new_match(self, map_name: str, now: float) -> None:
         self.state = RecorderState.RECORDING
@@ -190,6 +209,8 @@ class MatchAutoRecorder:
         self.match_outcome = "UNKNOWN"
         self.npc_name = self._pending_npc_name
         self.npc_level = self._pending_npc_level
+        self.deck_slot = self._pending_deck_slot
+        self.deck_name = self._pending_deck_name
         self.packets_recorded = 0
         self.keyframes_recorded = 0
 
@@ -208,6 +229,8 @@ class MatchAutoRecorder:
 
         self._enqueue_reliable("START_CACHE", None)
         ctx = f" npc={self.npc_name} lv={self.npc_level}" if self.npc_name or self.npc_level else ""
+        if self.deck_slot > 0:
+            ctx += f" deck={self.deck_slot}"
         self.log_event(f"MATCH_START map={map_name}{ctx}")
 
     def _finish_previous_match_before_rollover(self) -> Optional[Path]:
@@ -418,6 +441,8 @@ class MatchAutoRecorder:
             self._result_recorded_this_match = True
             self.match_outcome = norm
             ctx = f" npc={self.npc_name} lv={self.npc_level}" if self.npc_name or self.npc_level else ""
+            if self.deck_slot > 0:
+                ctx += f" deck={self.deck_slot}"
             self.log_event(f"MATCH_RESULT outcome={norm}{ctx}")
             if raw_frame is not None and self._q.qsize() < int(self._q.maxsize * 0.90):
                 self._enqueue_reliable(
@@ -457,6 +482,8 @@ class MatchAutoRecorder:
             "save_reason": self.save_reason or "manual",
             "npc_name": self.npc_name,
             "npc_level": self.npc_level,
+            "deck_slot": self.deck_slot,
+            "deck_name": self.deck_name,
             "min_turn_seen": None if self._min_turn_seen == 99 else self._min_turn_seen,
             "packets_recorded": self.packets_recorded,
             "keyframes_recorded": self.keyframes_recorded,
