@@ -288,12 +288,12 @@ class NpcTemplateLibrary:
         return self._match_mask(sample, min_score=min_score, min_margin=0.03)
 
     def match_from_level_select(
-        self, frame_bgr: np.ndarray, min_score: float = 0.52
+        self, frame_bgr: np.ndarray, min_score: float = 0.76
     ) -> Tuple[str, float]:
         if not self.entries:
             return "", 0.0
         sample = extract_npc_name_mask(frame_bgr, self.LEVEL_HEADER_BOX, self.LEVEL_HEADER_ROT)
-        return self._match_mask(sample, min_score=min_score, min_margin=0.06)
+        return self._match_mask(sample, min_score=min_score, min_margin=0.08)
 
     def _match_mask(
         self, sample: np.ndarray, min_score: float, min_margin: float
@@ -743,9 +743,9 @@ class MenuDetector:
         else:
             deck_page = -1
 
-        # Detect neon-lime squid cursor along the 2 columns (x=360..815, y=240..990)
+        # Detect neon-lime squid cursor along the 2 columns (x=360..815, y=240..1015)
         f1080 = _ensure_1080(frame_bgr)
-        sq_crop = f1080[240:990, 360:815]
+        sq_crop = f1080[240:1015, 360:815]
         sq_hsv = cv2.cvtColor(sq_crop, cv2.COLOR_BGR2HSV)
         sq_mask = (
             (sq_hsv[:, :, 0] >= 24)

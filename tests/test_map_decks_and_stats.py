@@ -50,7 +50,11 @@ from vision.winrate_stats import (
     load_match_history,
     render_markdown_report,
 )
-from vision_extractor import build_session_config, resolve_deck_config
+from vision_extractor import (
+    DeckSelectContextTracker,
+    build_session_config,
+    resolve_deck_config,
+)
 import winrate_stats as winrate_cli
 
 
@@ -721,3 +725,138 @@ def test_winrate_aggregation_filtering_and_cli(tmp_path: Path, capsys: pytest.Ca
     assert "按地图胜率统计" in full_console
     assert "按卡组胜率统计" in full_console
     assert "按地图×卡组胜率统计" in full_console
+
+
+# ---------------------------------------------------------------------------
+# 5. Real-Machine Bug Regressions (Minimap Priority, Post-A Bounce, NPC Guard, CenterHole)
+# ---------------------------------------------------------------------------
+
+
+def test_real_machine_regressions_minimap_priority_bounce_and_npc_guard(
+    tmp_path: Path,
+) -> None:
+    cat = get_default_stage_catalog()
+
+    # Regression 1: Live DECK_SELECT minimap (WDiamond -> slot 4) MUST beat false/stale NPC ('竹英雄' -> SmallSquare -> slot 7)
+    cfg = SessionConfig(
+        npc_mode=NpcMode.AUTO_SWITCH,
+        levels=[3],
+        battles_per_stage=1,
+        deck_slot=2,
+        map_decks={"WDiamond": 4, "SmallSquare": 7, "Cross": 6},
+    )
+    h = _DeckSessionHarness(cfg)
+    # Simulate entering an opponent whose NPC header false-matched '竹英雄'
+    h.tick(
+        MenuDetectionResult(
+            screen=MenuScreen.NPC_LEVEL_SELECT,
+            raw_screen=MenuScreen.NPC_LEVEL_SELECT,
+            stable_frames=4,
+            npc_level=3,
+            max_unlocked_level=3,
+            level_focus="start_btn",
+            npc_name="竹英雄",
+        )
+    )
+    assert h.auto._npc_from_dojo_fresh is True
+    assert h.auto._current_npc_name == "竹英雄"
+
+    # DECK_SELECT shows live WDiamond minimap -> MUST select slot 4 (NOT slot 7!)
+    sel_slot, sel_map = _drive_deck_select(
+        h, init_page=0, init_slot=0, deck_map_code="WDiamond"
+    )
+    assert sel_slot == 4
+    assert sel_map == "WDiamond"
+
+    # Regression 2: Post-A squid bounce lock + 3-frame manual debounce
+    ctx_trk = DeckSelectContextTracker(debounce_frames=3)
+    # 2 frames at slot 1 -> not emitted yet; 3rd frame emits 1 (1-based)
+    for expected in (None, None, 1):
+        obs = ctx_trk.update_menu(
+            MenuDetectionResult(
+                screen=MenuScreen.DECK_SELECT,
+                raw_screen=MenuScreen.DECK_SELECT,
+                deck_page=0,
+                deck_slot=0,
+            )
+        )
+        assert obs == expected
+
+    # SessionAutomator confirms slot 4 -> subsequent bounce frames showing slot 3 (0-based 2) MUST be ignored!
+    ctx_trk.confirm(4)
+    for _ in range(4):
+        assert (
+            ctx_trk.update_menu(
+                MenuDetectionResult(
+                    screen=MenuScreen.DECK_SELECT,
+                    raw_screen=MenuScreen.DECK_SELECT,
+                    deck_page=0,
+                    deck_slot=2,
+                )
+            )
+            is None
+        )
+    # Leaving DECK_SELECT unlocks for the next match
+    assert ctx_trk.update_menu(MenuDetectionResult(screen=MenuScreen.NONE)) is None
+    assert ctx_trk.deck_confirmed_this_select is False
+
+    # Regression 3: WinRateTracker clears stale NPC on empty NPC_LIST, rejects contradictory NPC,
+    # and auto-infers unique-NPC stages (e.g. IShape -> 丹尼) while leaving multi-NPC stages blank
+    tracker = WinRateTracker(
+        stats_dir=tmp_path / "stats",
+        deck_config=DeckMapConfig(default_deck=2, map_decks={"WDiamond": 4}),
+        catalog=cat,
+        session_id="20261126_095000",
+        default_deck_slot=2,
+    )
+    tracker.on_npc_list("花笠")
+    tracker.set_lobby_context(npc_name="花笠", npc_level=3)
+    # Moving to an unregistered NPC clears previous stale NPC & level
+    tracker.on_npc_list("")
+    assert tracker._pending_npc_name == ""
+    assert tracker._pending_npc_level == 0
+
+    # Even if a contradictory NPC name ('竹荚雄') leaked in before WDiamond battle, record_result clears it!
+    tracker.set_lobby_context(npc_name="竹荚雄", npc_level=3, map_code="WDiamond")
+    tracker.set_deck_context(deck_slot=4)
+    wd_cfg = MapConfig.load(_PC_DIR / "configs" / "map_config_auto_25x17_249c_0fdb02.json")
+    tracker.on_battle_frame(
+        TableturfStatePacket(game_phase=GamePhase.TURN_HAND, turn_left=12),
+        wd_cfg,
+        map_confirmed=True,
+    )
+    rec_wd = tracker.record_result("WIN")
+    assert rec_wd is not None
+    assert rec_wd.map_code == "WDiamond"
+    assert rec_wd.npc_name == ""  # WDiamond has 2 NPCs and '竹荚雄' contradicted it -> cleared!
+    assert rec_wd.deck_slot == 4
+
+    # Unique-NPC stage IShape with empty npc_name auto-infers '丹尼'
+    tracker.on_npc_list("")
+    tracker.set_deck_context(deck_slot=2)
+    ishape_cfg = MapConfig.load(_PC_DIR / "configs" / "map_config_auto_18x17_246c_fe56a7.json")
+    tracker.on_battle_frame(
+        TableturfStatePacket(game_phase=GamePhase.TURN_HAND, turn_left=12),
+        ishape_cfg,
+        map_confirmed=True,
+    )
+    rec_is = tracker.record_result("WIN")
+    assert rec_is is not None
+    assert rec_is.map_code == "IShape"
+    assert rec_is.npc_name == "丹尼"
+
+    # Regression 4: CenterHole with 2px white inner-hole border + Gaussian blur still separates from Square/SmallSquare
+    center_hole = cat.resolve_stage_name("CenterHole")
+    assert center_hole is not None
+    ch_frame = _make_deck_select_with_minimap(center_hole, deck_page=0, deck_slot=2)
+    # Add realistic 2px light-gray border inside the 4x4 center hole and apply capture blur
+    ch_roi = ch_frame[750:1030, 52:256].copy()
+    cv2.rectangle(ch_roi, (92, 128), (128, 164), (195, 195, 195), 2)
+    ch_frame[750:1030, 52:256] = cv2.GaussianBlur(ch_roi, (3, 3), 0.8)
+    hit_ch, sc_ch = cat.identify_deck_select_minimap(ch_frame)
+    assert hit_ch is not None and hit_ch.code_name == "CenterHole", f"got {hit_ch} ({sc_ch:.3f})"
+
+    snap_deck = _ROOT / "debug_output" / "snap_20261120_001623_raw.png"
+    if snap_deck.is_file():
+        hit_rect, sc_rect = cat.identify_deck_select_minimap(cv2.imread(str(snap_deck)))
+        assert hit_rect is not None and hit_rect.code_name == "Rectangle" and sc_rect >= 0.85

@@ -267,6 +267,16 @@ class StageCatalog:
         idx = max(0, min(len(npc.maps) - 1, idx))
         return self.resolve_stage_name(npc.maps[idx])
 
+    def unique_npc_for_stage(self, map_code_or_name: str) -> Optional[str]:
+        """If exactly one official NPC plays on this stage, return their Chinese name."""
+        st = self.resolve_stage_name(map_code_or_name)
+        if st is None:
+            return None
+        matches = [npc for npc in self._npcs if st.code_name in npc.maps]
+        if len(matches) == 1 and matches[0].name_zh:
+            return matches[0].name_zh
+        return None
+
     def identify_deck_select_minimap(
         self,
         frame_bgr: np.ndarray,
@@ -292,7 +302,7 @@ class StageCatalog:
         check_zone = np.zeros(roi.shape[:2], dtype=bool)
         check_zone[:55, :65] = True
 
-        is_neutral = hsv[:, :, 1] < 65
+        is_neutral = (hsv[:, :, 1] < 65) | (hsv[:, :, 2] < 48)
         is_cyan = (
             (hsv[:, :, 0] >= 75)
             & (hsv[:, :, 0] <= 122)
@@ -348,6 +358,11 @@ class StageCatalog:
         obs_sp = cyan_mask | oran_mask
         obs_sp_cnt = int(np.count_nonzero(obs_sp))
         obs_sp_frac = float(obs_sp_cnt) / float(max(1, bh * bw))
+        obs_wall = ~crop_mask
+        obs_wall_cnt = int(np.count_nonzero(obs_wall))
+        inner_hole_frac = (
+            float(np.mean(obs_wall[3:-3, 3:-3])) if (bh > 10 and bw > 10) else 0.0
+        )
         ar_obs = bh / max(1.0, float(bw))
 
         raw_cands: List[Tuple[StageInfo, float, float, float]] = []
@@ -364,6 +379,25 @@ class StageCatalog:
                 if union == 0:
                     continue
                 iou = int(np.count_nonzero(rz & crop_mask)) / float(union)
+
+                # Explicit interior wall/hole consistency (strongly separates CenterHole vs Square)
+                exp_wall = ~rz
+                exp_wall_cnt = int(np.count_nonzero(exp_wall))
+                if exp_wall_cnt >= int(0.01 * bh * bw):
+                    obs_wall_in_exp = int(np.count_nonzero(obs_wall & exp_wall))
+                    wall_recall = min(1.0, (obs_wall_in_exp / float(exp_wall_cnt)) / 0.45)
+                    wall_prec = (
+                        (obs_wall_in_exp / float(obs_wall_cnt))
+                        if obs_wall_cnt > int(0.015 * bh * bw)
+                        else 1.0
+                    )
+                    hole_score = 0.6 * wall_recall + 0.4 * wall_prec
+                else:
+                    hole_score = (
+                        1.0
+                        if inner_hole_frac < 0.01
+                        else max(0.0, 1.0 - inner_hole_frac / 0.035)
+                    )
 
                 rz_a = cv2.resize(ma_u8, (bw, bh), interpolation=cv2.INTER_NEAREST) > 0
                 rz_b = cv2.resize(mb_u8, (bw, bh), interpolation=cv2.INTER_NEAREST) > 0
@@ -424,12 +458,13 @@ class StageCatalog:
                 ghit = float(np.mean(hit_list)) if hit_list else 0.0
 
                 base = (
-                    0.34 * iou
-                    + 0.24 * ar_sim
-                    + 0.16 * sp_hit
-                    + 0.10 * sp_ratio
+                    0.30 * iou
+                    + 0.22 * ar_sim
+                    + 0.14 * sp_hit
+                    + 0.08 * sp_ratio
+                    + 0.12 * hole_score
                 )
-                sel_key = base + 0.005 * gc + 0.08 * ghit
+                sel_key = base + 0.005 * gc + 0.07 * ghit
                 if sel_key > best_key:
                     best_key = sel_key
                     best_tuple = (base, gc, ghit)
@@ -443,7 +478,7 @@ class StageCatalog:
         scored: List[Tuple[float, StageInfo]] = []
         for st, base, gc, ghit in raw_cands:
             grid_score = 0.5 * float(np.clip(gc / max_gc, 0.0, 1.0)) + 0.5 * ghit
-            scored.append((base + 0.16 * grid_score, st))
+            scored.append((base + 0.14 * grid_score, st))
 
         scored.sort(key=lambda item: item[0], reverse=True)
         best_score, best_stage = scored[0]

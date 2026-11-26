@@ -685,9 +685,12 @@ class WinRateTracker:
         self._cur_map_config: Optional[MapConfig] = None
 
     def on_npc_list(self, npc_name: str) -> None:
-        """Update pending NPC from NPC_LIST; clear level/map when cursor moves to a new NPC."""
+        """Update pending NPC from NPC_LIST; clear stale NPC/level/map when cursor moves."""
         norm = self.catalog.normalize_npc_name(npc_name)
         if not norm:
+            self._pending_npc_name = ""
+            self._pending_npc_level = 0
+            self._pending_lobby_map_code = ""
             return
         if norm != self._pending_npc_name:
             self._pending_npc_name = norm
@@ -864,7 +867,19 @@ class WinRateTracker:
         if not self._cur_lobby_map_code and self._pending_lobby_map_code:
             self._cur_lobby_map_code = self._pending_lobby_map_code
 
+        has_verified_map = bool(self._cur_confirmed_map_code or self._cur_lobby_map_code)
         map_code, map_name_zh, raw_map_name = self._resolve_final_map()
+        if has_verified_map and map_code:
+            if npc_name:
+                npc_st = self.catalog.resolve_npc_stage(npc_name, npc_level)
+                if npc_st is not None and npc_st.code_name != map_code:
+                    if self.catalog.normalize_npc_name(self._pending_npc_name) == npc_name:
+                        self._pending_npc_name = ""
+                    npc_name = ""
+            if not npc_name:
+                unique_npc = self.catalog.unique_npc_for_stage(map_code)
+                if unique_npc is not None:
+                    npc_name = unique_npc
 
         deck_slot = self._cur_deck_slot or self._pending_deck_slot or self.default_deck_slot
         deck_name = self._cur_deck_name or self._pending_deck_name

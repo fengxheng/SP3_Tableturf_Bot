@@ -1118,13 +1118,13 @@ class SessionAutomator:
         return SessionStepResult()
 
     def _resolve_deck_select_map(self, menu_res: MenuDetectionResult) -> str:
-        """Resolve stage code on DECK_SELECT: Dojo NPC > live minimap > NPC > battle map."""
+        """Resolve stage code on DECK_SELECT: live minimap > Dojo NPC > battle map."""
+        if menu_res.deck_map_code:
+            return menu_res.deck_map_code
         if self._npc_from_dojo_fresh and self._current_npc_name:
             st = self._stage_catalog.resolve_npc_stage(self._current_npc_name)
             if st is not None:
                 return st.code_name
-        if menu_res.deck_map_code:
-            return menu_res.deck_map_code
         if self._current_npc_name:
             st = self._stage_catalog.resolve_npc_stage(self._current_npc_name)
             if st is not None:

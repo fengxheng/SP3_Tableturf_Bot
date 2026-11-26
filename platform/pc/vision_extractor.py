@@ -47,6 +47,7 @@ from vision.match_recorder import MatchAutoRecorder
 from vision.menu_detector import (
     DOJO_LOBBY_SCREENS,
     MatchOutcome,
+    MenuDetectionResult,
     MenuDetector,
     MenuScreen,
     NpcTemplateLibrary,
@@ -77,6 +78,50 @@ from vision.transport import (
 )
 from vision.turn_ocr import TurnOCR
 from vision.winrate_stats import WinRateTracker
+
+
+@dataclass
+class DeckSelectContextTracker:
+    """Debounces observed DECK_SELECT cursor slots and locks post-A confirmation against bounce."""
+
+    deck_confirmed_this_select: bool = False
+    obs_deck_cand: int = 0
+    obs_deck_streak: int = 0
+    debounce_frames: int = 3
+
+    def update_menu(self, menu_res: MenuDetectionResult) -> Optional[int]:
+        if menu_res.screen != MenuScreen.DECK_SELECT:
+            self.deck_confirmed_this_select = False
+            self.obs_deck_cand = 0
+            self.obs_deck_streak = 0
+            return None
+        if (
+            menu_res.raw_screen == MenuScreen.DECK_SELECT
+            and menu_res.deck_page in (0, 1)
+            and 0 <= menu_res.deck_slot <= 15
+        ):
+            raw_obs_slot = menu_res.deck_page * 16 + menu_res.deck_slot + 1
+            if raw_obs_slot == self.obs_deck_cand:
+                self.obs_deck_streak += 1
+            else:
+                self.obs_deck_cand = raw_obs_slot
+                self.obs_deck_streak = 1
+        else:
+            self.obs_deck_cand = 0
+            self.obs_deck_streak = 0
+            return None
+
+        if (
+            not self.deck_confirmed_this_select
+            and self.obs_deck_cand > 0
+            and self.obs_deck_streak >= self.debounce_frames
+        ):
+            return self.obs_deck_cand
+        return None
+
+    def confirm(self, selected_slot: int) -> None:
+        if selected_slot > 0:
+            self.deck_confirmed_this_select = True
 
 
 @dataclass
@@ -903,6 +948,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         mulligan_settle_frames = 0
         reject_banner_frames = 0
         last_active_deck_slot = 0
+        deck_ctx_tracker = DeckSelectContextTracker()
 
         try:
             while True:
@@ -954,6 +1000,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 menu_res = menu_detector.update(
                     frame, battle_phase=res.packet.game_phase, turn_left=res.packet.turn_left
                 )
+                debounced_obs_deck_slot = deck_ctx_tracker.update_menu(menu_res)
                 # Top-right Dojo rank bar NEVER exists inside a match; suppress false TURN_HAND
                 # readings on NPC_LIST / staff dialog so AI, FSM, and MatchAutoRecorder stay clean.
                 if (
@@ -1099,6 +1146,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                                 auto_fsm.reset()
                             sres = session_automator.step(frame, res.packet, menu_res)
                             if sres.selected_deck_slot > 0:
+                                deck_ctx_tracker.confirm(sres.selected_deck_slot)
+                                debounced_obs_deck_slot = None
                                 if winrate_tracker is not None:
                                     winrate_tracker.set_deck_context(
                                         deck_slot=sres.selected_deck_slot
@@ -1233,19 +1282,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                     elif (
                         menu_res.screen == MenuScreen.NPC_LIST
                         and menu_res.raw_screen == MenuScreen.NPC_LIST
-                        and menu_res.npc_name
+                        and menu_res.stable_frames >= 4
                     ):
-                        match_recorder.set_match_context(npc_name=menu_res.npc_name)
-                    elif (
-                        menu_res.screen == MenuScreen.DECK_SELECT
-                        and menu_res.raw_screen == MenuScreen.DECK_SELECT
-                        and menu_res.deck_page in (0, 1)
-                        and 0 <= menu_res.deck_slot <= 15
-                    ):
-                        obs_slot = menu_res.deck_page * 16 + menu_res.deck_slot + 1
                         match_recorder.set_match_context(
-                            deck_slot=obs_slot,
-                            deck_name=deck_config.get_deck_name(obs_slot),
+                            npc_name=menu_res.npc_name,
+                            clear_npc=(not menu_res.npc_name),
+                        )
+                    elif debounced_obs_deck_slot is not None:
+                        match_recorder.set_match_context(
+                            deck_slot=debounced_obs_deck_slot,
+                            deck_name=deck_config.get_deck_name(debounced_obs_deck_slot),
                         )
 
                     rec_notice = match_recorder.on_frame(
@@ -1280,7 +1326,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     if (
                         menu_res.screen == MenuScreen.NPC_LIST
                         and menu_res.raw_screen == MenuScreen.NPC_LIST
-                        and menu_res.npc_name
+                        and menu_res.stable_frames >= 4
                     ):
                         winrate_tracker.on_npc_list(menu_res.npc_name)
                     elif (
@@ -1296,9 +1342,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     ):
                         if menu_res.deck_map_code:
                             winrate_tracker.set_lobby_context(map_code=menu_res.deck_map_code)
-                        if menu_res.deck_page in (0, 1) and 0 <= menu_res.deck_slot <= 15:
-                            obs_slot = menu_res.deck_page * 16 + menu_res.deck_slot + 1
-                            winrate_tracker.set_deck_context(deck_slot=obs_slot)
+                        if debounced_obs_deck_slot is not None:
+                            winrate_tracker.set_deck_context(deck_slot=debounced_obs_deck_slot)
 
                     winrate_tracker.on_battle_frame(
                         res.packet,

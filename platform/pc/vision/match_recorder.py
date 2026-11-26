@@ -183,10 +183,14 @@ class MatchAutoRecorder:
         npc_level: int = 0,
         deck_slot: int = 0,
         deck_name: str = "",
+        clear_npc: bool = False,
     ) -> None:
         """Update known opponent NPC name / difficulty level / deck observed on Dojo menus."""
         if npc_name:
             self._pending_npc_name = str(npc_name)
+        elif clear_npc:
+            self._pending_npc_name = ""
+            self._pending_npc_level = 0
         if npc_level in (1, 2, 3):
             self._pending_npc_level = int(npc_level)
         if deck_slot > 0:
