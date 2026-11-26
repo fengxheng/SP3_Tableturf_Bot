@@ -26,6 +26,7 @@ from vision.deck_config import (
     format_deck_label,
     parse_map_decks_spec,
 )
+from vision.match_recorder import MatchAutoRecorder
 from vision.menu_detector import (
     MatchOutcome,
     MenuDetectionResult,
@@ -33,6 +34,7 @@ from vision.menu_detector import (
     MenuScreen,
     NpcTemplateLibrary,
 )
+from vision.result_npc_recognizer import ResultNpcRecognizer
 from vision.session_automator import (
     NpcMode,
     NpcTarget,
@@ -860,3 +862,256 @@ def test_real_machine_regressions_minimap_priority_bounce_and_npc_guard(
     if snap_deck.is_file():
         hit_rect, sc_rect = cat.identify_deck_select_minimap(cv2.imread(str(snap_deck)))
         assert hit_rect is not None and hit_rect.code_name == "Rectangle" and sc_rect >= 0.85
+
+
+# ---------------------------------------------------------------------------
+# 6. Unknown-NPC Fixes: Phantom _in_match Guard & RESULT_SCORE Recognition
+# ---------------------------------------------------------------------------
+
+
+def _make_synthetic_result_nameplate_frame(rec: ResultNpcRecognizer, name: str) -> np.ndarray:
+    """Build a synthetic 1080p RESULT_SCORE banner containing the white opponent nameplate."""
+    frame = np.full((1080, 1920, 3), (30, 32, 36), dtype=np.uint8)
+    # Gray top-left opponent banner (x=98..656, y=205..280)
+    cv2.rectangle(frame, (98, 205), (656, 280), (92, 92, 92), -1)
+
+    char_w, char_h, gap = 42, 42, 5
+    total_w = len(name) * char_w + max(0, len(name) - 1) * gap
+    x0 = 378 - total_w // 2
+    y0 = 226
+    for i, ch in enumerate(name):
+        g = rec.glyphs[ch]
+        rs = cv2.resize(g, (char_w, char_h), interpolation=cv2.INTER_AREA)
+        cx = x0 + i * (char_w + gap)
+        roi = frame[y0 : y0 + char_h, cx : cx + char_w]
+        roi[rs > 110] = (245, 245, 245)
+    frame[205:280, 98:560] = cv2.GaussianBlur(frame[205:280, 98:560], (3, 3), 0.7)
+    return frame
+
+
+def test_stage_catalog_employee_alias_and_all_30_npcs() -> None:
+    cat = get_default_stage_catalog()
+
+    # Mother appears as '员工' in Simplified Chinese Dojo & RESULT_SCORE, while '阿母' stays intact
+    assert cat.normalize_npc_name("阿母") == "阿母"
+    assert cat.normalize_npc_name("员工") == "员工"
+    assert cat.resolve_npc_stage("员工", 3).code_name == "SmallSquare"
+    assert cat.resolve_npc_stage("阿母", 3).code_name == "SmallSquare"
+    assert cat.stage_npc_names("SmallSquare") == ["员工", "竹荚雄"]
+
+    all_disp = cat.all_npc_display_names()
+    assert len(all_disp) == 30
+    assert "员工" in all_disp
+    assert "阿母" not in all_disp
+    for name in all_disp:
+        assert cat.resolve_npc_stage(name, 3) is not None, f"Failed stage lookup for {name}"
+
+
+def test_winrate_tracker_phantom_in_match_and_result_npc_attribution(tmp_path: Path) -> None:
+    cat = get_default_stage_catalog()
+    deck_cfg = DeckMapConfig(default_deck=2, map_decks={"SmallSquare": 7})
+    tracker = WinRateTracker(
+        stats_dir=tmp_path / "stats",
+        deck_config=deck_cfg,
+        catalog=cat,
+        session_id="20261126_173000",
+        default_deck_slot=2,
+    )
+
+    rect_cfg = MapConfig.load(_PC_DIR / "configs" / "map_config_main_street.json")
+    zigzag_cfg = MapConfig.load(_PC_DIR / "configs" / "map_config_thunder_point.json")
+    small_cfg = MapConfig.load(_PC_DIR / "configs" / "map_config_auto_10x10_100c_72d1c2.json")
+    square_cfg = create_default_config("default")
+
+    # 1. Phantom _in_match regression:
+    #    Match #1 on 新手水母 finishes; before visiting the next opponent, a transient
+    #    1-frame false MULLIGAN leaks while _pending_npc_name still says '新手水母'.
+    #    Then on_npc_list('独当一面水母') -> set_lobby_context -> set_deck_context -> battle
+    #    MUST clear phantom _in_match so Match #1 with 独当一面水母 keeps its real name!
+    tracker.on_npc_list("新手水母")
+    tracker.set_lobby_context(npc_name="新手水母", npc_level=3)
+    tracker.set_deck_context(deck_slot=2)
+    tracker.on_battle_frame(
+        TableturfStatePacket(game_phase=GamePhase.TURN_HAND, turn_left=12),
+        rect_cfg,
+        map_confirmed=True,
+        now=10.0,
+    )
+    r_prev = tracker.record_result("WIN", now=50.0)
+    assert r_prev is not None and r_prev.npc_name == "新手水母"
+
+    # Transient false battle frame during exit fade before NPC_LIST!
+    tracker.on_battle_frame(
+        TableturfStatePacket(game_phase=GamePhase.MULLIGAN, turn_left=12),
+        rect_cfg,
+        map_confirmed=False,
+        now=55.0,
+    )
+    assert tracker._in_match is True and tracker._cur_npc_name == "新手水母"
+
+    # Out-of-battle lobby transitions MUST reset phantom _in_match
+    tracker.on_npc_list("独当一面水母")
+    assert tracker._in_match is False
+    tracker.set_lobby_context(npc_name="独当一面水母", npc_level=3)
+    tracker.set_deck_context(deck_slot=2)
+    tracker.on_battle_frame(
+        TableturfStatePacket(game_phase=GamePhase.MULLIGAN, turn_left=12),
+        zigzag_cfg,
+        map_confirmed=False,
+        now=60.0,
+    )
+    tracker.on_battle_frame(
+        TableturfStatePacket(game_phase=GamePhase.TURN_HAND, turn_left=12),
+        zigzag_cfg,
+        map_confirmed=True,
+        now=65.0,
+    )
+    r_next = tracker.record_result("WIN", now=100.0)
+    assert r_next is not None
+    assert r_next.npc_name == "独当一面水母"
+    assert r_next.npc_level == 3
+    assert r_next.map_code == "Zigzag"
+
+    # 2. Unregistered NPC ('员工' not in npc_templates.json) attributed via RESULT_SCORE nameplate
+    tracker.on_npc_list("")
+    tracker.set_lobby_context(npc_name="", npc_level=3, map_code="SmallSquare")
+    tracker.set_deck_context(deck_slot=7)
+    tracker.on_battle_frame(
+        TableturfStatePacket(game_phase=GamePhase.TURN_HAND, turn_left=12),
+        small_cfg,
+        map_confirmed=True,
+        now=120.0,
+    )
+    r_emp = tracker.record_result("LOSE", now=160.0, result_npc_name="员工")
+    assert r_emp is not None
+    assert r_emp.npc_name == "员工"
+    assert r_emp.map_code == "SmallSquare"
+    assert r_emp.deck_slot == 7
+
+    # 3. Contradictory result_npc_name against verified map is rejected cleanly
+    tracker.on_npc_list("")
+    tracker.set_deck_context(deck_slot=7)
+    tracker.on_battle_frame(
+        TableturfStatePacket(game_phase=GamePhase.TURN_HAND, turn_left=12),
+        small_cfg,
+        map_confirmed=True,
+        now=170.0,
+    )
+    r_bad = tracker.record_result("LOSE", now=200.0, result_npc_name="花笠")
+    assert r_bad is not None
+    assert r_bad.map_code == "SmallSquare"
+    assert r_bad.npc_name == ""
+
+    # 4. Mid-battle start with unconfirmed default map infers both NPC & canonical stage
+    tracker.on_battle_frame(
+        TableturfStatePacket(game_phase=GamePhase.TURN_HAND, turn_left=10),
+        square_cfg,
+        map_confirmed=False,
+        now=210.0,
+    )
+    r_mid = tracker.record_result("WIN", now=250.0, result_npc_name="椰子蟹先生")
+    assert r_mid is not None
+    assert r_mid.npc_name == "椰子蟹先生"
+    assert r_mid.map_code == "Square"
+    assert r_mid.map_name_zh == "正方广场"
+
+    # 5. MatchAutoRecorder phantom pre-play sync + RESULT_SCORE npc_name enrichment in meta.json
+    rec_root = tmp_path / "matches"
+    with MatchAutoRecorder(save_root=rec_root, cache_dir=tmp_path / "rec_cache") as rec:
+        # Phantom MULLIGAN before DECK_SELECT updates npc/deck metadata
+        rec.set_match_context(npc_name="新手水母", npc_level=3, deck_slot=2)
+        rec.on_frame(
+            TableturfStatePacket(game_phase=GamePhase.MULLIGAN, turn_left=12),
+            map_name="SmallSquare",
+            now=1.0,
+        )
+        assert rec.npc_name == "新手水母"
+        rec.set_match_context(clear_npc=True, deck_slot=7, deck_name="小图")
+        assert rec.npc_name == "" and rec.deck_slot == 7
+
+        rec.on_frame(
+            TableturfStatePacket(game_phase=GamePhase.TURN_HAND, turn_left=12),
+            map_name="SmallSquare",
+            now=2.0,
+        )
+        rec.on_match_result("WIN", result_ready=True, npc_name="员工")
+        saved_dir = rec.save_current_match(reason="manual")
+        assert saved_dir is not None
+        meta = json.loads((saved_dir / "meta.json").read_text(encoding="utf-8"))
+        assert meta["npc_name"] == "员工"
+        assert meta["deck_slot"] == 7
+
+
+def test_result_npc_recognizer_synthetic_and_real_captures() -> None:
+    cat = get_default_stage_catalog()
+    rec = ResultNpcRecognizer.load(catalog=cat)
+    assert len(rec.glyphs) == 54
+
+    # 1. Synthetic 1080p RESULT_SCORE nameplates (CI-safe without debug_output captures)
+    synthetic_cases = [
+        ("员工", "SmallSquare"),
+        ("竹荚雄", "SmallSquare"),
+        ("独当一面水母", "Zigzag"),
+        ("鬼福", "Zigzag"),
+        ("模仿水母", "Rectangle"),
+        ("椰子蟹先生", "Square"),
+        ("小拟", "Square"),
+        ("脉子", "CenterHole"),
+        ("刺冠", "CenterHole"),
+        ("小萤", "SShape"),
+        ("小葵", "SShape"),
+        ("鱼干", "Cross"),
+    ]
+    for name, stage_code in synthetic_cases:
+        frame = _make_synthetic_result_nameplate_frame(rec, name)
+        m_st = rec.recognize(frame, stage_code=stage_code)
+        m_all = rec.recognize(frame, stage_code="")
+        assert m_st.npc_name == name, f"stage={stage_code} got {m_st}"
+        assert m_all.npc_name == name, f"unconstrained got {m_all}"
+
+    # Blank/dark screen must reject cleanly
+    dark = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    assert rec.recognize(dark, stage_code="SmallSquare").npc_name == ""
+
+    # 2. Real Switch RESULT_SCORE captures on disk (WIN + all 25 recorded LOSE matches)
+    win_snap = _ROOT / "debug_output" / "snap_20261120_000910_raw.png"
+    if win_snap.is_file():
+        win_img = cv2.imread(str(win_snap))
+        assert rec.recognize(win_img, stage_code="Rectangle").npc_name == "新手水母"
+        assert rec.recognize(win_img, stage_code="").npc_name == "新手水母"
+
+    expected_real_matches: Dict[str, Tuple[str, str]] = {
+        "match_20261126_112143_thunder_point_LOSE": ("螺螺", "Zigzag"),
+        "match_20261126_113657_auto_15x15_225c_eef899_LOSE": ("花笠", "Square"),
+        "match_20261126_113919_auto_15x15_225c_eef899_LOSE": ("花笠", "Square"),
+        "match_20261126_115139_auto_15x15_225c_eef899_LOSE": ("椰子蟹先生", "Square"),
+        "match_20261126_115632_auto_15x15_225c_eef899_LOSE": ("椰子蟹先生", "Square"),
+        "match_20261126_121903_auto_23x19_245c_0b1f69_LOSE": ("评审", "Cross"),
+        "match_20261126_122124_auto_23x19_245c_0b1f69_LOSE": ("评审", "Cross"),
+        "match_20261126_123616_auto_25x17_249c_0fdb02_LOSE": ("小评审", "WDiamond"),
+        "match_20261126_125838_auto_10x10_100c_72d1c2_LOSE": ("员工", "SmallSquare"),
+        "match_20261126_130904_auto_10x10_100c_72d1c2_LOSE": ("员工", "SmallSquare"),
+        "match_20261126_131137_auto_10x10_100c_72d1c2_LOSE": ("员工", "SmallSquare"),
+        "match_20261126_131410_auto_10x10_100c_72d1c2_LOSE": ("员工", "SmallSquare"),
+        "match_20261126_131635_auto_10x10_100c_72d1c2_LOSE": ("员工", "SmallSquare"),
+        "match_20261126_131906_auto_10x10_100c_72d1c2_LOSE": ("员工", "SmallSquare"),
+        "match_20261126_132637_auto_10x10_100c_72d1c2_LOSE": ("员工", "SmallSquare"),
+        "match_20261126_132905_auto_10x10_100c_72d1c2_LOSE": ("员工", "SmallSquare"),
+        "match_20261126_133657_main_street_LOSE": ("模仿水母", "Rectangle"),
+        "match_20261126_134419_main_street_LOSE": ("模仿水母", "Rectangle"),
+        "match_20261126_134642_main_street_LOSE": ("模仿水母", "Rectangle"),
+        "match_20261126_143921_auto_10x10_100c_72d1c2_LOSE": ("竹荚雄", "SmallSquare"),
+        "match_20261126_150436_auto_18x17_246c_fe56a7_LOSE": ("丹尼", "IShape"),
+        "match_20261126_155455_thunder_point_LOSE": ("螺螺", "Zigzag"),
+        "match_20261126_162552_auto_15x15_225c_eef899_LOSE": ("椰子蟹先生", "Square"),
+        "match_20261126_163617_auto_16x16_240c_4ce1cb_LOSE": ("脉子", "CenterHole"),
+        "match_20261126_170513_auto_25x17_249c_0fdb02_LOSE": ("小评审", "WDiamond"),
+    }
+    for dir_name, (exp_npc, exp_stage) in expected_real_matches.items():
+        kf = _ROOT / "debug_output" / "matches" / dir_name / "keyframes" / "result_lose_raw.png"
+        if kf.is_file():
+            img = cv2.imread(str(kf))
+            m_st = rec.recognize(img, stage_code=exp_stage)
+            m_all = rec.recognize(img, stage_code="")
+            assert m_st.npc_name == exp_npc, f"{dir_name} stage={exp_stage}: {m_st}"
+            assert m_all.npc_name == exp_npc, f"{dir_name} unconstrained: {m_all}"

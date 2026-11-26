@@ -30,6 +30,17 @@ _DEFAULT_NPC_ALIASES: Dict[str, str] = {
     "竹英雄": "竹荚雄",
 }
 
+# In-game Tableturf Dojo Simplified Chinese names that differ from tableturf_official_db.json
+# (e.g. 'Mother' appears as '员工' in the Dojo & RESULT_SCORE banner, not '阿母').
+_NPC_IN_GAME_DISPLAY_OVERRIDES: Dict[str, str] = {
+    "Mother": "员工",
+}
+
+# Extra lookup aliases resolved onto canonical OfficialNpcInfo without breaking normalize_npc_name('阿母').
+_NPC_EXTRA_LOOKUP_TO_CODE: Dict[str, str] = {
+    "员工": "Mother",
+}
+
 
 def _norm_token(text: str) -> str:
     """Normalize stage/NPC identifiers by stripping punctuation/spaces/underscores and lowercasing."""
@@ -128,10 +139,25 @@ class StageCatalog:
             self._stage_d4[st.code_name] = tuple(variants)
 
         self._npc_by_norm: Dict[str, OfficialNpcInfo] = {}
+        self._npc_by_code: Dict[str, OfficialNpcInfo] = {}
+        stage_npc_buckets: Dict[str, List[OfficialNpcInfo]] = {}
         for npc in self._npcs:
+            code_key = npc.code_name.strip()
+            if code_key:
+                self._npc_by_code[code_key] = npc
             for key in (npc.name_zh, npc.name_en, npc.code_name):
                 if key.strip():
                     self._npc_by_norm[_norm_token(key)] = npc
+            for map_code in dict.fromkeys(m.strip() for m in npc.maps if m.strip()):
+                stage_npc_buckets.setdefault(map_code, []).append(npc)
+
+        self._npcs_by_stage: Dict[str, Tuple[OfficialNpcInfo, ...]] = {
+            k: tuple(v) for k, v in stage_npc_buckets.items()
+        }
+        for alias, code_name in _NPC_EXTRA_LOOKUP_TO_CODE.items():
+            npc_hit = self._npc_by_code.get(code_name)
+            if npc_hit is not None:
+                self._npc_by_norm[_norm_token(alias)] = npc_hit
 
     @classmethod
     def load(cls, db_path: str | Path = DEFAULT_OFFICIAL_DB_PATH) -> "StageCatalog":
@@ -267,14 +293,43 @@ class StageCatalog:
         idx = max(0, min(len(npc.maps) - 1, idx))
         return self.resolve_stage_name(npc.maps[idx])
 
+    def npc_display_name(self, npc: OfficialNpcInfo) -> str:
+        """Return the opponent's Simplified Chinese in-game Tableturf display name."""
+        return _NPC_IN_GAME_DISPLAY_OVERRIDES.get(npc.code_name, npc.name_zh)
+
+    def stage_npc_names(self, map_code_or_name: str) -> List[str]:
+        """Return ordered unique in-game display names for all official NPCs on a stage."""
+        st = self.resolve_stage_name(map_code_or_name)
+        if st is None:
+            return []
+        out: List[str] = []
+        seen: set[str] = set()
+        for npc in self._npcs_by_stage.get(st.code_name, ()):
+            disp = self.npc_display_name(npc)
+            if disp and disp not in seen:
+                seen.add(disp)
+                out.append(disp)
+        return out
+
+    def all_npc_display_names(self) -> List[str]:
+        """Return all 30 official Dojo NPC in-game Simplified Chinese display names."""
+        out: List[str] = []
+        for npc in self._npcs:
+            disp = self.npc_display_name(npc)
+            if disp:
+                out.append(disp)
+        return out
+
     def unique_npc_for_stage(self, map_code_or_name: str) -> Optional[str]:
-        """If exactly one official NPC plays on this stage, return their Chinese name."""
+        """If exactly one official NPC plays on this stage, return their in-game display name."""
         st = self.resolve_stage_name(map_code_or_name)
         if st is None:
             return None
-        matches = [npc for npc in self._npcs if st.code_name in npc.maps]
-        if len(matches) == 1 and matches[0].name_zh:
-            return matches[0].name_zh
+        matches = self._npcs_by_stage.get(st.code_name, ())
+        if len(matches) == 1:
+            disp = self.npc_display_name(matches[0])
+            if disp:
+                return disp
         return None
 
     def identify_deck_select_minimap(

@@ -658,6 +658,8 @@ class WinRateTracker:
         self.default_deck_slot = int(default_deck_slot)
 
         self.session_records: List[MatchStatRecord] = []
+        self.last_recorded_npc_name: str = ""
+        self.last_recorded_map_code: str = ""
 
         # Pending lobby/deck context applied to the next battle
         self._pending_npc_name: str = ""
@@ -684,8 +686,34 @@ class WinRateTracker:
         self._cur_raw_map_name: str = ""
         self._cur_map_config: Optional[MapConfig] = None
 
+    def _clear_active_match(self) -> None:
+        """Reset active-match snapshot fields so out-of-battle transitions cannot trap stale NPCs."""
+        self._in_match = False
+        self._saw_result_phase = False
+        self._min_turn_seen = 99
+        self._turn12_streak = 0
+        self._match_start_wall = 0.0
+        self._cur_npc_name = ""
+        self._cur_npc_level = 0
+        self._cur_lobby_map_code = ""
+        self._cur_deck_slot = 0
+        self._cur_deck_name = ""
+        self._cur_confirmed_map_code = ""
+        self._cur_raw_map_name = ""
+        self._cur_map_config = None
+
+    def current_stage_hint(self) -> str:
+        """Return best currently known stage code before match teardown."""
+        return (
+            self._cur_confirmed_map_code
+            or self._cur_lobby_map_code
+            or self._pending_lobby_map_code
+        )
+
     def on_npc_list(self, npc_name: str) -> None:
-        """Update pending NPC from NPC_LIST; clear stale NPC/level/map when cursor moves."""
+        """Update pending NPC from NPC_LIST; clear stale NPC/level/map and phantom match state."""
+        self._clear_active_match()
+        self._saw_match_activity = False
         norm = self.catalog.normalize_npc_name(npc_name)
         if not norm:
             self._pending_npc_name = ""
@@ -704,6 +732,7 @@ class WinRateTracker:
         map_code: str = "",
     ) -> None:
         """Update pending NPC name, difficulty level, and/or lobby-detected map code."""
+        self._clear_active_match()
         if npc_name and npc_name.strip():
             norm_npc = self.catalog.normalize_npc_name(npc_name)
             if norm_npc and norm_npc != self._pending_npc_name:
@@ -720,19 +749,15 @@ class WinRateTracker:
 
     def set_deck_context(self, deck_slot: int = 0, deck_name: str = "") -> None:
         """Update pending deck slot/name observed or chosen on DECK_SELECT."""
+        self._clear_active_match()
         self._saw_match_activity = True
         self._result_recorded_this_match = False
         if deck_slot > 0:
             self._pending_deck_slot = int(deck_slot)
             resolved_name = deck_name.strip() or self.deck_config.get_deck_name(int(deck_slot))
             self._pending_deck_name = resolved_name
-            if self._in_match and not self._result_recorded_this_match:
-                self._cur_deck_slot = self._pending_deck_slot
-                self._cur_deck_name = self._pending_deck_name
         elif deck_name.strip():
             self._pending_deck_name = deck_name.strip()
-            if self._in_match and not self._result_recorded_this_match:
-                self._cur_deck_name = self._pending_deck_name
 
     def _begin_match(self, map_config: MapConfig, now_wall: float) -> None:
         self._in_match = True
@@ -849,7 +874,11 @@ class WinRateTracker:
         return raw_name, "", raw_name
 
     def record_result(
-        self, outcome: str, now: Optional[float] = None
+        self,
+        outcome: str,
+        now: Optional[float] = None,
+        *,
+        result_npc_name: str = "",
     ) -> Optional[MatchStatRecord]:
         """Record a finished match result once (idempotent per match) and persist to JSONL."""
         norm = str(outcome).strip().upper()
@@ -869,17 +898,33 @@ class WinRateTracker:
 
         has_verified_map = bool(self._cur_confirmed_map_code or self._cur_lobby_map_code)
         map_code, map_name_zh, raw_map_name = self._resolve_final_map()
-        if has_verified_map and map_code:
-            if npc_name:
-                npc_st = self.catalog.resolve_npc_stage(npc_name, npc_level)
-                if npc_st is not None and npc_st.code_name != map_code:
-                    if self.catalog.normalize_npc_name(self._pending_npc_name) == npc_name:
-                        self._pending_npc_name = ""
-                    npc_name = ""
-            if not npc_name:
-                unique_npc = self.catalog.unique_npc_for_stage(map_code)
-                if unique_npc is not None:
-                    npc_name = unique_npc
+        if has_verified_map and map_code and npc_name:
+            npc_st = self.catalog.resolve_npc_stage(npc_name, npc_level)
+            if npc_st is not None and npc_st.code_name != map_code:
+                if self.catalog.normalize_npc_name(self._pending_npc_name) == npc_name:
+                    self._pending_npc_name = ""
+                npc_name = ""
+
+        res_npc = self.catalog.normalize_npc_name(result_npc_name)
+        if not npc_name and res_npc:
+            res_st = self.catalog.resolve_npc_stage(res_npc, npc_level)
+            if has_verified_map and map_code:
+                if res_st is None or res_st.code_name == map_code:
+                    npc_name = res_npc
+            else:
+                npc_name = res_npc
+                if (
+                    res_st is not None
+                    and not self._cur_confirmed_map_code
+                    and not self._cur_lobby_map_code
+                ):
+                    map_code = res_st.code_name
+                    map_name_zh = res_st.name_zh
+
+        if not npc_name and has_verified_map and map_code:
+            unique_npc = self.catalog.unique_npc_for_stage(map_code)
+            if unique_npc is not None:
+                npc_name = unique_npc
 
         deck_slot = self._cur_deck_slot or self._pending_deck_slot or self.default_deck_slot
         deck_name = self._cur_deck_name or self._pending_deck_name
@@ -902,17 +947,11 @@ class WinRateTracker:
         append_match_record(self.history_path, rec)
         self.session_records.append(rec)
 
+        self.last_recorded_npc_name = npc_name
+        self.last_recorded_map_code = map_code
         self._result_recorded_this_match = True
-        self._in_match = False
         self._saw_match_activity = False
-        self._cur_npc_name = ""
-        self._cur_npc_level = 0
-        self._cur_lobby_map_code = ""
-        self._cur_deck_slot = 0
-        self._cur_deck_name = ""
-        self._cur_confirmed_map_code = ""
-        self._cur_raw_map_name = ""
-        self._cur_map_config = None
+        self._clear_active_match()
         return rec
 
     def format_session_console_report(self, by: str = "all") -> str:

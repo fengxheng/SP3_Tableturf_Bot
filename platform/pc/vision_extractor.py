@@ -58,6 +58,7 @@ from vision.preview_tracker import (
     PreviewTrackResult,
     select_best_clean_reference,
 )
+from vision.result_npc_recognizer import ResultNpcRecognizer
 from vision.session_automator import (
     CountMode,
     LockedLevelPolicy,
@@ -690,8 +691,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         npc_library=npc_library,
         stage_catalog=stage_catalog,
     )
+    result_npc_recognizer = ResultNpcRecognizer.load(catalog=stage_catalog)
     if npc_library.entries:
         print(f"[Menu] Loaded {len(npc_library.entries)} NPC name template(s) from {npc_tmpl_path}")
+    if result_npc_recognizer.glyphs:
+        print(
+            f"[Menu] Loaded RESULT_SCORE NPC nameplate recognizer "
+            f"({len(result_npc_recognizer.glyphs)} glyphs)"
+        )
     if deck_config.default_deck > 0 or deck_config.map_decks:
         print(f"[DECK] Per-map deck config: {deck_config.describe(stage_catalog)}")
 
@@ -846,9 +853,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 sender.send_packet(res.packet)
                 menu_part = ""
                 if menu_img.screen != MenuScreen.NONE:
+                    img_npc = menu_img.npc_name
+                    if menu_img.screen == MenuScreen.RESULT_SCORE and not img_npc:
+                        img_npc = result_npc_recognizer.recognize(frame).npc_name
                     menu_part = (
                         f" menu={menu_img.screen.name}"
-                        + (f" npc={menu_img.npc_name}" if menu_img.npc_name else "")
+                        + (f" npc={img_npc}" if img_npc else "")
                         + (
                             f" lv={menu_img.npc_level}/{menu_img.max_unlocked_level}({menu_img.level_focus})"
                             if menu_img.screen == MenuScreen.NPC_LEVEL_SELECT
@@ -1009,6 +1019,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                     or menu_detector._has_dojo_rank_bar(frame)
                 ):
                     res.packet.game_phase = GamePhase.IDLE_OR_LOADING
+                elif (
+                    menu_res.screen in (MenuScreen.DECK_SELECT, MenuScreen.CONTINUE_DIALOG)
+                    or menu_res.raw_screen in (MenuScreen.DECK_SELECT, MenuScreen.CONTINUE_DIALOG)
+                ) and res.packet.game_phase in (
+                    GamePhase.MULLIGAN,
+                    GamePhase.TURN_HAND,
+                    GamePhase.TURN_BOARD,
+                ):
+                    res.packet.game_phase = GamePhase.IDLE_OR_LOADING
 
                 sender.send_packet(res.packet)
 
@@ -1080,6 +1099,25 @@ def main(argv: Optional[List[str]] = None) -> int:
                         last_ai_special_sig = cur_special_sig
 
                 # Advance C99 battle FSM + outer menu SessionAutomator -> STM32 HORI HID
+                frame_result_npc: Optional[str] = None
+
+                def _resolve_result_npc() -> str:
+                    nonlocal frame_result_npc
+                    if frame_result_npc is None:
+                        st_hint = ""
+                        if winrate_tracker is not None:
+                            st_hint = (
+                                winrate_tracker.current_stage_hint()
+                                or winrate_tracker.last_recorded_map_code
+                            )
+                        elif map_confirmed:
+                            st_c = stage_catalog.identify_map_config(config)
+                            st_hint = st_c.code_name if st_c is not None else ""
+                        frame_result_npc = result_npc_recognizer.recognize(
+                            frame, stage_code=st_hint
+                        ).npc_name
+                    return frame_result_npc
+
                 fsm_hud = None
                 session_hud = None
                 headless_finished = False
@@ -1169,8 +1207,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                                 sres.recorded_outcome != MatchOutcome.UNKNOWN
                                 and winrate_tracker is not None
                             ):
+                                res_npc = _resolve_result_npc()
                                 stat_rec = winrate_tracker.record_result(
-                                    sres.recorded_outcome.name
+                                    sres.recorded_outcome.name,
+                                    result_npc_name=res_npc,
                                 )
                                 if stat_rec is not None:
                                     print(
@@ -1313,11 +1353,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                         and menu_res.stable_frames >= 2
                         and menu_res.match_outcome != MatchOutcome.UNKNOWN
                     ):
+                        res_npc = _resolve_result_npc()
+                        if not res_npc and winrate_tracker is not None:
+                            res_npc = winrate_tracker.last_recorded_npc_name
                         res_notice = match_recorder.on_match_result(
                             menu_res.match_outcome.name,
                             result_ready=True,
                             raw_frame=frame,
                             overlay_frame=vis,
+                            npc_name=res_npc,
                         )
                         if res_notice:
                             print(res_notice)
@@ -1358,7 +1402,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                         and menu_res.stable_frames >= 2
                         and menu_res.match_outcome != MatchOutcome.UNKNOWN
                     ):
-                        stat_rec = winrate_tracker.record_result(menu_res.match_outcome.name)
+                        res_npc = _resolve_result_npc()
+                        stat_rec = winrate_tracker.record_result(
+                            menu_res.match_outcome.name,
+                            result_npc_name=res_npc,
+                        )
                         if stat_rec is not None:
                             print(
                                 f"[STATS] Recorded #{len(winrate_tracker.session_records)}: "

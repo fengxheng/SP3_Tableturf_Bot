@@ -202,6 +202,11 @@ class MatchAutoRecorder:
                 self._pending_deck_name = ""
         elif deck_name:
             self._pending_deck_name = str(deck_name)
+        if self.state == RecorderState.RECORDING and not self._saw_active_play and not self._saw_result_skip:
+            self.npc_name = self._pending_npc_name
+            self.npc_level = self._pending_npc_level
+            self.deck_slot = self._pending_deck_slot
+            self.deck_name = self._pending_deck_name
 
     def _begin_new_match(self, map_name: str, now: float) -> None:
         self.state = RecorderState.RECORDING
@@ -433,6 +438,8 @@ class MatchAutoRecorder:
         result_ready: bool = True,
         raw_frame: Optional[np.ndarray] = None,
         overlay_frame: Optional[np.ndarray] = None,
+        *,
+        npc_name: str = "",
     ) -> Optional[str]:
         """Record final match outcome on RESULT_SCORE and auto-save lost matches when enabled."""
         if self._closed or self.state == RecorderState.STANDBY or self.packets_recorded == 0:
@@ -444,6 +451,8 @@ class MatchAutoRecorder:
         if not self._result_recorded_this_match:
             self._result_recorded_this_match = True
             self.match_outcome = norm
+            if npc_name and npc_name.strip() and not self.npc_name:
+                self.npc_name = npc_name.strip()
             ctx = f" npc={self.npc_name} lv={self.npc_level}" if self.npc_name or self.npc_level else ""
             if self.deck_slot > 0:
                 ctx += f" deck={self.deck_slot}"
