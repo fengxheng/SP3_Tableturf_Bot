@@ -1,19 +1,20 @@
-"""V3.1-in-the-Loop Parallel Tableturf Battle Deck Optimizer & 15-Map Blind Validator.
+"""V3.2-in-the-Loop Parallel Tableturf Battle Deck Optimizer & 15-Map Blind Validator.
 
-Uses our calibrated C99 + Flash L3-NNUE (V3.1) engine inside a multi-process evolutionary
+Uses our calibrated C99 + Flash L3-NNUE (V3.2) engine inside a multi-process evolutionary
 + coordinate-descent search over the 266 official Splatoon 3 v12.0.0 cards to produce:
   1) 15 Per-Map Optimal Specialist Decks (1 for each official stage), and
   2) 1 Universal All-Map Deck optimized for high mean + worst-map floor win rate.
 
 Evaluates every candidate symmetrically (side-swapped pairs) against both:
   - Official Switch 1-Ply Lv.3 NPCs on that stage (exact AIType + exact preset deck), and
-  - V3.1 NNUE Master sparring (playing stage NPC decks + heavy meta decks).
+  - Strong Master / 2-Ply sparring (V3.2 NNUE Master + 2-Ply Lv.3 profiles).
 
 Usage:
     uv run python platform/pc/deck_optimizer.py --mode all --workers 12
     uv run python platform/pc/deck_optimizer.py --mode optimize-maps --workers 12
     uv run python platform/pc/deck_optimizer.py --mode optimize-universal --workers 12
     uv run python platform/pc/deck_optimizer.py --mode refine-specialists --workers 12
+    uv run python platform/pc/deck_optimizer.py --mode refine-map --map SmallSquare --workers 12
     uv run python platform/pc/deck_optimizer.py --mode validate --workers 12
 """
 
@@ -46,6 +47,9 @@ import tuner_sim as ts
 
 # Exact official card IDs matching tuner_sim.build_titan_heavy_deck()
 TITAN_HEAVY_IDS: Tuple[int, ...] = (251, 221, 97, 190, 144, 40, 70, 229, 201, 171, 25, 63, 59, 56, 57)
+# Previous SmallSquare specialist deck (134c) kept as realistic compact sparring baseline
+OLD_SMALLSQUARE_IDS: Tuple[int, ...] = (15, 36, 45, 52, 55, 61, 80, 103, 127, 137, 141, 150, 188, 233, 264)
+COMPACT_STAGE_CELL_LIMIT: int = 145
 
 # Worker process globals (populated once per spawned worker)
 _W_DB: Optional[Dict[str, Any]] = None
@@ -64,6 +68,8 @@ def _opt_worker_init(db_path: str) -> None:
     _W_MAPS = {s["code_name"]: stage_to_map_spec(s) for s in _W_DB["stages"]}
     _W_CARDS = {int(c["number"]): card_to_hand_info(c) for c in _W_DB["cards"]}
 
+    v32_default = _W_BRIDGE.get_default_weights()
+
     npc_aggr = ts.lv3_rush_wall_weights()
     npc_aggr.ply2_discount_pct = 0
     npc_bal = ts.lv3_greedy_big_weights()
@@ -71,11 +77,19 @@ def _opt_worker_init(db_path: str) -> None:
     npc_sp = ts.lv3_sp_nuker_weights()
     npc_sp.ply2_discount_pct = 0
 
+    npc_aggr_2p = ts.lv3_rush_wall_weights()
+    npc_aggr_2p.ply2_discount_pct = 45
+    npc_bal_2p = ts.lv3_greedy_big_weights()
+    npc_bal_2p.ply2_discount_pct = 40
+
     _W_WEIGHTS = {
-        "v31": _W_BRIDGE.get_default_weights(),
+        "v31": v32_default,  # Preserved key mapped to live C99 DLL defaults (V3.2)
+        "v32": v32_default,
         "Aggressive": npc_aggr,
         "Balance": npc_bal,
         "AccumulateSpecial": npc_sp,
+        "Aggressive_2P": npc_aggr_2p,
+        "Balance_2P": npc_bal_2p,
     }
 
 
@@ -148,23 +162,60 @@ def _eval_decks_parallel(
     return res
 
 
+def _is_compact_stage(stage: Optional[Dict[str, Any]]) -> bool:
+    return stage is not None and int(stage["playable_cells"]) <= COMPACT_STAGE_CELL_LIMIT
+
+
+def _build_compact_stage_opponent_mix(
+    db: Dict[str, Any], map_code: str
+) -> Tuple[List[Tuple[str, Tuple[int, ...], int]], List[Tuple[str, Tuple[int, ...], int]]]:
+    """Return realistic NPC (40%) and Master/2-Ply (60%) opponent pools for compact boards (<=145c)."""
+    presets = db["preset_decks"]
+    marigold = tuple(presets["MiniGame_Mother"])
+    fred = tuple(presets["MiniGame_GearShopShoes_Fsodr"])
+    # Weight Marigold (real-Switch boss) 2:1 over Fred; avoid TITAN_HEAVY punching bag on compact boards
+    stage_npcs = [n for n in db["npcs"] if n["lv3_map"] == map_code]
+    if not stage_npcs:
+        return [("Balance", marigold, 1)], [("v32", marigold, 0)]
+    npc_slots: List[Tuple[str, Tuple[int, ...], int]] = [
+        ("Balance", marigold, 1),
+        ("Balance", marigold, 1),
+        ("Aggressive", fred, 1),
+        ("Balance", marigold, 1),
+    ]
+    master_slots: List[Tuple[str, Tuple[int, ...], int]] = [
+        ("v32", marigold, 0),
+        ("Balance_2P", marigold, 0),
+        ("v32", fred, 0),
+        ("v32", OLD_SMALLSQUARE_IDS, 0),
+        ("v32", marigold, 0),
+        ("Aggressive_2P", fred, 0),
+    ]
+    return npc_slots, master_slots
+
+
 def _build_stage_opponents(db: Dict[str, Any]) -> Dict[str, List[Tuple[str, Tuple[int, ...], int]]]:
     """Return {stage_code: [(opp_weight_key, opp_deck_ids, is_npc), ...]} for every official stage."""
     presets = db["preset_decks"]
     by_stage: Dict[str, List[Tuple[str, Tuple[int, ...], int]]] = {}
     for st in db["stages"]:
         code = str(st["code_name"])
+        if _is_compact_stage(st):
+            npc_slots, master_slots = _build_compact_stage_opponent_mix(db, code)
+            # 4 slots (40%) Lv.3 1-Ply + 6 slots (60%) Strong V3.2/2-Ply Master
+            by_stage[code] = npc_slots + master_slots
+            continue
+
         stage_npcs = [n for n in db["npcs"] if n["lv3_map"] == code]
         pool: List[Tuple[str, Tuple[int, ...], int]] = []
-        # 60% NPC matchups, 40% V3.1 Master sparring using official decks + TITAN_HEAVY
-        npc_slots: List[Tuple[str, Tuple[int, ...], int]] = []
-        master_slots: List[Tuple[str, Tuple[int, ...], int]] = []
+        # 60% NPC matchups, 40% V3.2 Master sparring using official decks + TITAN_HEAVY
+        npc_slots = []
+        master_slots = []
         for n in stage_npcs:
             did = tuple(presets[n["lv3_deck"]])
             npc_slots.append((str(n["lv3_ai_type"]), did, 1))
-            master_slots.append(("v31", did, 0))
-        master_slots.append(("v31", TITAN_HEAVY_IDS, 0))
-        # Repeat cleanly so sampling/cycling gives ~60% Official Lv.3 NPC, ~40% V3.1 Master
+            master_slots.append(("v32", did, 0))
+        master_slots.append(("v32", TITAN_HEAVY_IDS, 0))
         pool.extend(npc_slots * 3)
         pool.extend(master_slots * 2)
         by_stage[code] = pool
@@ -206,7 +257,34 @@ def _card_stage_prior(c: Dict[str, Any], stage: Optional[Dict[str, Any]] = None)
     reach = float(c["reach"])
     sp_eff = float(c["sp_eff"])
     ease = float(c["sp_surround_ease"]) / 8.0
-    is_3sp_nuke = (not bool(c["has_special"])) and int(c["sp_cost"]) == 3 and int(c["cell_count"]) == 12
+    max_dim = max(int(c["bbox_h"]), int(c["bbox_w"]))
+    has_sp = bool(c["has_special"])
+    is_3sp_nuke = (not has_sp) and int(c["sp_cost"]) == 3 and int(c["cell_count"]) == 12
+
+    if _is_compact_stage(stage):
+        # Compact SmallSquare (10x10=100c): reward compact 4-10c SP builders, <=4x4 shapes,
+        # and compact 3-4sp finishers; penalize oversized bboxes (>=6), >=14c giants, and 6x6 no-SP bricks.
+        score = 0.45 * cc + 4.0 * sp_eff + 5.5 * comp + 4.5 * ease
+        if 4 <= cc <= 10 and has_sp:
+            score += 3.5
+        if max_dim <= 4:
+            score += 3.0
+        elif max_dim >= 6:
+            score -= 4.5 * float(max_dim - 5)
+        if 8 <= cc <= 13 and int(c["sp_cost"]) <= 4 and max_dim <= 5:
+            score += 2.5
+        if cc <= 4:
+            score += 2.8 + 2.0 * comp - 0.4 * sp
+        if cc >= 14:
+            score -= 3.2 * (cc - 13.0)
+        if is_3sp_nuke:
+            if max_dim <= 4:
+                score += 5.5
+            elif max_dim <= 5:
+                score += 1.5
+            else:
+                score -= 5.5
+        return score
 
     # Base value favors versatile high ink, efficient SP cost, easy SP activation, and compact shape
     score = 0.9 * cc + 2.2 * sp_eff + 2.8 * comp + 2.0 * ease
@@ -218,12 +296,7 @@ def _card_stage_prior(c: Dict[str, Any], stage: Optional[Dict[str, Any]] = None)
     if stage is not None:
         code = str(stage["code_name"])
         cells = int(stage["playable_cells"])
-        if cells <= 130:  # Compact SmallSquare
-            score += 6.0 * comp + 3.5 * sp_eff + 3.0 * ease
-            score -= 1.5 * max(0.0, cc - 12.0) + 2.0 * max(0.0, reach - 5.0)
-            if is_3sp_nuke:
-                score += 8.0
-        elif code == "ManyHole":
+        if code == "ManyHole":
             score += 3.0 * comp + 2.5 * sp_eff - 1.0 * max(0.0, cc - 13.0)
             if cc <= 10:
                 score += 2.0
@@ -272,22 +345,36 @@ def _generate_seed_decks(db: Dict[str, Any], stage: Optional[Dict[str, Any]] = N
     presets = db["preset_decks"]
     seeds: List[Tuple[int, ...]] = []
 
-    curves: List[Tuple[str, Any, Tuple[int, int, int, int]]] = [
-        ("balanced_135c", lambda c: _card_stage_prior(c, stage), (4, 3, 5, 3)),
-        ("balanced_148c", lambda c: _card_stage_prior(c, stage) + 0.3 * c["cell_count"], (3, 3, 5, 4)),
-        ("balanced_160c", lambda c: _card_stage_prior(c, stage) + 0.6 * c["cell_count"], (2, 2, 6, 5)),
-        ("titan_max_ink", lambda c: 2.0 * c["cell_count"] + 2.0 * c["compactness"] - 0.5 * c["sp_cost"], (2, 1, 5, 7)),
-        ("compact_box", lambda c: 6.0 * c["compactness"] + 1.0 * c["cell_count"] + 1.5 * c["sp_eff"] - 1.5 * max(0, c["reach"] - 5), (3, 4, 5, 3)),
-        ("rush_reach", lambda c: 2.2 * c["reach"] + 1.0 * c["cell_count"] + 1.2 * c["sp_eff"], (3, 3, 5, 4)),
-        ("sp_nuke_engine", lambda c: 3.5 * c["sp_eff"] + 3.0 * (c["sp_surround_ease"] / 8.0) + 0.7 * c["cell_count"], (3, 3, 6, 3)),
-        ("special_3sp_spam", lambda c: (5.0 if c["sp_cost"] == 3 and c["cell_count"] == 12 else 0.0) + 3.0 * c["sp_eff"] + 2.0 * c["compactness"] + 0.6 * c["cell_count"], (3, 3, 6, 3)),
-        ("clash_cut", lambda c: (4.0 if c["cell_count"] <= 6 else 0.0) + 2.5 * c["sp_eff"] + 2.5 * c["compactness"] + 0.5 * c["cell_count"], (4, 4, 4, 3)),
-        ("curve_hybrid", lambda c: _card_stage_prior(c, stage) + (2.0 if c["sp_surround_ease"] >= 6 else 0.0), (3, 4, 4, 4)),
-    ]
-    for _, sfn, tgt in curves:
-        seeds.append(_fill_greedy_deck(all_cards, sfn, tgt))
-
-    seeds.append(_normalize_deck(TITAN_HEAVY_IDS))
+    if _is_compact_stage(stage):
+        compact_curves: List[Tuple[str, Any, Tuple[int, int, int, int]]] = [
+            ("compact_mid_0g", lambda c: _card_stage_prior(c, stage), (4, 7, 4, 0)),
+            ("compact_mid_1g", lambda c: _card_stage_prior(c, stage), (4, 6, 4, 1)),
+            ("compact_fast_98c", lambda c: _card_stage_prior(c, stage), (5, 7, 3, 0)),
+            ("compact_105c", lambda c: _card_stage_prior(c, stage), (5, 6, 4, 0)),
+            ("compact_clash_115c", lambda c: _card_stage_prior(c, stage) + (2.0 if c["has_special"] else 0.0), (3, 7, 4, 1)),
+            ("compact_sp_loop", lambda c: 4.0 * c["sp_eff"] + 3.5 * c["compactness"] + (c["sp_surround_ease"] / 2.0) - (5.0 if max(c["bbox_h"], c["bbox_w"]) >= 6 else 0.0), (4, 8, 3, 0)),
+            ("compact_micro", lambda c: _card_stage_prior(c, stage) + 1.5 * c["compactness"], (6, 6, 3, 0)),
+            ("compact_budget", lambda c: _card_stage_prior(c, stage) - (50.0 if c["rarity"] == "Fresh" else 0.0), (4, 7, 4, 0)),
+        ]
+        for _, sfn, tgt in compact_curves:
+            seeds.append(_fill_greedy_deck(all_cards, sfn, tgt))
+        seeds.append(_normalize_deck(OLD_SMALLSQUARE_IDS))
+    else:
+        curves: List[Tuple[str, Any, Tuple[int, int, int, int]]] = [
+            ("balanced_135c", lambda c: _card_stage_prior(c, stage), (4, 3, 5, 3)),
+            ("balanced_148c", lambda c: _card_stage_prior(c, stage) + 0.3 * c["cell_count"], (3, 3, 5, 4)),
+            ("balanced_160c", lambda c: _card_stage_prior(c, stage) + 0.6 * c["cell_count"], (2, 2, 6, 5)),
+            ("titan_max_ink", lambda c: 2.0 * c["cell_count"] + 2.0 * c["compactness"] - 0.5 * c["sp_cost"], (2, 1, 5, 7)),
+            ("compact_box", lambda c: 6.0 * c["compactness"] + 1.0 * c["cell_count"] + 1.5 * c["sp_eff"] - 1.5 * max(0, c["reach"] - 5), (3, 4, 5, 3)),
+            ("rush_reach", lambda c: 2.2 * c["reach"] + 1.0 * c["cell_count"] + 1.2 * c["sp_eff"], (3, 3, 5, 4)),
+            ("sp_nuke_engine", lambda c: 3.5 * c["sp_eff"] + 3.0 * (c["sp_surround_ease"] / 8.0) + 0.7 * c["cell_count"], (3, 3, 6, 3)),
+            ("special_3sp_spam", lambda c: (5.0 if c["sp_cost"] == 3 and c["cell_count"] == 12 else 0.0) + 3.0 * c["sp_eff"] + 2.0 * c["compactness"] + 0.6 * c["cell_count"], (3, 3, 6, 3)),
+            ("clash_cut", lambda c: (4.0 if c["cell_count"] <= 6 else 0.0) + 2.5 * c["sp_eff"] + 2.5 * c["compactness"] + 0.5 * c["cell_count"], (4, 4, 4, 3)),
+            ("curve_hybrid", lambda c: _card_stage_prior(c, stage) + (2.0 if c["sp_surround_ease"] >= 6 else 0.0), (3, 4, 4, 4)),
+        ]
+        for _, sfn, tgt in curves:
+            seeds.append(_fill_greedy_deck(all_cards, sfn, tgt))
+        seeds.append(_normalize_deck(TITAN_HEAVY_IDS))
     seeds.append(_normalize_deck(presets[db["starter_deck_id"]]))
 
     # Include map-resident official Lv.3 decks + top balanced preset decks
@@ -750,14 +837,28 @@ def _build_validation_opp_tasks(
     num_pairs: int,
     base_seed: int,
 ) -> List[Tuple[int, str, Tuple[int, ...], str, Tuple[int, ...], int, int]]:
-    """Build CRN task batch matching the validation opponent mix (~65% Lv.3 NPC + ~35% V3.1 Master)."""
+    """Build CRN task batch matching the validation opponent mix."""
+    stage = next(s for s in db["stages"] if s["code_name"] == map_code)
+    tasks: List[Tuple[int, str, Tuple[int, ...], str, Tuple[int, ...], int, int]] = []
+    if _is_compact_stage(stage):
+        npc_slots, master_slots = _build_compact_stage_opponent_mix(db, map_code)
+        n_npc = int(round(num_pairs * 0.40))
+        n_mas = max(0, num_pairs - n_npc)
+        for g_idx, deck_ids in enumerate(decks):
+            for p in range(n_npc):
+                w_key, opp_d, is_npc = npc_slots[p % len(npc_slots)]
+                tasks.append((g_idx, map_code, deck_ids, w_key, opp_d, base_seed + p * 29, is_npc))
+            for p in range(n_mas):
+                w_key, opp_d, is_npc = master_slots[p % len(master_slots)]
+                tasks.append((g_idx, map_code, deck_ids, w_key, opp_d, base_seed + 2500 + p * 29, is_npc))
+        return tasks
+
     stage_npcs = [n for n in db["npcs"] if n["lv3_map"] == map_code]
     presets = db["preset_decks"]
     n_npc = int(round(num_pairs * 0.65))
     n_mas = max(0, num_pairs - n_npc)
     master_decks = [tuple(presets[n["lv3_deck"]]) for n in stage_npcs] + [_normalize_deck(TITAN_HEAVY_IDS)]
 
-    tasks: List[Tuple[int, str, Tuple[int, ...], str, Tuple[int, ...], int, int]] = []
     for g_idx, deck_ids in enumerate(decks):
         for p in range(n_npc):
             npc = stage_npcs[p % len(stage_npcs)]
@@ -765,7 +866,7 @@ def _build_validation_opp_tasks(
             tasks.append((g_idx, map_code, deck_ids, str(npc["lv3_ai_type"]), opp_d, base_seed + p * 29, 1))
         for p in range(n_mas):
             opp_d = master_decks[p % len(master_decks)]
-            tasks.append((g_idx, map_code, deck_ids, "v31", opp_d, base_seed + 2500 + p * 29, 0))
+            tasks.append((g_idx, map_code, deck_ids, "v32", opp_d, base_seed + 2500 + p * 29, 0))
     return tasks
 
 
@@ -800,51 +901,73 @@ def _generate_refinement_seeds(
     univ_ids: Tuple[int, ...],
     pass1_specialists: Dict[str, Any],
 ) -> List[Tuple[int, ...]]:
-    """Build up to 10 deduplicated stage-tailored candidate seeds anchored by Universal Optimal."""
+    """Build deduplicated stage-tailored candidate seeds anchored by Universal Optimal."""
     code = str(stage["code_name"])
     cards_by_id = build_card_lookup(db)
+    presets = db["preset_decks"]
     ranked_cards = sorted(db["cards"], key=lambda c: (-_card_stage_prior(c, stage), int(c["number"])))
 
-    raw: List[Tuple[int, ...]] = [
-        univ_ids,
-        _normalize_deck(pass1_specialists[code]["card_ids"]),
-        _normalize_deck(TITAN_HEAVY_IDS),
-        _replace_deck_slots(
-            univ_ids, cards_by_id, ranked_cards,
-            drop_filter=lambda c: int(c["cell_count"]) >= 6,
-            drop_sort_key=lambda c: (float(c["sp_eff"]), int(c["cell_count"]), int(c["number"])),
-            add_filter=lambda c: (not bool(c["has_special"])) and int(c["sp_cost"]) == 3 and int(c["cell_count"]) == 12,
-            count=3,
-        ),
-        _replace_deck_slots(
-            univ_ids, cards_by_id, ranked_cards,
-            drop_filter=lambda c: 6 <= int(c["cell_count"]) <= 10,
-            drop_sort_key=lambda c: (int(c["cell_count"]), float(c["sp_eff"]), int(c["number"])),
-            add_filter=lambda c: int(c["cell_count"]) >= 15,
-            count=3,
-        ),
-        _replace_deck_slots(
-            univ_ids, cards_by_id, ranked_cards,
-            drop_filter=lambda c: int(c["cell_count"]) >= 14 or int(c["reach"]) >= 6,
-            drop_sort_key=lambda c: (-int(c["cell_count"]), -int(c["reach"]), int(c["number"])),
-            add_filter=lambda c: (
-                (3 <= int(c["cell_count"]) <= 9)
-                or ((not bool(c["has_special"])) and int(c["sp_cost"]) == 3 and int(c["cell_count"]) == 12)
+    if _is_compact_stage(stage):
+        raw: List[Tuple[int, ...]] = [
+            _normalize_deck(presets["MiniGame_Mother"]),
+            _normalize_deck(presets["MiniGame_GearShopShoes_Fsodr"]),
+            _normalize_deck(presets[db["starter_deck_id"]]),
+            _normalize_deck(OLD_SMALLSQUARE_IDS),
+            univ_ids,
+            _fill_greedy_deck(db["cards"], lambda c: _card_stage_prior(c, stage), (4, 7, 4, 0)),
+            _fill_greedy_deck(db["cards"], lambda c: _card_stage_prior(c, stage), (4, 6, 4, 1)),
+            _fill_greedy_deck(db["cards"], lambda c: _card_stage_prior(c, stage), (5, 7, 3, 0)),
+            _fill_greedy_deck(db["cards"], lambda c: _card_stage_prior(c, stage), (5, 6, 4, 0)),
+            _fill_greedy_deck(db["cards"], lambda c: _card_stage_prior(c, stage), (3, 7, 4, 1)),
+            _fill_greedy_deck(db["cards"], lambda c: _card_stage_prior(c, stage), (4, 8, 3, 0)),
+            _fill_greedy_deck(db["cards"], lambda c: _card_stage_prior(c, stage), (6, 6, 3, 0)),
+            _fill_greedy_deck(db["cards"], lambda c: _card_stage_prior(c, stage) - (50.0 if c["rarity"] == "Fresh" else 0.0), (4, 7, 4, 0)),
+        ]
+        if code in pass1_specialists:
+            raw.append(_normalize_deck(pass1_specialists[code]["card_ids"]))
+        max_seeds = 14
+    else:
+        raw = [
+            univ_ids,
+            _normalize_deck(pass1_specialists[code]["card_ids"]),
+            _normalize_deck(TITAN_HEAVY_IDS),
+            _replace_deck_slots(
+                univ_ids, cards_by_id, ranked_cards,
+                drop_filter=lambda c: int(c["cell_count"]) >= 6,
+                drop_sort_key=lambda c: (float(c["sp_eff"]), int(c["cell_count"]), int(c["number"])),
+                add_filter=lambda c: (not bool(c["has_special"])) and int(c["sp_cost"]) == 3 and int(c["cell_count"]) == 12,
+                count=3,
             ),
-            count=3,
-        ),
-        _replace_deck_slots(
-            univ_ids, cards_by_id, ranked_cards,
-            drop_filter=lambda c: int(c["cell_count"]) >= 6,
-            drop_sort_key=lambda c: (int(c["reach"]), float(c["sp_eff"]), int(c["number"])),
-            add_filter=lambda c: int(c["reach"]) >= 6,
-            count=3,
-        ),
-        _fill_greedy_deck(db["cards"], lambda c: _card_stage_prior(c, stage), (4, 5, 6, 0)),
-        _fill_greedy_deck(db["cards"], lambda c: _card_stage_prior(c, stage), (3, 5, 6, 1)),
-    ]
-    if code != "WDiamond" and "WDiamond" in pass1_specialists:
-        raw.append(_normalize_deck(pass1_specialists["WDiamond"]["card_ids"]))
+            _replace_deck_slots(
+                univ_ids, cards_by_id, ranked_cards,
+                drop_filter=lambda c: 6 <= int(c["cell_count"]) <= 10,
+                drop_sort_key=lambda c: (int(c["cell_count"]), float(c["sp_eff"]), int(c["number"])),
+                add_filter=lambda c: int(c["cell_count"]) >= 15,
+                count=3,
+            ),
+            _replace_deck_slots(
+                univ_ids, cards_by_id, ranked_cards,
+                drop_filter=lambda c: int(c["cell_count"]) >= 14 or int(c["reach"]) >= 6,
+                drop_sort_key=lambda c: (-int(c["cell_count"]), -int(c["reach"]), int(c["number"])),
+                add_filter=lambda c: (
+                    (3 <= int(c["cell_count"]) <= 9)
+                    or ((not bool(c["has_special"])) and int(c["sp_cost"]) == 3 and int(c["cell_count"]) == 12)
+                ),
+                count=3,
+            ),
+            _replace_deck_slots(
+                univ_ids, cards_by_id, ranked_cards,
+                drop_filter=lambda c: int(c["cell_count"]) >= 6,
+                drop_sort_key=lambda c: (int(c["reach"]), float(c["sp_eff"]), int(c["number"])),
+                add_filter=lambda c: int(c["reach"]) >= 6,
+                count=3,
+            ),
+            _fill_greedy_deck(db["cards"], lambda c: _card_stage_prior(c, stage), (4, 5, 6, 0)),
+            _fill_greedy_deck(db["cards"], lambda c: _card_stage_prior(c, stage), (3, 5, 6, 1)),
+        ]
+        if code != "WDiamond" and "WDiamond" in pass1_specialists:
+            raw.append(_normalize_deck(pass1_specialists["WDiamond"]["card_ids"]))
+        max_seeds = 10
 
     seen: set[Tuple[int, ...]] = set()
     seeds: List[Tuple[int, ...]] = []
@@ -852,7 +975,7 @@ def _generate_refinement_seeds(
         if d not in seen:
             seen.add(d)
             seeds.append(d)
-        if len(seeds) >= 10:
+        if len(seeds) >= max_seeds:
             break
     return seeds
 
@@ -914,12 +1037,144 @@ def _build_combo_deck(
     return _normalize_deck(lst) if applied >= 2 else None
 
 
+def _refine_single_stage(
+    pool: ProcessPoolExecutor,
+    db: Dict[str, Any],
+    stage: Dict[str, Any],
+    map_idx: int,
+    cards_by_id: Dict[int, Dict[str, Any]],
+    univ_ids: Tuple[int, ...],
+    pass1_specialists: Dict[str, Any],
+    workers: int,
+) -> Dict[str, Any]:
+    """Run seed tournament + 2-round coordinate-descent polish + confirmation gate for one stage."""
+    t0 = time.perf_counter()
+    code = str(stage["code_name"])
+    cp_path = _CHECKPOINT_DIR / f"refined_{code}.json"
+    prior_order = [
+        int(c["number"])
+        for c in sorted(db["cards"], key=lambda x: (-_card_stage_prior(x, stage), int(x["number"])))
+    ]
+    pass1_ids = _normalize_deck(pass1_specialists[code]["card_ids"])
+
+    # Round 0: Seed Tournament (20 pairs = 40 games/seed, CRN)
+    seeds = _generate_refinement_seeds(db, stage, univ_ids, pass1_specialists)
+    r0_stats = _eval_decks_parallel(
+        pool, _build_validation_opp_tasks(db, code, seeds, 20, 9700000 + map_idx * 5000), len(seeds), workers
+    )
+    best_r0_idx = max(range(len(seeds)), key=lambda i: _confirm_fitness(r0_stats[i]))
+    best_r0 = seeds[best_r0_idx]
+
+    # Round 1: Targeted 1-swap coordinate descent on best_r0
+    props1 = _propose_targeted_swaps(best_r0, prior_order, cards_by_id, max_per_slot=2)
+    cand_r1_list = [best_r0] + [p[2] for p in props1]
+    r1_stats = _eval_decks_parallel(
+        pool, _build_validation_opp_tasks(db, code, cand_r1_list, 16, 9720000 + map_idx * 5000), len(cand_r1_list), workers
+    )
+    base_fit1 = _confirm_fitness(r1_stats[0])
+    imp1 = [
+        (props1[i - 1][0], props1[i - 1][1], _confirm_fitness(r1_stats[i]), r1_stats[i])
+        for i in range(1, len(cand_r1_list))
+        if _confirm_fitness(r1_stats[i]) > base_fit1 + 0.002
+    ]
+    imp1.sort(key=lambda x: -x[2])
+
+    r15_raw: List[Tuple[int, ...]] = [univ_ids, best_r0]
+    if imp1:
+        lst1 = list(best_r0)
+        lst1[imp1[0][0]] = imp1[0][1]
+        r15_raw.append(_normalize_deck(lst1))
+        c2 = _build_combo_deck(best_r0, imp1, 2)
+        if c2 is not None:
+            r15_raw.append(c2)
+        c3 = _build_combo_deck(best_r0, imp1, 3)
+        if c3 is not None:
+            r15_raw.append(c3)
+    r15_cands = list(dict.fromkeys(r15_raw))
+
+    # Round 1.5: Mini-Elimination (24 pairs = 48 games/deck, CRN)
+    r15_stats = _eval_decks_parallel(
+        pool, _build_validation_opp_tasks(db, code, r15_cands, 24, 9740000 + map_idx * 5000), len(r15_cands), workers
+    )
+    best_r1 = r15_cands[max(range(len(r15_cands)), key=lambda i: _confirm_fitness(r15_stats[i]))]
+
+    # Round 2: Targeted 15-proposal polish on best_r1
+    props2 = _propose_targeted_swaps(best_r1, prior_order, cards_by_id, max_per_slot=1)
+    cand_r2_list = [best_r1] + [p[2] for p in props2]
+    r2_stats = _eval_decks_parallel(
+        pool, _build_validation_opp_tasks(db, code, cand_r2_list, 16, 9750000 + map_idx * 5000), len(cand_r2_list), workers
+    )
+    base_fit2 = _confirm_fitness(r2_stats[0])
+    imp2 = [
+        (props2[i - 1][0], props2[i - 1][1], _confirm_fitness(r2_stats[i]), r2_stats[i])
+        for i in range(1, len(cand_r2_list))
+        if _confirm_fitness(r2_stats[i]) > base_fit2 + 0.002
+    ]
+    imp2.sort(key=lambda x: -x[2])
+
+    final_raw: List[Tuple[int, ...]] = [univ_ids, pass1_ids, best_r0, best_r1]
+    if imp2:
+        lst2 = list(best_r1)
+        lst2[imp2[0][0]] = imp2[0][1]
+        final_raw.append(_normalize_deck(lst2))
+        c2_r2 = _build_combo_deck(best_r1, imp2, 2)
+        if c2_r2 is not None:
+            final_raw.append(c2_r2)
+    finalists = list(dict.fromkeys(final_raw))
+
+    # Round 3: High-Sample Independent Confirmation Gate (40 pairs = 80 games/finalist, CRN)
+    fin_stats = _eval_decks_parallel(
+        pool, _build_validation_opp_tasks(db, code, finalists, 40, 9770000 + map_idx * 5000), len(finalists), workers
+    )
+    univ_idx = finalists.index(univ_ids)
+    univ_stat = fin_stats[univ_idx]
+    univ_fit = _confirm_fitness(univ_stat)
+
+    best_idx = max(range(len(finalists)), key=lambda i: _confirm_fitness(fin_stats[i]))
+    top_cand = finalists[best_idx]
+    top_stat = fin_stats[best_idx]
+    top_fit = _confirm_fitness(top_stat)
+
+    if top_cand != univ_ids and top_fit >= univ_fit + 0.005:
+        chosen = top_cand
+        chosen_stat = top_stat
+    else:
+        chosen = univ_ids
+        chosen_stat = univ_stat
+
+    added = sorted(set(chosen) - set(univ_ids))
+    removed = sorted(set(univ_ids) - set(chosen))
+    dstats = _deck_stats(cards_by_id, chosen)
+    res = {
+        "map_code": code,
+        "name_zh": stage["name_zh"],
+        "name_en": stage["name_en"],
+        "card_ids": list(chosen),
+        "deck_stats": dstats,
+        "train_eval": chosen_stat,
+        "diff_vs_universal": {"added": added, "removed": removed},
+    }
+    cp_path.write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    dt = time.perf_counter() - t0
+    print(
+        f"  [{code:12s}] CONFIRM ({dt:4.1f}s): SpecWR={chosen_stat['wr']*100:5.1f}% "
+        f"(Univ={univ_stat['wr']*100:5.1f}%, NPC={chosen_stat['wr_npc']*100:5.1f}% "
+        f"V32={chosen_stat['wr_v31']*100:5.1f}% diff={chosen_stat['diff']:+5.1f}) "
+        f"cells={dstats['total_cells']} swaps=±{len(added)} -> {list(chosen)}",
+        flush=True,
+    )
+    return res
+
+
 def refine_specialists_from_universal(
     db: Dict[str, Any],
     opp_by_stage: Dict[str, List[Tuple[str, Tuple[int, ...], int]]],
     pass1_specialists: Dict[str, Any],
     universal: Dict[str, Any],
     workers: int,
+    target_map: Optional[str] = None,
+    force: bool = False,
 ) -> Dict[str, Any]:
     """Transfer-learning Stage-2B specialist refinement anchored by universal_optimal."""
     del opp_by_stage  # refinement matches the exact validation opponent mix via _build_validation_opp_tasks
@@ -932,125 +1187,18 @@ def refine_specialists_from_universal(
         for map_idx, stage in enumerate(db["stages"]):
             code = str(stage["code_name"])
             cp_path = _CHECKPOINT_DIR / f"refined_{code}.json"
-            if cp_path.exists():
+            if target_map is not None and code != target_map:
+                if cp_path.exists():
+                    refined[code] = json.loads(cp_path.read_text(encoding="utf-8"))
+                elif code in pass1_specialists:
+                    refined[code] = pass1_specialists[code]
+                continue
+            if cp_path.exists() and not force:
                 refined[code] = json.loads(cp_path.read_text(encoding="utf-8"))
                 print(f"  [{code:12s}] Loaded refined checkpoint -> {refined[code]['card_ids']}", flush=True)
                 continue
-
-            t0 = time.perf_counter()
-            prior_order = [
-                int(c["number"])
-                for c in sorted(db["cards"], key=lambda x: (-_card_stage_prior(x, stage), int(x["number"])))
-            ]
-            pass1_ids = _normalize_deck(pass1_specialists[code]["card_ids"])
-
-            # Round 0: Seed Tournament (20 pairs = 40 games/seed, CRN)
-            seeds = _generate_refinement_seeds(db, stage, univ_ids, pass1_specialists)
-            r0_stats = _eval_decks_parallel(
-                pool, _build_validation_opp_tasks(db, code, seeds, 20, 9700000 + map_idx * 5000), len(seeds), workers
-            )
-            best_r0_idx = max(range(len(seeds)), key=lambda i: _confirm_fitness(r0_stats[i]))
-            best_r0 = seeds[best_r0_idx]
-
-            # Round 1: Targeted 1-swap coordinate descent on best_r0 (<=31 cands x 16 pairs = 32 games)
-            props1 = _propose_targeted_swaps(best_r0, prior_order, cards_by_id, max_per_slot=2)
-            cand_r1_list = [best_r0] + [p[2] for p in props1]
-            r1_stats = _eval_decks_parallel(
-                pool, _build_validation_opp_tasks(db, code, cand_r1_list, 16, 9720000 + map_idx * 5000), len(cand_r1_list), workers
-            )
-            base_fit1 = _confirm_fitness(r1_stats[0])
-            imp1 = [
-                (props1[i - 1][0], props1[i - 1][1], _confirm_fitness(r1_stats[i]), r1_stats[i])
-                for i in range(1, len(cand_r1_list))
-                if _confirm_fitness(r1_stats[i]) > base_fit1 + 0.002
-            ]
-            imp1.sort(key=lambda x: -x[2])
-
-            r15_raw: List[Tuple[int, ...]] = [univ_ids, best_r0]
-            if imp1:
-                lst1 = list(best_r0)
-                lst1[imp1[0][0]] = imp1[0][1]
-                r15_raw.append(_normalize_deck(lst1))
-                c2 = _build_combo_deck(best_r0, imp1, 2)
-                if c2 is not None:
-                    r15_raw.append(c2)
-                c3 = _build_combo_deck(best_r0, imp1, 3)
-                if c3 is not None:
-                    r15_raw.append(c3)
-            r15_cands = list(dict.fromkeys(r15_raw))
-
-            # Round 1.5: Mini-Elimination (24 pairs = 48 games/deck, CRN)
-            r15_stats = _eval_decks_parallel(
-                pool, _build_validation_opp_tasks(db, code, r15_cands, 24, 9740000 + map_idx * 5000), len(r15_cands), workers
-            )
-            best_r1 = r15_cands[max(range(len(r15_cands)), key=lambda i: _confirm_fitness(r15_stats[i]))]
-
-            # Round 2: Targeted 15-proposal polish on best_r1 (16 pairs = 32 games/cand, CRN)
-            props2 = _propose_targeted_swaps(best_r1, prior_order, cards_by_id, max_per_slot=1)
-            cand_r2_list = [best_r1] + [p[2] for p in props2]
-            r2_stats = _eval_decks_parallel(
-                pool, _build_validation_opp_tasks(db, code, cand_r2_list, 16, 9750000 + map_idx * 5000), len(cand_r2_list), workers
-            )
-            base_fit2 = _confirm_fitness(r2_stats[0])
-            imp2 = [
-                (props2[i - 1][0], props2[i - 1][1], _confirm_fitness(r2_stats[i]), r2_stats[i])
-                for i in range(1, len(cand_r2_list))
-                if _confirm_fitness(r2_stats[i]) > base_fit2 + 0.002
-            ]
-            imp2.sort(key=lambda x: -x[2])
-
-            final_raw: List[Tuple[int, ...]] = [univ_ids, pass1_ids, best_r0, best_r1]
-            if imp2:
-                lst2 = list(best_r1)
-                lst2[imp2[0][0]] = imp2[0][1]
-                final_raw.append(_normalize_deck(lst2))
-                c2_r2 = _build_combo_deck(best_r1, imp2, 2)
-                if c2_r2 is not None:
-                    final_raw.append(c2_r2)
-            finalists = list(dict.fromkeys(final_raw))
-
-            # Round 3: High-Sample Independent Confirmation Gate (40 pairs = 80 games/finalist, CRN)
-            fin_stats = _eval_decks_parallel(
-                pool, _build_validation_opp_tasks(db, code, finalists, 40, 9770000 + map_idx * 5000), len(finalists), workers
-            )
-            univ_idx = finalists.index(univ_ids)
-            univ_stat = fin_stats[univ_idx]
-            univ_fit = _confirm_fitness(univ_stat)
-
-            best_idx = max(range(len(finalists)), key=lambda i: _confirm_fitness(fin_stats[i]))
-            top_cand = finalists[best_idx]
-            top_stat = fin_stats[best_idx]
-            top_fit = _confirm_fitness(top_stat)
-
-            if top_cand != univ_ids and top_fit >= univ_fit + 0.005:
-                chosen = top_cand
-                chosen_stat = top_stat
-            else:
-                chosen = univ_ids
-                chosen_stat = univ_stat
-
-            added = sorted(set(chosen) - set(univ_ids))
-            removed = sorted(set(univ_ids) - set(chosen))
-            dstats = _deck_stats(cards_by_id, chosen)
-            res = {
-                "map_code": code,
-                "name_zh": stage["name_zh"],
-                "name_en": stage["name_en"],
-                "card_ids": list(chosen),
-                "deck_stats": dstats,
-                "train_eval": chosen_stat,
-                "diff_vs_universal": {"added": added, "removed": removed},
-            }
-            cp_path.write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            refined[code] = res
-
-            dt = time.perf_counter() - t0
-            print(
-                f"  [{code:12s}] CONFIRM ({dt:4.1f}s): SpecWR={chosen_stat['wr']*100:5.1f}% "
-                f"(Univ={univ_stat['wr']*100:5.1f}%, NPC={chosen_stat['wr_npc']*100:5.1f}% "
-                f"V31={chosen_stat['wr_v31']*100:5.1f}% diff={chosen_stat['diff']:+5.1f}) "
-                f"cells={dstats['total_cells']} swaps=±{len(added)} -> {list(chosen)}",
-                flush=True,
+            refined[code] = _refine_single_stage(
+                pool, db, stage, map_idx, cards_by_id, univ_ids, pass1_specialists, workers
             )
 
     return refined
@@ -1090,16 +1238,25 @@ def run_blind_validation(
             g_idx = len(groups)
             groups.append((strat, code))
 
-            stage_npcs = [n for n in db["npcs"] if n["lv3_map"] == code]
-            # Disjoint unseen seed block: 9900000+ (80 games vs Official Lv.3 NPCs + 40 games vs V3.1 Master)
-            for p in range(40):
-                npc = stage_npcs[p % len(stage_npcs)]
-                opp_d = tuple(presets[npc["lv3_deck"]])
-                tasks.append((g_idx, code, d_ids, str(npc["lv3_ai_type"]), opp_d, 9900000 + m_idx * 1000 + p * 17, 1))
-            master_decks = [tuple(presets[n["lv3_deck"]]) for n in stage_npcs] + [titan_ids]
-            for p in range(20):
-                opp_d = master_decks[p % len(master_decks)]
-                tasks.append((g_idx, code, d_ids, "v31", opp_d, 9950000 + m_idx * 1000 + p * 17, 0))
+            # Disjoint unseen seed block: 9900000+ (80 NPC + 40 Master games on normal maps; realistic compact mix on <=145c)
+            if _is_compact_stage(st):
+                tasks.extend(
+                    _build_validation_opp_tasks(db, code, [d_ids], 60, 9900000 + m_idx * 5000)
+                )
+                # Map local g_idx=0 to the outer g_idx
+                for ti in range(len(tasks) - 60, len(tasks)):
+                    _, mc, did, wk, oid, sd, isn = tasks[ti]
+                    tasks[ti] = (g_idx, mc, did, wk, oid, sd, isn)
+            else:
+                stage_npcs = [n for n in db["npcs"] if n["lv3_map"] == code]
+                for p in range(40):
+                    npc = stage_npcs[p % len(stage_npcs)]
+                    opp_d = tuple(presets[npc["lv3_deck"]])
+                    tasks.append((g_idx, code, d_ids, str(npc["lv3_ai_type"]), opp_d, 9900000 + m_idx * 1000 + p * 17, 1))
+                master_decks = [tuple(presets[n["lv3_deck"]]) for n in stage_npcs] + [titan_ids]
+                for p in range(20):
+                    opp_d = master_decks[p % len(master_decks)]
+                    tasks.append((g_idx, code, d_ids, "v32", opp_d, 9950000 + m_idx * 1000 + p * 17, 0))
 
     print(f"\n=== Disjoint Blind 15-Map Validation ({len(tasks)*2} total games on {workers} workers, seed=9900000+) ===", flush=True)
     t0 = time.perf_counter()
@@ -1208,12 +1365,13 @@ def _load_existing_specialists(db: Dict[str, Any], prefer_refined: bool = False)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="V3.1 Tableturf 15-Map & Universal Deck Optimizer")
+    parser = argparse.ArgumentParser(description="V3.2 Tableturf 15-Map & Universal Deck Optimizer")
     parser.add_argument(
         "--mode",
-        choices=("all", "optimize-maps", "optimize-universal", "refine-specialists", "validate"),
+        choices=("all", "optimize-maps", "optimize-universal", "refine-specialists", "refine-map", "validate"),
         default="all",
     )
+    parser.add_argument("--map", default=None, help="Target map code for --mode refine-map (e.g. SmallSquare)")
     parser.add_argument("--workers", type=int, default=min(12, os.cpu_count() or 8))
     parser.add_argument("--db", default=str(_DEFAULT_DB_PATH))
     parser.add_argument("--out", default=str(_DEFAULT_OUT_PATH))
@@ -1232,7 +1390,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.mode in ("all", "optimize-universal"):
         print(f"\n=== Stage 1+2B: Optimizing Universal All-Map Deck ({workers} workers) ===", flush=True)
         universal = optimize_universal_deck(db, opp_by_stage, specialists, workers)
-    elif args.mode in ("refine-specialists", "validate"):
+    elif args.mode in ("refine-specialists", "refine-map", "validate"):
         cp_u = _CHECKPOINT_DIR / "universal_best.json"
         if not cp_u.exists():
             raise FileNotFoundError(f"Missing universal checkpoint {cp_u}; run --mode optimize-universal first.")
@@ -1240,10 +1398,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         universal = None
 
-    if args.mode in ("all", "refine-specialists"):
+    if args.mode in ("all", "refine-specialists", "refine-map"):
         assert universal is not None
-        print(f"\n=== Stage 2B: Transfer-Learning Specialist Refinement ({workers} workers) ===", flush=True)
-        specialists = refine_specialists_from_universal(db, opp_by_stage, specialists, universal, workers)
+        if args.mode == "refine-map":
+            if not args.map:
+                raise ValueError("--map is required when --mode refine-map")
+            print(f"\n=== Stage 2B: Re-refining {args.map} under V3.2 ({workers} workers) ===", flush=True)
+            specialists = refine_specialists_from_universal(
+                db, opp_by_stage, specialists, universal, workers, target_map=str(args.map), force=True
+            )
+        else:
+            print(f"\n=== Stage 2B: Transfer-Learning Specialist Refinement ({workers} workers) ===", flush=True)
+            specialists = refine_specialists_from_universal(db, opp_by_stage, specialists, universal, workers)
 
     if args.mode in ("all", "validate"):
         assert universal is not None
