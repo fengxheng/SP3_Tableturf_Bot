@@ -35,3 +35,4 @@ Thumbs.db
 captures/
 debug_output/
 platform/pc/configs/map_decks.json
+platform/browser/user_settings.json

@@ -1,0 +1,564 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tableturf Studio · 占地斗士监视与热控台</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <!-- Top Navigation & Global Status Header -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+            <rect x="2" y="2" width="9" height="9" rx="2" fill="#C8FF00"/>
+            <rect x="13" y="2" width="9" height="9" rx="2" fill="#7C5CFF"/>
+            <rect x="2" y="13" width="9" height="9" rx="2" fill="#C8FF00" fill-opacity="0.35" stroke="#C8FF00" stroke-width="1.5"/>
+            <rect x="13" y="13" width="9" height="9" rx="2" fill="#F59E0B"/>
+          </svg>
+        </span>
+        <div class="brand-text">
+          <span class="brand-title">Tableturf Studio</span>
+          <span class="brand-sub">占地斗士监视与热控台</span>
+        </div>
+      </div>
+
+      <div class="status-group">
+        <span id="hdrRunBadge" class="badge badge-neutral">
+          <span class="dot"></span>
+          <span id="hdrRunText">未启动</span>
+        </span>
+        <span id="hdrUsbBadge" class="badge badge-muted" title="STM32 USB HID 状态">
+          USB: <span id="hdrUsbText">未连接</span>
+        </span>
+      </div>
+    </div>
+
+    <div class="topbar-center">
+      <div class="telemetry-pill" title="当前识别地图">
+        <span class="pill-label">地图</span>
+        <span id="hdrMap" class="pill-val">--</span>
+      </div>
+      <div class="telemetry-pill" title="当前识别阶段或菜单界面">
+        <span class="pill-label">阶段</span>
+        <span id="hdrPhase" class="pill-val mono">IDLE</span>
+      </div>
+      <div class="telemetry-pill" title="当前自动任务进度">
+        <span class="pill-label">进度</span>
+        <span id="hdrProgress" class="pill-val mono">0 / ∞</span>
+      </div>
+      <div class="telemetry-pill" title="本次运行胜率">
+        <span class="pill-label">胜率</span>
+        <span id="hdrWinrate" class="pill-val mono">0.0%</span>
+      </div>
+    </div>
+
+    <div class="topbar-right">
+      <button id="btnStartStop" class="btn btn-secondary" type="button">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 3 20 12 6 21 6 3"/></svg>
+        <span id="btnStartStopText">启动监视</span>
+      </button>
+      <button id="btnAutoToggle" class="btn btn-lime" type="button" disabled title="快捷键: Space">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+        <span id="btnAutoText">自动对战</span>
+      </button>
+      <button id="btnEstop" class="btn btn-danger" type="button" disabled title="急停并清空按键队列 (快捷键: C)">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
+        <span>急停</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- Main Workspace -->
+  <main class="workspace">
+    <!-- Left Column: Video Monitor + Live Cards + Tabs -->
+    <section class="col-main">
+      <!-- 16:9 Live Video Viewport / Quick Launch -->
+      <div class="card video-card" id="videoCard">
+        <div class="video-viewport" id="videoViewport">
+          <!-- Idle / Quick-Launch Screen -->
+          <div id="launchOverlay" class="launch-overlay">
+            <div class="launch-panel">
+              <div class="launch-header">
+                <div class="launch-badge">快速启动向导</div>
+                <h2>连接采集卡与控制器，一键开启闭环监视</h2>
+                <p>无需手动拼接复杂命令行参数，对战 NPC、对局次数与卡组配置在右侧随时热修改。</p>
+              </div>
+
+              <div id="launchErrorBox" class="alert alert-error hidden"></div>
+
+              <div class="launch-grid">
+                <div class="field">
+                  <div class="field-label-row">
+                    <label for="launchSourceSelect">视频采集设备 / 媒体路径</label>
+                    <button id="btnRefreshDevices" class="btn-link" type="button" title="重新扫描视频采集卡与串口">
+                      <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+                      刷新设备
+                    </button>
+                  </div>
+                  <select id="launchSourceSelect" class="input"></select>
+                  <div class="custom-source-row">
+                    <input id="launchSourceCustom" class="input input-sm" type="text" placeholder="或输入设备关键字 (如 UVC02) / 本地视频或截图路径" />
+                  </div>
+                </div>
+
+                <div class="field">
+                  <div class="field-label-row">
+                    <label for="launchHidSelect">STM32 HID 手柄串口</label>
+                    <span class="hint-text">可选 · 不选则仅监视识别</span>
+                  </div>
+                  <select id="launchHidSelect" class="input"></select>
+                  <div class="launch-switches">
+                    <label class="switch-row">
+                      <input id="chkAutoStartPilot" type="checkbox" />
+                      <span>启动后立即开启自动对战</span>
+                    </label>
+                    <label class="switch-row">
+                      <input id="chkPairOnStart" type="checkbox" />
+                      <span>启动时发送 L+R+A 配对</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <div class="launch-actions">
+                <button id="btnLaunchStart" class="btn btn-lime btn-lg" type="button">
+                  <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="6 3 20 12 6 21 6 3"/></svg>
+                  立即启动实时监视
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Active MJPEG Stream -->
+          <img id="videoStream" class="video-stream hidden" alt="实时画面流" />
+
+          <!-- Floating Video HUD & Toolbar -->
+          <div id="videoHudTop" class="video-hud-top hidden">
+            <span id="streamModePill" class="hud-pill hud-pill-live">LIVE · DEBUG 叠加</span>
+            <span id="streamFpsPill" class="hud-pill mono">0.0 FPS</span>
+          </div>
+
+          <div id="videoToolbar" class="video-toolbar hidden">
+            <div class="toolbar-group">
+              <button id="btnToggleDebug" class="btn-glass active" type="button" title="切换调试叠加层 (快捷键: D)">
+                <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+                <span id="btnToggleDebugText">Debug 叠加: 开</span>
+              </button>
+              <select id="streamQualitySelect" class="select-glass" title="视频流分辨率/清晰度">
+                <option value="w=1280&q=78">720p 流畅</option>
+                <option value="w=1920&q=85">1080p 高清</option>
+                <option value="w=960&q=70">540p 极速</option>
+              </select>
+            </div>
+            <div class="toolbar-group">
+              <button id="btnSnapshot" class="btn-glass" type="button" title="保存原始帧与叠加截图 (快捷键: P)">
+                <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg>
+                截图
+              </button>
+              <button id="btnSaveMatch" class="btn-glass" type="button" title="永久保存本局数据与关键帧 (快捷键: S)">
+                <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+                保存本局
+              </button>
+              <button id="btnSwitchMap" class="btn-glass" type="button" title="手动切换下一个已标定地图 (快捷键: M)">
+                <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21"/><line x1="9" y1="3" x2="9" y2="18"/><line x1="15" y1="6" x2="15" y2="21"/></svg>
+                切图
+              </button>
+              <button id="btnFullscreen" class="btn-glass" type="button" title="全屏查看">
+                <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 4-Tile Telemetry Grid -->
+      <div class="telemetry-grid">
+        <div class="card tile">
+          <div class="tile-header">
+            <span class="tile-title">局面与手牌能量</span>
+            <span id="tileTurnBadge" class="tag tag-lime mono">T--</span>
+          </div>
+          <div class="tile-metrics">
+            <div><span class="m-lbl">我方 SP</span><strong id="tileMySp" class="m-val mono">0</strong></div>
+            <div><span class="m-lbl">敌方 SP</span><strong id="tileEnemySp" class="m-val mono">0</strong></div>
+            <div><span class="m-lbl">大招态</span><strong id="tileSpActive" class="m-val">关闭</strong></div>
+          </div>
+          <div id="tileHandStrip" class="hand-strip">
+            <span class="hand-empty">等待识别手牌...</span>
+          </div>
+        </div>
+
+        <div class="card tile">
+          <div class="tile-header">
+            <span class="tile-title">C99 AI 决策推荐</span>
+            <span id="tileAiScore" class="tag tag-indigo mono">--</span>
+          </div>
+          <div id="tileAiPrimary" class="ai-primary mono">等待回合决策...</div>
+          <div id="tileAiList" class="ai-sub-list"></div>
+        </div>
+
+        <div class="card tile">
+          <div class="tile-header">
+            <span class="tile-title">FSM 闭环与界面</span>
+            <span id="tileFsmState" class="tag tag-neutral mono">IDLE</span>
+          </div>
+          <div class="tile-kv">
+            <div class="kv-row"><span>当前界面</span><strong id="tileMenuScreen" class="mono">NONE</strong></div>
+            <div class="kv-row"><span>指令动作</span><strong id="tileFsmTarget" class="truncate">--</strong></div>
+            <div class="kv-row"><span>硬件队列</span><strong id="tileHidQueue" class="mono">Q:0 · Sent:0</strong></div>
+          </div>
+        </div>
+
+        <div class="card tile">
+          <div class="tile-header">
+            <span class="tile-title">本轮战绩与卡组</span>
+            <span id="tileNextAction" class="tag tag-amber mono">REMATCH</span>
+          </div>
+          <div class="tile-metrics">
+            <div><span class="m-lbl">胜</span><strong id="tileWins" class="m-val text-emerald mono">0</strong></div>
+            <div><span class="m-lbl">负</span><strong id="tileLosses" class="m-val text-red mono">0</strong></div>
+            <div><span class="m-lbl">平</span><strong id="tileDraws" class="m-val mono">0</strong></div>
+          </div>
+          <div class="tile-footer">
+            <span id="tileNpcNow" class="truncate">对手: 当前</span>
+            <span id="tileDeckNow" class="mono">卡组: 当前</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 3-Tab Utility Dock -->
+      <div class="card dock-card">
+        <div class="dock-tabs" role="tablist">
+          <button class="dock-tab active" data-tab="logs" type="button" role="tab">实时日志</button>
+          <button class="dock-tab" data-tab="stats" type="button" role="tab">胜率统计</button>
+          <button class="dock-tab" data-tab="controls" type="button" role="tab">遥控与高级设置</button>
+        </div>
+
+        <!-- Tab 1: Live Logs -->
+        <div id="tab-logs" class="tab-pane active">
+          <div class="pane-toolbar">
+            <div class="chip-group" id="logFilterGroup">
+              <button class="chip active" data-cat="ALL" type="button">全部</button>
+              <button class="chip" data-cat="SESSION" type="button">SESSION</button>
+              <button class="chip" data-cat="FSM" type="button">FSM</button>
+              <button class="chip" data-cat="STATS" type="button">STATS</button>
+              <button class="chip" data-cat="CONFIG" type="button">CONFIG</button>
+              <button class="chip" data-cat="HID" type="button">HID</button>
+            </div>
+            <div class="toolbar-right-sm">
+              <label class="switch-inline">
+                <input id="chkAutoScrollLog" type="checkbox" checked />
+                <span>自动滚动</span>
+              </label>
+              <button id="btnClearLogsUi" class="btn-xs" type="button">清屏</button>
+            </div>
+          </div>
+          <div id="logFeed" class="log-feed mono"></div>
+        </div>
+
+        <!-- Tab 2: Winrate Stats -->
+        <div id="tab-stats" class="tab-pane">
+          <div class="pane-toolbar wrap">
+            <div class="segmented segmented-sm" id="statsScopeSeg">
+              <button class="seg-btn active" data-scope="session" type="button">本次运行</button>
+              <button class="seg-btn" data-scope="history" type="button">历史累计</button>
+            </div>
+            <div class="chip-group" id="statsGroupSeg">
+              <button class="chip active" data-group="npc" type="button">按 NPC</button>
+              <button class="chip" data-group="npc_level" type="button">NPC×难度</button>
+              <button class="chip" data-group="map" type="button">按地图</button>
+              <button class="chip" data-group="deck" type="button">按卡组</button>
+              <button class="chip" data-group="map_deck" type="button">地图×卡组</button>
+            </div>
+            <div class="toolbar-right-sm">
+              <button id="btnRefreshStats" class="btn-xs" type="button">刷新</button>
+              <button id="btnExportStats" class="btn-xs btn-xs-accent" type="button">导出 MD/CSV</button>
+            </div>
+          </div>
+
+          <div id="statsSummaryBar" class="stats-summary-bar"></div>
+
+          <div class="stats-split">
+            <div class="stats-table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>分组</th>
+                    <th>补充</th>
+                    <th class="num">场次</th>
+                    <th class="num">胜/负/平</th>
+                    <th class="num">胜率</th>
+                  </tr>
+                </thead>
+                <tbody id="statsTableBody">
+                  <tr><td colspan="5" class="empty-cell">暂无统计数据</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="recent-matches-wrap">
+              <div class="subhead">最近对局记录</div>
+              <div id="recentMatchesList" class="recent-list">
+                <div class="empty-cell">暂无完赛对局</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 3: Virtual Gamepad & Advanced Runtime Settings -->
+        <div id="tab-controls" class="tab-pane">
+          <div class="controls-split">
+            <div class="gamepad-box">
+              <div class="subhead-row">
+                <span class="subhead">Switch 虚拟手柄遥控</span>
+                <button id="btnPairLr" class="btn-xs btn-xs-accent" type="button">L+R+A 一键配对</button>
+              </div>
+              <div class="gamepad-layout">
+                <div class="dpad-grid">
+                  <span></span>
+                  <button class="pad-btn" data-btn="UP" type="button">▲</button>
+                  <span></span>
+                  <button class="pad-btn" data-btn="LEFT" type="button">◀</button>
+                  <button class="pad-btn pad-center" data-btn="HOME" type="button" title="HOME">⌂</button>
+                  <button class="pad-btn" data-btn="RIGHT" type="button">▶</button>
+                  <span></span>
+                  <button class="pad-btn" data-btn="DOWN" type="button">▼</button>
+                  <span></span>
+                </div>
+                <div class="shoulder-col">
+                  <button class="pad-btn pad-wide" data-btn="L" type="button">L</button>
+                  <button class="pad-btn pad-wide" data-btn="R" type="button">R</button>
+                  <button class="pad-btn pad-wide" data-btn="PLUS" type="button">+</button>
+                </div>
+                <div class="abxy-grid">
+                  <span></span>
+                  <button class="pad-btn pad-face" data-btn="X" type="button">X</button>
+                  <span></span>
+                  <button class="pad-btn pad-face" data-btn="Y" type="button">Y</button>
+                  <span></span>
+                  <button class="pad-btn pad-face pad-a" data-btn="A" type="button">A</button>
+                  <span></span>
+                  <button class="pad-btn pad-face pad-b" data-btn="B" type="button">B</button>
+                  <span></span>
+                </div>
+              </div>
+            </div>
+
+            <div class="advanced-box">
+              <div class="subhead">运行与硬件参数（支持运行中热改）</div>
+              <div class="adv-switches">
+                <label class="switch-row"><input id="advSaveLosses" type="checkbox" /><span>自动保存败局数据</span></label>
+                <label class="switch-row"><input id="advAutoRecord" type="checkbox" /><span>启用单局数据缓存</span></label>
+                <label class="switch-row"><input id="advAutoMap" type="checkbox" /><span>自动识别并提取新地图</span></label>
+                <label class="switch-row"><input id="advSaveAutoMaps" type="checkbox" /><span>自动导出新提取地图</span></label>
+              </div>
+              <div class="adv-grid">
+                <label class="field-sm">
+                  <span>FPS 上限</span>
+                  <input id="advFpsLimit" class="input input-sm" type="number" min="1" max="120" step="1" />
+                </label>
+                <label class="field-sm">
+                  <span>按键按住 (ms)</span>
+                  <input id="advHoldMs" class="input input-sm" type="number" min="40" max="500" />
+                </label>
+                <label class="field-sm">
+                  <span>按键释放 (ms)</span>
+                  <input id="advReleaseMs" class="input input-sm" type="number" min="48" max="500" />
+                </label>
+                <label class="field-sm">
+                  <span>预览稳定 (ms)</span>
+                  <input id="advSettleMs" class="input input-sm" type="number" min="50" max="3000" />
+                </label>
+              </div>
+              <div class="adv-weights-row">
+                <select id="advWeightsSelect" class="input input-sm">
+                  <option value="">C99 内置默认权重</option>
+                </select>
+                <button id="btnReloadWeights" class="btn-xs" type="button">热重载权重</button>
+                <button id="btnApplyRuntime" class="btn-xs btn-xs-accent" type="button">应用运行参数</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Sidebar: Hot-Modifiable Strategy Control Panel -->
+    <aside class="col-sidebar">
+      <div class="card hot-panel">
+        <div class="hot-panel-head">
+          <div>
+            <div class="hot-title-row">
+              <h2>对战策略热控</h2>
+              <span id="dirtyBadge" class="sync-badge synced">已同步</span>
+            </div>
+            <p class="hot-sub">修改 NPC、局数、等级或卡组后点击应用，无需重启即可生效。</p>
+          </div>
+          <div class="hot-head-actions">
+            <button id="btnRevertHot" class="btn btn-ghost btn-sm" type="button" disabled>还原</button>
+            <button id="btnApplyHot" class="btn btn-lime btn-sm" type="button">
+              <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+              立即热生效
+            </button>
+          </div>
+        </div>
+
+        <div class="hot-body">
+          <!-- 1. Battle Mode -->
+          <div class="control-block">
+            <div class="block-label">对战模式</div>
+            <div class="segmented" id="npcModeSeg">
+              <button class="seg-btn active" data-mode="rematch" type="button">连战当前</button>
+              <button class="seg-btn" data-mode="fixed" type="button">指定 NPC</button>
+              <button class="seg-btn" data-mode="auto-switch" type="button">自动换人</button>
+            </div>
+          </div>
+
+          <!-- 2. NPC Selector -->
+          <div class="control-block" id="npcBlock">
+            <div class="block-label-row">
+              <span class="block-label">对战 NPC 选择</span>
+              <span id="npcModeHint" class="block-hint">当前对手直接续战</span>
+            </div>
+
+            <div id="npcPickerWrap" class="npc-picker-wrap">
+              <div id="npcChipGrid" class="npc-chip-grid"></div>
+              <div class="npc-manual-inputs">
+                <div id="singleNpcField" class="field-inline">
+                  <label for="inputNpcSingle">起始/目标 NPC:</label>
+                  <input id="inputNpcSingle" class="input input-sm" type="text" placeholder="编号或名称，如 3 或 独当一面水母" />
+                </div>
+                <div id="listNpcField" class="field-inline">
+                  <label for="inputNpcList">轮换序列/范围:</label>
+                  <input id="inputNpcList" class="input input-sm" type="text" placeholder="如 1,3,7 或 1-10（留空则顺序遍历道场）" />
+                </div>
+                <label id="loopNpcsRow" class="switch-row">
+                  <input id="chkLoopNpcs" type="checkbox" />
+                  <span>打完列表末尾后循环回第 1 个 NPC (--loop-npcs)</span>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <!-- 3. Difficulty Levels & Locked Level Policy -->
+          <div class="control-block">
+            <div class="block-label-row">
+              <span class="block-label">难度等级顺序</span>
+              <span class="block-hint">可多选依次推进</span>
+            </div>
+            <div class="level-row">
+              <div class="pill-toggle-group" id="levelButtons">
+                <button class="pill-btn active" data-lv="0" type="button">保持当前</button>
+                <button class="pill-btn" data-lv="1" type="button">Lv.1</button>
+                <button class="pill-btn" data-lv="2" type="button">Lv.2</button>
+                <button class="pill-btn" data-lv="3" type="button">Lv.3</button>
+              </div>
+              <input id="inputLevelsCustom" class="input input-xs mono" type="text" value="0" title="难度规格表达式" />
+            </div>
+
+            <div class="block-label-row mt-sm">
+              <span class="block-label">未解锁高难度策略</span>
+            </div>
+            <div class="segmented segmented-sm" id="lockedPolicySeg">
+              <button class="seg-btn active" data-pol="climb" type="button">爬级解锁</button>
+              <button class="seg-btn" data-pol="clamp" type="button">打最高已解锁</button>
+              <button class="seg-btn" data-pol="skip" type="button">跳过</button>
+            </div>
+          </div>
+
+          <!-- 4. Match Count Targets (Hot-Modifiable!) -->
+          <div class="control-block">
+            <div class="block-label-row">
+              <span class="block-label">对局次数目标（随时热改）</span>
+              <button id="btnResetCounters" class="btn-link" type="button" title="清零本轮已打/已胜计数">重置计数</button>
+            </div>
+
+            <div class="segmented segmented-sm mb-sm" id="countModeSeg">
+              <button class="seg-btn active" data-cnt="battles" type="button">按总局数计数</button>
+              <button class="seg-btn" data-cnt="wins" type="button">仅按胜场计数</button>
+            </div>
+
+            <!-- Live Progress Meter -->
+            <div class="progress-card">
+              <div class="progress-meta">
+                <span id="progGlobalText" class="mono">总进度: 0 / 无限</span>
+                <span id="progStageText" class="mono">阶段: 0 / 自动</span>
+              </div>
+              <div class="progress-track">
+                <div id="progBarFill" class="progress-fill" style="width: 0%"></div>
+              </div>
+            </div>
+
+            <div class="quota-grid">
+              <div class="quota-box">
+                <span class="quota-lbl">总目标 (0=无限)</span>
+                <div class="stepper">
+                  <button class="step-btn" data-target="max_battles" data-delta="-1" type="button">−</button>
+                  <input id="inputMaxBattles" class="step-input mono" type="number" min="0" max="99999" value="0" />
+                  <button class="step-btn" data-target="max_battles" data-delta="1" type="button">+</button>
+                </div>
+                <div class="preset-chips" id="maxPresets">
+                  <button class="chip-xs" data-val="0" type="button">无限</button>
+                  <button class="chip-xs" data-val="3" type="button">3</button>
+                  <button class="chip-xs" data-val="5" type="button">5</button>
+                  <button class="chip-xs" data-val="10" type="button">10</button>
+                  <button class="chip-xs" data-val="20" type="button">20</button>
+                  <button class="chip-xs chip-quick" data-add="5" type="button" title="在当前进度或目标基础上立即追加 5 场">+5</button>
+                  <button class="chip-xs chip-quick" data-add="10" type="button" title="在当前进度或目标基础上立即追加 10 场">+10</button>
+                </div>
+              </div>
+
+              <div class="quota-box">
+                <span class="quota-lbl">每阶段/NPC 目标 (0=自动)</span>
+                <div class="stepper">
+                  <button class="step-btn" data-target="battles_per_stage" data-delta="-1" type="button">−</button>
+                  <input id="inputStageBattles" class="step-input mono" type="number" min="0" max="99999" value="0" />
+                  <button class="step-btn" data-target="battles_per_stage" data-delta="1" type="button">+</button>
+                </div>
+                <div class="preset-chips" id="stagePresets">
+                  <button class="chip-xs" data-val="0" type="button">自动</button>
+                  <button class="chip-xs" data-val="1" type="button">1</button>
+                  <button class="chip-xs" data-val="3" type="button">3</button>
+                  <button class="chip-xs" data-val="5" type="button">5</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 5. Deck & Per-Map Specialization -->
+          <div class="control-block">
+            <div class="block-label-row">
+              <span class="block-label">默认卡组槽位</span>
+              <span class="block-hint">0 = 保持当前高亮</span>
+            </div>
+            <div class="deck-row">
+              <select id="selectDefaultDeck" class="input input-sm"></select>
+              <button id="btnToggleMapDecks" class="btn btn-secondary btn-sm" type="button">
+                分图专精 (<span id="mapDecksCount">0</span>)
+              </button>
+            </div>
+
+            <div id="mapDecksDrawer" class="map-decks-drawer hidden">
+              <div class="drawer-head">
+                <span>15 张官方地图专精槽位 (0=使用默认)</span>
+                <label class="switch-inline">
+                  <input id="chkPersistMapDecks" type="checkbox" />
+                  <span>同步写入 map_decks.json</span>
+                </label>
+              </div>
+              <div id="mapDecksList" class="map-decks-list"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

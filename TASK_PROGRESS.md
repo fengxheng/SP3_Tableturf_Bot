@@ -60,6 +60,12 @@ sp3/
 │   │   ├── deck_optimizer.py         # [Milestone 5.6] V3.1 多核并行通用/分图卡组进化+迁移精调与盲测验证器
 │   │   ├── nnue_trainer.py           # [Milestone 5.4] 纯 NumPy 并行自博弈生成与 STE 量化感知训练器 (L3-NNUE)
 │   │   └── tuner_sim.py              # [Milestone 3] 离线多图并行自博弈、跨 DLL 盲测与权重调参脚本
+│   ├── browser/                      # 网页版监视与策略热控制中心（零新增依赖，MJPEG + SSE）
+│   │   ├── server.py                 # Python 标准库 ThreadingHTTPServer（REST/MJPEG/SSE）与启动入口
+│   │   ├── web_runtime.py            # 线程安全采集/视觉/AI/FSM/会话工作线程与指令队列
+│   │   ├── web_config.py             # 用户配置持久化、参数校验与 SessionConfig 转换
+│   │   ├── start_web.bat             # Windows 一键启动网页端批处理入口
+│   │   └── static/                   # 离线可用现代深色控制台前端（HTML/CSS/JS）
 │   ├── stm32f103_hid/                # [Milestone 4] STM32F103C6T6 HORI Pokken USB HID 模拟手柄固件
 │   └── stm32f407/                    # [Milestone 4] STM32F407ZGT6 嵌入式适配层
 │       ├── hal_hid_gamepad.c
@@ -72,6 +78,7 @@ sp3/
     ├── test_pc_bridge_and_tuner.py
     ├── test_deck_optimizer.py        # [Milestone 5.6] 官方数据库/15图180°对称/特殊图仿真/最优卡组合法性单测
     ├── test_hid_serial.py
+    ├── test_browser_server.py        # 网页端后台热修改、MJPEG/SSE 流与 SessionAutomator 热更新单测
     └── test_core_c99.c               # [Milestone 2] C99 核心单测与跨语言协议校验
 ```
 
@@ -175,6 +182,16 @@ sp3/
 
 ## 4. 开发环境与运行方式
 
+### 网页版监视与热控台（推荐日常使用）
+- Windows 下可直接双击 `platform/browser/start_web.bat`，或在仓库根目录运行：
+  ```powershell
+  # 默认启动在 http://127.0.0.1:8765 并自动打开浏览器（支持在网页中选择采集卡、HID 串口并热改 NPC/局数/等级/卡组）
+  uv run python platform/browser/server.py
+
+  # 可选：指定端口、跳过自动弹窗、或在命令行预设初始采集源/串口并直接开始采集
+  uv run python platform/browser/server.py --port 8765 --auto-start --source UVC02 --hid-port COM6 --auto
+  ```
+
 ### PC 端 Python 环境（`uv` + `.venv/`）
 - 安装/同步依赖：`uv sync`
 - 运行 PC 视觉单元测试：`uv run pytest -v`
@@ -274,3 +291,4 @@ sp3/
 | 2026-11-25 | Vision & C99 FSM (四层防误识别与拒手自愈加固) | 基于实机截图 `snap_20261125_075431` / `075439` 定位回合结算黄光球误触发 `TURN_HAND` 污染 `prev_turn_board[12,9]=MY_NORMAL` 诱发非法大招死循环与单帧 OCR 导致 `enemy_sp` 漂移问题，完成 4 层协同加固：（1）`config.py` 与全部 6 份地图配置收紧乌贼光标阈值至 `(30,160,190)` / `130 px`，`hand_detector.py` 新增 `is_turn_hand_panel_active()` 联合守卫 `TURN_HAND`；（2）`board_detector.py` 新增非火焰高置信特殊格 12 帧自愈（绕过受污染 `prev_turn_board` 与配额耗尽）、`post_tb_new_tiles` 同回合防污染、回合防抖写冻结与 `pending_special_latch` 防闪烁；（3）`core/tableturf_fsm.h/.c` 与 `py_bridge.py` 新增同回合 8 条拒手黑名单、`Tableturf_FSM_NotifyMoveRejected()`、SP 双向切换确认与全拒手 `PASS` 兜底，`hand_detector.py` + `vision_extractor.py` 接入 3 帧红底拒手横幅快撤；（4）`hand_detector.py` 新增左上角敌方青色 SP 槽直读 `detect_enemy_sp()`，配合 `MatchDeckTracker(turn_debounce_frames=3)` 防单帧漂移；同步更新 `Doc/V2_02`、`Doc/V2_04`、`Doc/V2_05`（17/17 CTest + 52/52 pytest 全过，实机 `075431` 12 帧自愈与禁选非法 `(6,6)` 回归验证通过） | — |
 | 2026-11-25 | C99 AI V3.1 (实战败局复盘升级与重卡对称合练) | 基于 15 局近期实机败局/平局（`match_20261124_204247`~`20261125_085035`，180 回合）完成 C99 五项改进与 NNUE 增量重训：（1）`tableturf_ai.c` 堵住 `p_sp_waste` `sp_gained==1` 微卡大招漏洞并守护 `my_sp+1` 处 ≥8c 终结技，为同口袋不耗 SP 出 ≥10c 最大手牌增设 `big_div=3` 豁免，新增 `tt_effective_nnue_weight` T3 平滑过渡与 `threat_cnt==0` 对称 NNUE 兜底，收紧双大牌重抽门槛至 `total_cells >= 36`；（2）`tuner_sim.py` 与 `nnue_trainer.py` 加入 148 格实机 `titan_heavy` 卡组及 35% 纯对称重卡采样、`LegacyV30CoreBridge`（19 维 V3.0 ABI）与 `run_midgame_hoarding_check()`，合并 V3.0 3 代 + Gen-3 共 **`32,041` 局（`706,220` 局面）** 训练 `core/nnue_weights.h` 并标定固化 `w_nnue=(240,350,50)` 至 `tableturf_ai.c` / `default_weights.h` / `tuned_weights.json`（`verify-parity max_abs_diff = 0`，`tableturf_nnue.c.obj` 权重 `11,484 B` / `0 B` BSS、`tableturf_ai.c.obj bss = 20,832 B`）；（3）对冻结 V3.0 500 局标准盲测 **`51.10%`**、200 局 `titan_heavy` 盲测 **`51.25% (+0.77)`**，504 局对 Switch 1-Ply Lv.3 NPCs **`72.5% (+6.63)`**（对比 V3.0 `71.3%` 再增 `+1.2%`），15 局实机回放均耗 **`4.36 ms`**（峰值 `10.67 ms`，`223804 T5/T4` 均改出 `17c`、`212912`/`213413` 改判重抽），48 局对称 **`0.500 (+0.00)`**，18/18 CTest + 52/52 pytest 全过 | `9e6a54e` |
 | 2026-11-26 | Deck Optimization (全 15 图与通用卡组寻优) | 整合 `Leanny/splat3` v12.0.0（266 卡 / 30 NPC / 31 预设卡组）与 `TableturfBattleApp` 全 15 官方对称棋盘构建 [tableturf_db.py](platform/pc/tableturf_db.py) 与离线库 [tableturf_official_db.json](platform/pc/configs/tableturf_official_db.json)，向后兼容扩展 [tuner_sim.py](platform/pc/tuner_sim.py) 支持任意 `initial_board` 与真实官方卡组对局；实现 12 核 V3.1 闭环卡组优化器 [deck_optimizer.py](platform/pc/deck_optimizer.py)（全图联合进化 + 迁移学习分图精调 + 80 局高样本独立确认门控 + Fresh 卡无重复平替）导出 [optimal_decks.json](platform/pc/configs/optimal_decks.json) 与 [Doc/V2_06](Doc/V2_06_占地斗士全图与通用高胜率卡组优化报告.md)；在全新未见 `seed=9900000+` 7,200 局盲测中：通用卡组（153 格、55 SP、仅 3 Fresh）全图均胜率从重卡 `71.39%` 跃升至 **`84.17%`**（对 Lv.3 NPC **`92.12%`**，最弱图下限 `43.75% -> 70.00%`），分图专精达 **`85.25%`**（对 Lv.3 NPC **`93.62%`**，`SmallSquare 43.8% -> 77.9%` / `WDiamond 77.5% -> 83.8%` / `CenterHole 80.8% -> 91.2%`）；新增 [test_deck_optimizer.py](tests/test_deck_optimizer.py)，18/18 CTest + 56/56 pytest 全过 | — |
+| 2026-11-27 | Web Studio (`platform/browser/`) | 新增零额外依赖网页版监视与策略热控制中心 `platform/browser/`（`server.py` stdlib `ThreadingHTTPServer` + MJPEG + SSE、`web_runtime.py` 线程安全指令队列、`web_config.py` 持久化配置校验、`start_web.bat` 与现代化离线深色前端 `static/`），并在 `SessionAutomator` / `TableturfCoreFSM` 新增 `update_config()`、`reset_counters()`、`get_web_status()` 与 `set_timing()` 支持运行中随时热修改对战模式、17 名 NPC 列表/单选、难度等级、总/阶段局数目标、`+5/+10` 快捷加场及 15 图专精卡组；新增 `tests/test_browser_server.py` 4 项单测与端到端流式/热更验证（70/70 pytest 全过 + 浏览器实测零报错通过） | — |

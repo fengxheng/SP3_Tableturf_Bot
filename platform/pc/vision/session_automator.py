@@ -274,6 +274,7 @@ class SessionAutomator:
         self._match_outcome_recorded: bool = False
         self._post_battle_pending: bool = False
         self._climbing_to_unlock: bool = False
+        self._pending_level_switch: bool = False
 
         # NPC selection tracking
         self._pending_start_npc: Optional[NpcTarget] = (
@@ -419,6 +420,7 @@ class SessionAutomator:
         self._match_outcome_recorded = False
         self._post_battle_pending = False
         self._climbing_to_unlock = False
+        self._pending_level_switch = False
         self._pending_start_npc = self.config.start_npc if not self._npc_targets else None
         self._confirmed_on_target_npc = self._initial_npc_confirmed()
         self._want_next_sequential_npc = False
@@ -544,6 +546,18 @@ class SessionAutomator:
                 f"configured NPC {self.current_npc_target.label}"
             )
             return PostBattleAction.SWITCH_NPC
+
+        # 2b. If level schedule was hot-updated mid-battle on the same NPC, switch difficulty!
+        if self._pending_level_switch:
+            self._pending_level_switch = False
+            self.stats.stage_battles = 0
+            self.stats.stage_wins = 0
+            self._climbing_to_unlock = False
+            self._log(
+                f"Match #{self.stats.total_battles} ({outcome.name}) -> hot-updated level, "
+                f"switching SAME NPC to Lv.{self.current_target_level}"
+            )
+            return PostBattleAction.SWITCH_LEVEL
 
         # 3. If climbing a locked level: on WIN return to NPC_LEVEL_SELECT to check unlock!
         if self._climbing_to_unlock:
@@ -729,6 +743,7 @@ class SessionAutomator:
         self._entering_npc_from_list = False
         self._left_list_after_enter = False
         self._post_battle_pending = False
+        self._pending_level_switch = False
         self._result_enter_ms = None
         if menu_res.stable_frames < 3:
             return SessionStepResult()
@@ -1360,4 +1375,235 @@ class SessionAutomator:
             "target": f"Target: {tgt_npc} {tgt_lv}{deck_tag} | Next: {self._post_action.value}",
             "screen": screen_str,
             "last_log": log_ascii if self.last_log else "Waiting for menu or match result...",
+        }
+
+    def update_config(
+        self,
+        new_config: SessionConfig,
+        *,
+        reset_stage_progress: bool = False,
+    ) -> Dict[str, Any]:
+        """Hot-update session targets, levels, quotas, count_mode, or deck config without losing progress."""
+        old_cfg = self.config
+        old_levels = list(self._levels)
+        old_level_idx = self._level_idx
+        old_cur_lv = self.current_target_level
+        old_targets = list(self._npc_targets)
+        old_start = old_cfg.start_npc
+
+        self.config = new_config
+        new_levels = list(new_config.levels) if new_config.levels else [0]
+        new_targets = list(new_config.npc_targets)
+        npc_changed = (
+            (new_targets != old_targets)
+            or (new_config.start_npc != old_start)
+            or (
+                new_config.npc_mode != old_cfg.npc_mode
+                and (new_config.npc_mode != NpcMode.REMATCH or old_cfg.npc_mode != NpcMode.REMATCH)
+            )
+        )
+        levels_changed = new_levels != old_levels
+
+        if npc_changed:
+            self._npc_targets = new_targets
+            self._npc_target_idx = 0
+            self._pending_start_npc = new_config.start_npc if not new_targets else None
+            self._levels = new_levels
+            self._level_idx = 0
+            self.stats.stage_battles = 0
+            self.stats.stage_wins = 0
+            self._climbing_to_unlock = False
+            self._pending_level_switch = False
+            self._want_next_sequential_npc = False
+            self._want_wrap_to_top = False
+            self._reset_list_nav()
+
+            if new_config.npc_mode == NpcMode.REMATCH or self.current_npc_target is None:
+                self._confirmed_on_target_npc = True
+                if (
+                    levels_changed
+                    and self.current_target_level != 0
+                    and self.current_target_level != old_cur_lv
+                ):
+                    if self._in_battle:
+                        self._pending_level_switch = True
+                    else:
+                        self._post_action = PostBattleAction.SWITCH_LEVEL
+                elif not self._in_battle:
+                    self._post_action = PostBattleAction.REMATCH
+            else:
+                tgt = self.current_npc_target
+                matched = False
+                if (
+                    tgt.name
+                    and self._current_npc_name
+                    and self._matches_target_name(self._current_npc_name, tgt.name)
+                ):
+                    matched = True
+                elif (
+                    tgt.index is not None
+                    and self._known_list_idx is not None
+                    and self._known_list_idx == tgt.index
+                ):
+                    matched = True
+
+                if matched:
+                    self._confirmed_on_target_npc = True
+                    self._pending_start_npc = None
+                    if self.current_target_level > 0 and self.current_target_level != old_cur_lv:
+                        if self._in_battle:
+                            self._pending_level_switch = True
+                        else:
+                            self._post_action = PostBattleAction.SWITCH_LEVEL
+                    elif not self._in_battle:
+                        self._post_action = PostBattleAction.REMATCH
+                else:
+                    self._confirmed_on_target_npc = False
+                    if not self._in_battle:
+                        self._post_action = PostBattleAction.SWITCH_NPC
+
+            if self._global_limit_reached():
+                self._post_action = PostBattleAction.STOP
+            else:
+                self.session_completed = False
+        elif levels_changed:
+            preserve_idx = (
+                old_cur_lv != 0
+                and len(new_levels) > old_level_idx
+                and new_levels[: old_level_idx + 1] == old_levels[: old_level_idx + 1]
+            )
+            if preserve_idx:
+                self._levels = new_levels
+                self._level_idx = old_level_idx
+            else:
+                self._levels = new_levels
+                self._level_idx = 0
+                self.stats.stage_battles = 0
+                self.stats.stage_wins = 0
+                self._climbing_to_unlock = False
+                if self.current_target_level != 0 and self.current_target_level != old_cur_lv:
+                    if self._in_battle:
+                        self._pending_level_switch = True
+                    else:
+                        self._post_action = PostBattleAction.SWITCH_LEVEL
+
+            if self._global_limit_reached():
+                self._post_action = PostBattleAction.STOP
+            else:
+                self.session_completed = False
+                if self._post_action == PostBattleAction.STOP:
+                    self._post_action = PostBattleAction.REMATCH
+        else:
+            if reset_stage_progress:
+                self.stats.stage_battles = 0
+                self.stats.stage_wins = 0
+            if self._global_limit_reached():
+                self._post_action = PostBattleAction.STOP
+            else:
+                self.session_completed = False
+                if not self._in_battle:
+                    stage_quota = self.config.effective_battles_per_stage()
+                    _, s_prog = self.stats.progress_for(self.config.count_mode)
+                    if stage_quota > 0 and s_prog >= stage_quota:
+                        if self._post_action in (PostBattleAction.REMATCH, PostBattleAction.STOP):
+                            self._post_action = self._advance_schedule_after_stage()
+                    elif self._post_action == PostBattleAction.STOP:
+                        self._post_action = PostBattleAction.REMATCH
+
+        tgt_lbl = self.current_npc_target.label if self.current_npc_target else "current"
+        self._log(
+            f"Hot-updated config -> mode={new_config.npc_mode.value}, npc={tgt_lbl}, "
+            f"lv={self.current_target_level or 'cur'}, max={new_config.max_battles or 'inf'} "
+            f"{new_config.count_mode.value}, next={self._post_action.value}"
+        )
+        return {
+            "npc_changed": npc_changed,
+            "levels_changed": levels_changed,
+            "post_action": self._post_action.value,
+            "session_completed": self.session_completed,
+        }
+
+    def reset_counters(self) -> None:
+        """Reset cumulative battle/win/stage counters while keeping current schedule targets."""
+        self.stats = SessionStats()
+        self.session_completed = False
+        self._climbing_to_unlock = False
+        self._pending_level_switch = False
+        if self._post_action == PostBattleAction.STOP:
+            self._post_action = PostBattleAction.REMATCH
+        self._log("Hot-reset session counters")
+
+    def get_web_status(self, menu_res: Optional[MenuDetectionResult] = None) -> Dict[str, Any]:
+        """Return full UTF-8 session status dictionary for the browser monitoring UI."""
+        g_prog, s_prog = self.stats.progress_for(self.config.count_mode)
+        g_cap = self.config.max_battles
+        s_cap = self.config.effective_battles_per_stage()
+
+        tgt = self.current_npc_target
+        screen_name = menu_res.screen.name if menu_res is not None else "NONE"
+        screen_detail = ""
+        menu_npc_name = ""
+        menu_npc_level = 0
+        menu_max_unlocked = 0
+        if menu_res is not None:
+            sc = menu_res.screen
+            menu_npc_name = menu_res.npc_name or ""
+            menu_npc_level = int(menu_res.npc_level or 0)
+            menu_max_unlocked = int(menu_res.max_unlocked_level or 0)
+            if sc == MenuScreen.NPC_LEVEL_SELECT:
+                screen_detail = (
+                    f"Lv.{menu_res.npc_level}/{menu_res.max_unlocked_level} "
+                    f"[{menu_res.level_focus}]"
+                )
+            elif sc == MenuScreen.CONTINUE_DIALOG:
+                screen_detail = f"焦点: {menu_res.continue_focus or '-'}"
+            elif sc == MenuScreen.NPC_LIST:
+                idx_tag = f"#{self._known_list_idx}" if self._known_list_idx else "列表中"
+                screen_detail = f"{idx_tag} {menu_npc_name}".strip()
+            elif sc == MenuScreen.DECK_SELECT:
+                screen_detail = f"P{menu_res.deck_page + 1} S{menu_res.deck_slot + 1}"
+            elif sc == MenuScreen.RESULT_SCORE:
+                screen_detail = (
+                    f"{menu_res.match_outcome.name} (ready={int(menu_res.result_ready)})"
+                )
+            elif sc != MenuScreen.NONE:
+                screen_detail = sc.name
+
+        return {
+            "mode": self.config.npc_mode.value,
+            "completed": self.session_completed,
+            "in_battle": self._in_battle,
+            "count_mode": self.config.count_mode.value,
+            "max_battles": int(g_cap),
+            "battles_per_stage": int(self.config.battles_per_stage),
+            "effective_battles_per_stage": int(s_cap),
+            "global_progress": int(g_prog),
+            "stage_progress": int(s_prog),
+            "total_battles": int(self.stats.total_battles),
+            "total_wins": int(self.stats.total_wins),
+            "total_losses": int(self.stats.total_losses),
+            "total_draws": int(self.stats.total_draws),
+            "npcs_completed": int(self.stats.npcs_completed),
+            "last_outcome": self.stats.last_outcome.name,
+            "current_npc_name": self._current_npc_name,
+            "current_npc_target": tgt.label if tgt is not None else "",
+            "npc_targets": [t.label for t in self._npc_targets],
+            "npc_target_idx": int(self._npc_target_idx),
+            "levels": list(self._levels),
+            "level_idx": int(self._level_idx),
+            "current_target_level": int(self.current_target_level),
+            "climbing_to_unlock": bool(self._climbing_to_unlock),
+            "locked_level_policy": self.config.locked_level_policy.value,
+            "loop_npcs": bool(self.config.loop_npcs),
+            "post_action": self._post_action.value,
+            "active_deck_slot": int(self._active_deck_slot),
+            "active_deck_map_code": self._active_deck_map_code,
+            "default_deck": int(self.config.deck_slot),
+            "map_decks": dict(self.config.map_decks),
+            "screen": screen_name,
+            "screen_detail": screen_detail,
+            "menu_npc_name": menu_npc_name,
+            "menu_npc_level": menu_npc_level,
+            "menu_max_unlocked_level": menu_max_unlocked,
+            "last_log": self.last_log,
         }

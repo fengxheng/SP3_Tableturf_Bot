@@ -817,6 +817,11 @@ class TableturfCoreFSM:
             self._c_weights = weights.to_c()
             self._c_fsm.weights = ctypes.pointer(self._c_weights)
 
+    def set_timing(self, timing: FSMTimingConfig) -> None:
+        """Hot-swap the FSM button/verify timing configuration."""
+        self._c_timing = timing.to_c()
+        self._c_fsm.timing = self._c_timing
+
     def reset(self) -> None:
         """Reset C99 FSM to CTRL_IDLE and invoke HAL clear_queue()."""
         self._lib.Tableturf_FSM_Reset(ctypes.byref(self._c_fsm))
