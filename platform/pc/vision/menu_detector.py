@@ -27,6 +27,7 @@ import cv2
 import numpy as np
 
 from protocol import GamePhase
+from vision.result_npc_recognizer import ResultNpcRecognizer
 from vision.stage_catalog import StageCatalog, get_default_stage_catalog
 
 _NPC_MASK_W = 96
@@ -174,15 +175,27 @@ def extract_npc_name_mask(
 
 
 def _ncc_mask_similarity(a: np.ndarray, b: np.ndarray) -> float:
-    """Shift-tolerant (+/-2 px) normalized cross-correlation between two (H, W) uint8 masks."""
+    """Shift-tolerant (+/-2 px) NCC over foreground horizontal union (blocks zero-pad inflation)."""
     if a.shape != b.shape or a.size == 0:
         return 0.0
-    if int(np.count_nonzero(a > 20)) < 8 or int(np.count_nonzero(b > 20)) < 8:
+    fa = a > 20
+    fb = b > 20
+    if int(np.count_nonzero(fa)) < 8 or int(np.count_nonzero(fb)) < 8:
         return 0.0
-    padded = cv2.copyMakeBorder(
-        a.astype(np.float32), 2, 2, 2, 2, cv2.BORDER_CONSTANT, value=0.0
-    )
-    res = cv2.matchTemplate(padded, b.astype(np.float32), cv2.TM_CCOEFF_NORMED)
+    xa = np.nonzero(fa.any(axis=0))[0]
+    xb = np.nonzero(fb.any(axis=0))[0]
+    if len(xa) == 0 or len(xb) == 0:
+        return 0.0
+    wa = int(xa.max()) - int(xa.min()) + 1
+    wb = int(xb.max()) - int(xb.min()) + 1
+    if min(wa, wb) / float(max(wa, wb)) < 0.84:
+        return 0.0
+    x0 = max(0, min(int(xa.min()), int(xb.min())) - 1)
+    x1 = min(a.shape[1], max(int(xa.max()), int(xb.max())) + 2)
+    sa = a[:, x0:x1].astype(np.float32)
+    sb = b[:, x0:x1].astype(np.float32)
+    padded = cv2.copyMakeBorder(sa, 2, 2, 2, 2, cv2.BORDER_CONSTANT, value=0.0)
+    res = cv2.matchTemplate(padded, sb, cv2.TM_CCOEFF_NORMED)
     val = float(res.max())
     return val if np.isfinite(val) else 0.0
 
@@ -279,21 +292,36 @@ class NpcTemplateLibrary:
             return matches[0]
         return None
 
+    def has_name(self, name: str, catalog: Optional[StageCatalog] = None) -> bool:
+        """Return True if the given NPC name (or alias) is registered in this library."""
+        q = name.strip()
+        if not q:
+            return False
+        q_norm = catalog.normalize_npc_name(q) if catalog is not None else q
+        q_low = q.lower()
+        q_norm_low = q_norm.lower()
+        for e in self.entries:
+            for cand in (e.name, *e.aliases):
+                c_norm = catalog.normalize_npc_name(cand) if catalog is not None else cand
+                if cand.lower() == q_low or c_norm.lower() == q_norm_low:
+                    return True
+        return False
+
     def match_from_list(
-        self, frame_bgr: np.ndarray, min_score: float = 0.91
+        self, frame_bgr: np.ndarray, min_score: float = 0.89
     ) -> Tuple[str, float]:
         if not self.entries:
             return "", 0.0
         sample = extract_npc_name_mask(frame_bgr, self.LIST_HEADER_BOX, self.LIST_HEADER_ROT)
-        return self._match_mask(sample, min_score=min_score, min_margin=0.03)
+        return self._match_mask(sample, min_score=min_score, min_margin=0.04)
 
     def match_from_level_select(
-        self, frame_bgr: np.ndarray, min_score: float = 0.76
+        self, frame_bgr: np.ndarray, min_score: float = 0.85
     ) -> Tuple[str, float]:
         if not self.entries:
             return "", 0.0
         sample = extract_npc_name_mask(frame_bgr, self.LEVEL_HEADER_BOX, self.LEVEL_HEADER_ROT)
-        return self._match_mask(sample, min_score=min_score, min_margin=0.08)
+        return self._match_mask(sample, min_score=min_score, min_margin=0.05)
 
     def _match_mask(
         self, sample: np.ndarray, min_score: float, min_margin: float
@@ -344,11 +372,17 @@ class MenuDetector:
         debounce_frames: int = 3,
         npc_library: Optional[NpcTemplateLibrary] = None,
         stage_catalog: Optional[StageCatalog] = None,
+        nameplate_recognizer: Optional[ResultNpcRecognizer] = None,
     ) -> None:
         self.debounce_frames = max(1, int(debounce_frames))
         self.npc_library = npc_library if npc_library is not None else NpcTemplateLibrary()
         self.stage_catalog = (
             stage_catalog if stage_catalog is not None else get_default_stage_catalog()
+        )
+        self.nameplate_recognizer = (
+            nameplate_recognizer
+            if nameplate_recognizer is not None
+            else ResultNpcRecognizer.load(catalog=self.stage_catalog)
         )
 
         self._stable_screen: MenuScreen = MenuScreen.NONE
@@ -865,6 +899,58 @@ class MenuDetector:
     # Single-frame detection & debounced update
     # ------------------------------------------------------------------
 
+    def _recognize_dojo_npc(
+        self, frame_bgr: np.ndarray, *, is_level_select: bool
+    ) -> Tuple[str, float]:
+        """Identify Dojo NPC across all 30 official opponents using template + 30-NPC glyph recognizer."""
+        if is_level_select:
+            tmpl_raw, tmpl_score = self.npc_library.match_from_level_select(frame_bgr)
+            box = self.npc_library.LEVEL_HEADER_BOX
+            rot = self.npc_library.LEVEL_HEADER_ROT
+        else:
+            tmpl_raw, tmpl_score = self.npc_library.match_from_list(frame_bgr)
+            box = self.npc_library.LIST_HEADER_BOX
+            rot = self.npc_library.LIST_HEADER_ROT
+
+        tmpl_name = self.stage_catalog.normalize_npc_name(tmpl_raw) if tmpl_raw else ""
+
+        if not is_level_select and tmpl_name and tmpl_score >= 0.93:
+            return tmpl_name, tmpl_score
+
+        if not self.nameplate_recognizer.glyphs:
+            return tmpl_name, tmpl_score
+
+        glyph_m = self.nameplate_recognizer.recognize_banner(
+            frame_bgr,
+            box_1080=box,
+            rot_deg=rot,
+            char_pitch_ratio=0.86,
+            char_offset_ratio=0.0,
+        )
+        glyph_name = (
+            self.stage_catalog.normalize_npc_name(glyph_m.npc_name)
+            if glyph_m.npc_name
+            else ""
+        )
+
+        if glyph_name and not tmpl_name:
+            return glyph_name, glyph_m.score
+        if glyph_name and tmpl_name:
+            if glyph_name == tmpl_name:
+                return glyph_name, max(tmpl_score, glyph_m.score)
+            if not self.npc_library.has_name(glyph_name, self.stage_catalog):
+                return glyph_name, glyph_m.score
+            if tmpl_score >= 0.91:
+                return tmpl_name, tmpl_score
+            if glyph_m.margin >= 0.10:
+                return glyph_name, glyph_m.score
+            return "", max(tmpl_score, glyph_m.score)
+        if tmpl_name and not glyph_name:
+            if not is_level_select or tmpl_score >= 0.88:
+                return tmpl_name, tmpl_score
+            return "", tmpl_score
+        return "", max(tmpl_score, glyph_m.score)
+
     def detect_once(
         self,
         frame_bgr: np.ndarray,
@@ -879,7 +965,9 @@ class MenuDetector:
                 lvl_info = self._detect_npc_level_select(frame_bgr)
                 if lvl_info is not None:
                     cur_lv, max_lv, focus = lvl_info
-                    npc_name, npc_score = self.npc_library.match_from_level_select(frame_bgr)
+                    npc_name, npc_score = self._recognize_dojo_npc(
+                        frame_bgr, is_level_select=True
+                    )
                     return MenuDetectionResult(
                         screen=MenuScreen.NPC_LEVEL_SELECT,
                         raw_screen=MenuScreen.NPC_LEVEL_SELECT,
@@ -891,7 +979,9 @@ class MenuDetector:
                     )
                 list_max_lv = self._detect_npc_list(frame_bgr)
                 if list_max_lv is not None:
-                    npc_name, npc_score = self.npc_library.match_from_list(frame_bgr)
+                    npc_name, npc_score = self._recognize_dojo_npc(
+                        frame_bgr, is_level_select=False
+                    )
                     return MenuDetectionResult(
                         screen=MenuScreen.NPC_LIST,
                         raw_screen=MenuScreen.NPC_LIST,

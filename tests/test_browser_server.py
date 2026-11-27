@@ -242,6 +242,11 @@ def test_web_config_load_bootstrap_save_and_validation(tmp_path: Path) -> None:
     assert scfg.levels == [2, 3]
     assert scfg.count_mode == CountMode.WINS
 
+    # All 30 official NPCs + aliases resolve cleanly in WebRuntimeConfig
+    cfg_30 = reloaded.with_patch({"npc_list": "模仿水母,小萤,员工,竹英雄"})
+    scfg_30 = cfg_30.validate_and_build_session_config(npc_library=npc_lib)
+    assert [t.name for t in scfg_30.npc_targets] == ["模仿水母", "小萤", "员工", "竹荚雄"]
+
     with pytest.raises(ValueError):
         cfg.with_patch({"levels": "9"})
     with pytest.raises(ValueError):
@@ -302,7 +307,13 @@ def test_web_server_end_to_end_stream_sse_and_hot_config(tmp_path: Path) -> None
         st, boot = _http_json(port, "GET", "/api/bootstrap")
         assert st == 200 and boot["ok"] is True
         assert boot["state"]["status"] == "STOPPED"
-        assert len(boot["catalog"]["npcs"]) >= 17
+        assert len(boot["catalog"]["npcs"]) == 30
+        npc_names = [n["name"] for n in boot["catalog"]["npcs"]]
+        for expected_name in ("新手水母", "模仿水母", "员工", "竹荚雄", "水田"):
+            assert expected_name in npc_names
+        assert "竹英雄" not in npc_names
+        bamboo = next(n for n in boot["catalog"]["npcs"] if n["name"] == "竹荚雄")
+        assert "竹英雄" in bamboo["aliases"]
         assert len(boot["catalog"]["stages"]) == 15
 
         st_bad, bad_res = _http_json(port, "POST", "/api/config/session", {"levels": "8"})

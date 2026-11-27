@@ -347,12 +347,16 @@ class WebRuntimeConfig:
             raise ValueError(f"难度配置无效 ('{self.levels}'): {exc}") from exc
 
         try:
-            npc_list_targets = parse_npc_spec(self.npc_list, npc_library)
+            npc_list_targets = parse_npc_spec(
+                self.npc_list, npc_library, stage_catalog=cat
+            )
         except ValueError as exc:
             raise ValueError(f"NPC 列表配置无效 ('{self.npc_list}'): {exc}") from exc
 
         try:
-            single_npc_targets = parse_npc_spec(self.npc, npc_library)
+            single_npc_targets = parse_npc_spec(
+                self.npc, npc_library, stage_catalog=cat
+            )
         except ValueError as exc:
             raise ValueError(f"目标 NPC 配置无效 ('{self.npc}'): {exc}") from exc
 

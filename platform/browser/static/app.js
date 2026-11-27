@@ -218,7 +218,9 @@
       chip.className = "npc-chip";
       chip.dataset.index = String(npc.index);
       chip.dataset.name = npc.name;
-      chip.title = npc.stage_name_zh ? `主场地图: ${npc.stage_name_zh}` : "";
+      const stageTitle = npc.stage_name_zh ? `主场地图: ${npc.stage_name_zh}` : "";
+      const enTitle = npc.name_en ? (stageTitle ? ` · ${npc.name_en}` : npc.name_en) : "";
+      chip.title = `${stageTitle}${enTitle}`;
       chip.innerHTML = `<span class="idx">#${npc.index}</span><span>${npc.name}</span>`;
       chip.addEventListener("click", () => onNpcChipClick(npc));
       grid.appendChild(chip);

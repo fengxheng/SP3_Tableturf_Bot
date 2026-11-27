@@ -33,8 +33,9 @@ from vision.menu_detector import (
     MenuDetector,
     MenuScreen,
     NpcTemplateLibrary,
+    _ncc_mask_similarity,
 )
-from vision.result_npc_recognizer import ResultNpcRecognizer
+from vision.result_npc_recognizer import ResultNpcMatch, ResultNpcRecognizer, ResultNpcVoter
 from vision.session_automator import (
     NpcMode,
     NpcTarget,
@@ -161,7 +162,8 @@ def test_stage_catalog_lookup_map_configs_and_npc_aliases() -> None:
     assert cat.resolve_npc_stage("丹尼", 2).code_name == "IShape"
 
     tmpl_lib = NpcTemplateLibrary.load(_PC_DIR / "configs" / "npc_templates.json")
-    assert tmpl_lib.resolve_query_name("竹荚雄") == "竹英雄"
+    assert tmpl_lib.resolve_query_name("竹荚雄") == "竹荚雄"
+    assert tmpl_lib.resolve_query_name("竹英雄") == "竹荚雄"
 
     # Match all local calibrated map_config_*.json files (including flipped Zigzag/SShape)
     configs_dir = _PC_DIR / "configs"
@@ -1003,6 +1005,7 @@ def test_winrate_tracker_phantom_in_match_and_result_npc_attribution(tmp_path: P
     assert r_bad.npc_name == ""
 
     # 4. Mid-battle start with unconfirmed default map infers both NPC & canonical stage
+    #    and carries inferred NPC into subsequent REMATCH unless overridden or left via NPC_LIST
     tracker.on_battle_frame(
         TableturfStatePacket(game_phase=GamePhase.TURN_HAND, turn_left=10),
         square_cfg,
@@ -1014,6 +1017,33 @@ def test_winrate_tracker_phantom_in_match_and_result_npc_attribution(tmp_path: P
     assert r_mid.npc_name == "椰子蟹先生"
     assert r_mid.map_code == "Square"
     assert r_mid.map_name_zh == "正方广场"
+
+    # Consecutive REMATCH on Square where WIN! confetti obscures nameplate -> keeps '椰子蟹先生'!
+    real_square_cfg = MapConfig.load(_PC_DIR / "configs" / "map_config_auto_15x15_225c_eef899.json")
+    tracker.on_battle_frame(
+        TableturfStatePacket(game_phase=GamePhase.TURN_HAND, turn_left=12),
+        real_square_cfg,
+        map_confirmed=True,
+        now=260.0,
+    )
+    r_rematch = tracker.record_result("WIN", now=300.0, result_npc_name="")
+    assert r_rematch is not None
+    assert r_rematch.npc_name == "椰子蟹先生"
+
+    # Even if previous match was inferred, a direct RESULT_SCORE recognition on same map overrides it cleanly
+    tracker.on_battle_frame(
+        TableturfStatePacket(game_phase=GamePhase.TURN_HAND, turn_left=12),
+        real_square_cfg,
+        map_confirmed=True,
+        now=310.0,
+    )
+    r_override = tracker.record_result("WIN", now=350.0, result_npc_name="花笠")
+    assert r_override is not None
+    assert r_override.npc_name == "花笠"
+
+    # Visiting NPC_LIST clears inferred REMATCH NPC
+    tracker.on_npc_list("")
+    assert tracker._pending_npc_name == ""
 
     # 5. MatchAutoRecorder phantom pre-play sync + RESULT_SCORE npc_name enrichment in meta.json
     rec_root = tmp_path / "matches"
@@ -1047,33 +1077,39 @@ def test_result_npc_recognizer_synthetic_and_real_captures() -> None:
     rec = ResultNpcRecognizer.load(catalog=cat)
     assert len(rec.glyphs) == 54
 
-    # 1. Synthetic 1080p RESULT_SCORE nameplates (CI-safe without debug_output captures)
-    synthetic_cases = [
-        ("员工", "SmallSquare"),
-        ("竹荚雄", "SmallSquare"),
-        ("独当一面水母", "Zigzag"),
-        ("鬼福", "Zigzag"),
-        ("模仿水母", "Rectangle"),
-        ("椰子蟹先生", "Square"),
-        ("小拟", "Square"),
-        ("脉子", "CenterHole"),
-        ("刺冠", "CenterHole"),
-        ("小萤", "SShape"),
-        ("小葵", "SShape"),
-        ("鱼干", "Cross"),
-    ]
-    for name, stage_code in synthetic_cases:
+    # 1. Synthetic 1080p RESULT_SCORE nameplates across ALL 30 official NPCs (CI-safe)
+    for npc in cat.npcs:
+        name = cat.npc_display_name(npc)
+        stage_code = npc.maps[-1] if npc.maps else ""
         frame = _make_synthetic_result_nameplate_frame(rec, name)
         m_st = rec.recognize(frame, stage_code=stage_code)
         m_all = rec.recognize(frame, stage_code="")
         assert m_st.npc_name == name, f"stage={stage_code} got {m_st}"
         assert m_all.npc_name == name, f"unconstrained got {m_all}"
 
+        # Detached bright white confetti inside ROI must not break recognition
+        confetti_frame = frame.copy()
+        cv2.rectangle(confetti_frame, (145, 222), (160, 238), (246, 246, 246), -1)
+        cv2.rectangle(confetti_frame, (520, 225), (534, 241), (246, 246, 246), -1)
+        m_conf = rec.recognize(confetti_frame, stage_code="")
+        assert m_conf.npc_name == name, f"confetti test {name}: got {m_conf}"
+
     # Blank/dark screen must reject cleanly
     dark = np.zeros((1080, 1920, 3), dtype=np.uint8)
     assert rec.recognize(dark, stage_code="SmallSquare").npc_name == ""
 
-    # 2. Real Switch RESULT_SCORE captures on disk (WIN + all 25 recorded LOSE matches)
+    # Multi-frame ResultNpcVoter recovers true NPC across occluded + clean frames
+    voter = ResultNpcVoter()
+    voter.observe(ResultNpcMatch())
+    voter.observe(ResultNpcMatch(npc_name="模仿水母", score=0.61, margin=0.14))
+    voter.observe(ResultNpcMatch())
+    assert voter.observations_count == 3
+    assert voter.best_npc_name() == "模仿水母"
+    voter.reset()
+    assert voter.observations_count == 0
+    assert voter.best_npc_name() == ""
+
+    # 2. Real Switch RESULT_SCORE captures on disk (WIN + all recorded LOSE matches)
     win_snap = _ROOT / "debug_output" / "snap_20261120_000910_raw.png"
     if win_snap.is_file():
         win_img = cv2.imread(str(win_snap))
@@ -1106,6 +1142,9 @@ def test_result_npc_recognizer_synthetic_and_real_captures() -> None:
         "match_20261126_162552_auto_15x15_225c_eef899_LOSE": ("椰子蟹先生", "Square"),
         "match_20261126_163617_auto_16x16_240c_4ce1cb_LOSE": ("脉子", "CenterHole"),
         "match_20261126_170513_auto_25x17_249c_0fdb02_LOSE": ("小评审", "WDiamond"),
+        "match_20261127_013547_auto_25x17_245c_b922c0_LOSE": ("小葵", "SShape"),
+        "match_20261127_005840_main_street_LOSE": ("模仿水母", "Rectangle"),
+        "match_20261127_083124_auto_10x10_100c_72d1c2_LOSE": ("竹荚雄", "SmallSquare"),
     }
     for dir_name, (exp_npc, exp_stage) in expected_real_matches.items():
         kf = _ROOT / "debug_output" / "matches" / dir_name / "keyframes" / "result_lose_raw.png"
@@ -1115,3 +1154,85 @@ def test_result_npc_recognizer_synthetic_and_real_captures() -> None:
             m_all = rec.recognize(img, stage_code="")
             assert m_st.npc_name == exp_npc, f"{dir_name} stage={exp_stage}: {m_st}"
             assert m_all.npc_name == exp_npc, f"{dir_name} unconstrained: {m_all}"
+
+
+def _draw_dojo_banner_name(
+    frame: np.ndarray,
+    rec: ResultNpcRecognizer,
+    name: str,
+    box_1080: Tuple[int, int, int, int],
+    rot_deg: float,
+) -> None:
+    """Render a synthetic tilted Dojo header nameplate inside box_1080."""
+    x1, y1, x2, y2 = box_1080
+    bw, bh = x2 - x1, y2 - y1
+    canvas = np.full((bh, bw, 3), (22, 22, 24), dtype=np.uint8)
+    char_w, char_h, pitch = 30, 36, 30
+    total_w = len(name) * pitch
+    ox = (bw - total_w) // 2
+    oy = (bh - char_h) // 2
+    for idx, ch in enumerate(name):
+        g = rec.glyphs[ch]
+        rs = cv2.resize(g, (char_w, char_h), interpolation=cv2.INTER_AREA)
+        cx = ox + idx * pitch
+        patch = canvas[oy : oy + char_h, cx : cx + char_w]
+        patch[rs > 110] = (245, 245, 245)
+    # Apply the inverse game tilt so MenuDetector's deskew aligns it horizontally
+    mat = cv2.getRotationMatrix2D((bw * 0.5, bh * 0.5), -rot_deg, 1.0)
+    tilted = cv2.warpAffine(canvas, mat, (bw, bh), borderValue=(22, 22, 24))
+    frame[y1:y2, x1:x2] = tilted
+
+
+def test_stage_catalog_30_npcs_queries_and_dojo_banner_recognition() -> None:
+    cat = get_default_stage_catalog()
+    rec = ResultNpcRecognizer.load(catalog=cat)
+    lib = NpcTemplateLibrary.load(_PC_DIR / "configs" / "npc_templates.json")
+
+    official = cat.official_npc_catalog()
+    assert len(official) == 30
+    assert [item["index"] for item in official] == list(range(1, 31))
+    assert cat.resolve_npc_query("竹英雄") == "竹荚雄"
+    assert cat.resolve_npc_query("竹荚雄") == "竹荚雄"
+    assert cat.resolve_npc_query("阿母") == "员工"
+    assert cat.resolve_npc_query("员工") == "员工"
+    assert cat.resolve_npc_query("模仿") == "模仿水母"
+    assert cat.resolve_npc_query("豆豆") == "豆豆武器子"
+    assert cat.resolve_npc_query("Clone Jelly") == "模仿水母"
+
+    # Cross-pair NCC on npc_templates.json stays strictly below false-match threshold 0.85
+    for i, a in enumerate(lib.entries):
+        for j, b in enumerate(lib.entries):
+            if j > i:
+                assert _ncc_mask_similarity(a.mask, b.mask) < 0.85, f"{a.name} vs {b.name}"
+
+    # MenuDetector recognizes unregistered official NPCs on tilted NPC_LIST (-4.5°) and NPC_LEVEL_SELECT (+1.4°)
+    md = MenuDetector(debounce_frames=1, npc_library=lib, stage_catalog=cat, nameplate_recognizer=rec)
+    for npc_name in ("模仿水母", "员工", "小萤", "椰子蟹先生"):
+        # Synthetic NPC_LIST frame
+        list_f = np.full((1080, 1920, 3), (80, 190, 220), dtype=np.uint8)
+        px_mag = cv2.cvtColor(np.array([[[150, 190, 210]]], dtype=np.uint8), cv2.COLOR_HSV2BGR)[0, 0]
+        cv2.rectangle(list_f, (1335, 30), (1900, 92), (18, 18, 20), -1)
+        cv2.rectangle(list_f, (1355, 42), (1475, 80), (int(px_mag[0]), int(px_mag[1]), int(px_mag[2])), -1)
+        cv2.rectangle(list_f, (45, 978), (245, 1044), (92, 92, 92), -1)
+        cv2.rectangle(list_f, (1640, 978), (1870, 1044), (92, 92, 92), -1)
+        cv2.rectangle(list_f, (760, 225), (1305, 840), (20, 20, 22), -1)
+        cv2.rectangle(list_f, (1340, 305), (1755, 735), (22, 22, 24), -1)
+        _draw_dojo_banner_name(list_f, rec, npc_name, lib.LIST_HEADER_BOX, lib.LIST_HEADER_ROT)
+        res_list = md.detect_once(list_f)
+        assert res_list.screen == MenuScreen.NPC_LIST
+        assert res_list.npc_name == npc_name, f"NPC_LIST failed for {npc_name}: {res_list}"
+
+        # Synthetic NPC_LEVEL_SELECT frame
+        lvl_f = np.full((1080, 1920, 3), (60, 40, 70), dtype=np.uint8)
+        cv2.rectangle(lvl_f, (1335, 30), (1900, 92), (18, 18, 20), -1)
+        cv2.rectangle(lvl_f, (1355, 42), (1475, 80), (int(px_mag[0]), int(px_mag[1]), int(px_mag[2])), -1)
+        cv2.rectangle(lvl_f, (45, 978), (245, 1044), (92, 92, 92), -1)
+        cv2.rectangle(lvl_f, (175, 385), (565, 820), (22, 22, 24), -1)
+        cv2.rectangle(lvl_f, (1265, 410), (1755, 725), (20, 20, 22), -1)
+        purp_bar = _hsv_bgr(140, 180, 190)
+        cv2.rectangle(lvl_f, (1345, 462), (1665, 518), purp_bar, -1)
+        cv2.rectangle(lvl_f, (1405, 632), (1620, 712), _hsv_bgr(36, 215, 240), -1)
+        _draw_dojo_banner_name(lvl_f, rec, npc_name, lib.LEVEL_HEADER_BOX, lib.LEVEL_HEADER_ROT)
+        res_lvl = md.detect_once(lvl_f)
+        assert res_lvl.screen == MenuScreen.NPC_LEVEL_SELECT
+        assert res_lvl.npc_name == npc_name, f"NPC_LEVEL_SELECT failed for {npc_name}: {res_lvl}"

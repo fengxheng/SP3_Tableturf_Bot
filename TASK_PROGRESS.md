@@ -33,7 +33,8 @@ sp3/
 │   │   │   ├── map_config_default.json      # 默认 1080p 标定配置（已对齐 Main Street）
 │   │   │   ├── map_config_main_street.json  # 正直大道 (Main Street) 精标配置
 │   │   │   ├── map_config_thunder_point.json# 闪电角 (Thunder Point) 精标配置
-│   │   │   ├── npc_templates.json           # 17 名实机采集道场 NPC 名称模板库
+│   │   │   ├── npc_templates.json           # 17 名实机采集道场 NPC 名称模板库（索引已对齐 v1200 官方 30-NPC 顺序）
+│   │   │   ├── npc_char_glyphs.json         # 30 名官方 NPC 54 字符 v2 抗锯齿灰度字模库（32x32）
 │   │   │   ├── turn_templates.json          # 1~12 回合 32x32 二值位图模板（uint32[32]）
 │   │   │   ├── tableturf_official_db.json   # Splatoon 3 v12.0.0 全量官方数据库（266卡/15图/30NPC/31卡组）
 │   │   │   └── optimal_decks.json           # V3.1 通用最优卡组与全 15 图专精卡组及 7,200 局盲测结果
@@ -48,8 +49,11 @@ sp3/
 │   │   │   ├── board_detector.py     # 27x27 棋盘分类/预览解耦、墙掩码、persistent_special 锁存与自愈
 │   │   │   ├── preview_tracker.py    # 干净底盘帧差 + matchTemplate + IoU 预览锚点定位
 │   │   │   ├── map_detector.py       # 已知地图快匹配 + 未知新图在线免配提取与自动导出缓存
-│   │   │   ├── menu_detector.py      # 7 类对局外道场/结算/弹窗界面识别器与 NPC 名称模板匹配
+│   │   │   ├── menu_detector.py      # 7 类对局外道场/结算/弹窗界面识别器、模板匹配与 30-NPC 铭牌字模兜底
+│   │   │   ├── result_npc_recognizer.py # 30 NPC 结算/道场倾斜铭牌灰度字模识别器与多帧加权投票 ResultNpcVoter
+│   │   │   ├── stage_catalog.py      # 官方 v1200 15 图 / 30 NPC 目录、别名解析与场地-NPC 映射
 │   │   │   ├── session_automator.py  # 全视觉闭环多局续战、同 NPC 切级与自动切换 NPC 会话调度器
+│   │   │   ├── winrate_stats.py      # 跨局胜率统计持久化、REMATCH 推算 NPC 继承与多源归因
 │   │   │   ├── match_recorder.py     # 轻量异步单局数据缓存器（`s` 键手动保存 / `--save-losses` 失败局自动保存）
 │   │   │   ├── debug_overlay.py      # 1080p 调试覆盖层绘制（含 6 槽光标、AI Top-4、FSM 与 Session HUD）
 │   │   │   └── transport.py          # UDP / UART(Serial) / 离线录制发送后端
@@ -75,6 +79,7 @@ sp3/
 └── tests/                            # 自动化单元测试（PC 视觉/菜单 + HID + 桥接调参 + C99 核心单测）
     ├── test_pc_vision.py
     ├── test_menu_and_session.py      # 局外界面识别、多局续战/切级/切 NPC 与实机回归测试
+    ├── test_map_decks_and_stats.py   # 15 图分图卡组、30 NPC 识别/投票与跨局胜率统计单测
     ├── test_pc_bridge_and_tuner.py
     ├── test_deck_optimizer.py        # [Milestone 5.6] 官方数据库/15图180°对称/特殊图仿真/最优卡组合法性单测
     ├── test_hid_serial.py
@@ -149,7 +154,7 @@ sp3/
 - [x] **1.12 Milestone 1 后续增强项（非阻塞 Backlog，联调阶段按需补齐）**
   - [x] **Special Attack 发动上盘态预览框跟踪（`000810` / `015721` 场景）**：已通过双干净底盘快照（常规 `clean_board_lab` + 压暗态 `clean_special_board_lab` 自动择优对比）彻底解决 Special 上盘时整盘误亮绿框问题，同时校准碰撞银灰墙壁 Lab 色卡（`[175, 128, 128]`）。
   - [x] **`deck_info` 牌库宏观特征记牌器**：已在 `platform/pc/vision/deck_tracker.py` 实现 `MatchDeckTracker`（单局自学习 15 张卡组 + 回合步进追踪 `enemy_sp` 并支持切牌自动失效），实时填充 `has_1cell_card / has_2cell_card / rem_big_cards / enemy_sp` 并接入 `VisionExtractor`。
-  - [x] **多局连续自动挂机菜单 & NPC/等级自动化流程**：新增 `vision/menu_detector.py`、`vision/session_automator.py` 与 17 NPC 实机模板库 `configs/npc_templates.json`，完整闭环支持结算胜负判别、经验/升级/奖励弹窗跳过、「要继续对战吗？」续战/取消视觉确认、「请选择牌组」（含 `--deck 1..32` 翻页选组）、NPC 对话气泡推进、同 NPC 切等级（`--levels 1,2,3` + 未解锁等级 `climb/clamp/skip` 策略）、指定 NPC（索引或名称）与自动切换 NPC（列表/范围/顺序遍历 + `--loop-npcs`），支持按局数或胜场数（`--max-battles` / `--battles-per-stage` / `--count-mode`）自动停机。
+  - [x] **多局连续自动挂机菜单 & NPC/等级自动化流程**：新增 `vision/stage_catalog.py`、`vision/menu_detector.py`、`vision/result_npc_recognizer.py`、`vision/session_automator.py` 与 `vision/winrate_stats.py`，基于 `configs/npc_templates.json`（17 名实机模板，索引已对齐 v1200 顺序）与 `configs/npc_char_glyphs.json`（v2 灰度字模）及 `ResultNpcVoter` 多帧投票完整支持全 30 名官方 v1200 NPC（含 REMATCH 归因继承），完整闭环支持结算胜负判别、经验/升级/奖励弹窗跳过、「要继续对战吗？」续战/取消视觉确认、「请选择牌组」（含 `--deck 1..32` 翻页选组）、NPC 对话气泡推进、同 NPC 切等级（`--levels 1,2,3` + 未解锁等级 `climb/clamp/skip` 策略）、指定 NPC（索引、别名或中英文名）与自动切换 NPC（列表/范围/顺序遍历 + `--loop-npcs`），支持按局数或胜场数（`--max-battles` / `--battles-per-stage` / `--count-mode`）自动停机。
 
 ### Milestone 2：平台无关 C99 核心层 (`core/`) —— 已完成并验收（Checklist Step 1）
 - [x] **2.1 `core/tableturf_types.h`**：1016B 协议结构体（`#pragma pack(push, 1)` + 编译期大小锁死）、枚举、`TT_FAST_BSS` / `TT_API` 宏、`AI_WeightsConfig_t`、`AI_Decision_t`、`Tableturf_HAL_t` 与 `Tableturf_CRC16_CCITT`
@@ -291,4 +296,5 @@ sp3/
 | 2026-11-25 | Vision & C99 FSM (四层防误识别与拒手自愈加固) | 基于实机截图 `snap_20261125_075431` / `075439` 定位回合结算黄光球误触发 `TURN_HAND` 污染 `prev_turn_board[12,9]=MY_NORMAL` 诱发非法大招死循环与单帧 OCR 导致 `enemy_sp` 漂移问题，完成 4 层协同加固：（1）`config.py` 与全部 6 份地图配置收紧乌贼光标阈值至 `(30,160,190)` / `130 px`，`hand_detector.py` 新增 `is_turn_hand_panel_active()` 联合守卫 `TURN_HAND`；（2）`board_detector.py` 新增非火焰高置信特殊格 12 帧自愈（绕过受污染 `prev_turn_board` 与配额耗尽）、`post_tb_new_tiles` 同回合防污染、回合防抖写冻结与 `pending_special_latch` 防闪烁；（3）`core/tableturf_fsm.h/.c` 与 `py_bridge.py` 新增同回合 8 条拒手黑名单、`Tableturf_FSM_NotifyMoveRejected()`、SP 双向切换确认与全拒手 `PASS` 兜底，`hand_detector.py` + `vision_extractor.py` 接入 3 帧红底拒手横幅快撤；（4）`hand_detector.py` 新增左上角敌方青色 SP 槽直读 `detect_enemy_sp()`，配合 `MatchDeckTracker(turn_debounce_frames=3)` 防单帧漂移；同步更新 `Doc/V2_02`、`Doc/V2_04`、`Doc/V2_05`（17/17 CTest + 52/52 pytest 全过，实机 `075431` 12 帧自愈与禁选非法 `(6,6)` 回归验证通过） | — |
 | 2026-11-25 | C99 AI V3.1 (实战败局复盘升级与重卡对称合练) | 基于 15 局近期实机败局/平局（`match_20261124_204247`~`20261125_085035`，180 回合）完成 C99 五项改进与 NNUE 增量重训：（1）`tableturf_ai.c` 堵住 `p_sp_waste` `sp_gained==1` 微卡大招漏洞并守护 `my_sp+1` 处 ≥8c 终结技，为同口袋不耗 SP 出 ≥10c 最大手牌增设 `big_div=3` 豁免，新增 `tt_effective_nnue_weight` T3 平滑过渡与 `threat_cnt==0` 对称 NNUE 兜底，收紧双大牌重抽门槛至 `total_cells >= 36`；（2）`tuner_sim.py` 与 `nnue_trainer.py` 加入 148 格实机 `titan_heavy` 卡组及 35% 纯对称重卡采样、`LegacyV30CoreBridge`（19 维 V3.0 ABI）与 `run_midgame_hoarding_check()`，合并 V3.0 3 代 + Gen-3 共 **`32,041` 局（`706,220` 局面）** 训练 `core/nnue_weights.h` 并标定固化 `w_nnue=(240,350,50)` 至 `tableturf_ai.c` / `default_weights.h` / `tuned_weights.json`（`verify-parity max_abs_diff = 0`，`tableturf_nnue.c.obj` 权重 `11,484 B` / `0 B` BSS、`tableturf_ai.c.obj bss = 20,832 B`）；（3）对冻结 V3.0 500 局标准盲测 **`51.10%`**、200 局 `titan_heavy` 盲测 **`51.25% (+0.77)`**，504 局对 Switch 1-Ply Lv.3 NPCs **`72.5% (+6.63)`**（对比 V3.0 `71.3%` 再增 `+1.2%`），15 局实机回放均耗 **`4.36 ms`**（峰值 `10.67 ms`，`223804 T5/T4` 均改出 `17c`、`212912`/`213413` 改判重抽），48 局对称 **`0.500 (+0.00)`**，18/18 CTest + 52/52 pytest 全过 | `9e6a54e` |
 | 2026-11-26 | Deck Optimization (全 15 图与通用卡组寻优) | 整合 `Leanny/splat3` v12.0.0（266 卡 / 30 NPC / 31 预设卡组）与 `TableturfBattleApp` 全 15 官方对称棋盘构建 [tableturf_db.py](platform/pc/tableturf_db.py) 与离线库 [tableturf_official_db.json](platform/pc/configs/tableturf_official_db.json)，向后兼容扩展 [tuner_sim.py](platform/pc/tuner_sim.py) 支持任意 `initial_board` 与真实官方卡组对局；实现 12 核 V3.1 闭环卡组优化器 [deck_optimizer.py](platform/pc/deck_optimizer.py)（全图联合进化 + 迁移学习分图精调 + 80 局高样本独立确认门控 + Fresh 卡无重复平替）导出 [optimal_decks.json](platform/pc/configs/optimal_decks.json) 与 [Doc/V2_06](Doc/V2_06_占地斗士全图与通用高胜率卡组优化报告.md)；在全新未见 `seed=9900000+` 7,200 局盲测中：通用卡组（153 格、55 SP、仅 3 Fresh）全图均胜率从重卡 `71.39%` 跃升至 **`84.17%`**（对 Lv.3 NPC **`92.12%`**，最弱图下限 `43.75% -> 70.00%`），分图专精达 **`85.25%`**（对 Lv.3 NPC **`93.62%`**，`SmallSquare 43.8% -> 77.9%` / `WDiamond 77.5% -> 83.8%` / `CenterHole 80.8% -> 91.2%`）；新增 [test_deck_optimizer.py](tests/test_deck_optimizer.py)，18/18 CTest + 56/56 pytest 全过 | — |
-| 2026-11-27 | Web Studio (`platform/browser/`) | 新增零额外依赖网页版监视与策略热控制中心 `platform/browser/`（`server.py` stdlib `ThreadingHTTPServer` + MJPEG + SSE、`web_runtime.py` 线程安全指令队列、`web_config.py` 持久化配置校验、`start_web.bat` 与现代化离线深色前端 `static/`），并在 `SessionAutomator` / `TableturfCoreFSM` 新增 `update_config()`、`reset_counters()`、`get_web_status()` 与 `set_timing()` 支持运行中随时热修改对战模式、17 名 NPC 列表/单选、难度等级、总/阶段局数目标、`+5/+10` 快捷加场及 15 图专精卡组；新增 `tests/test_browser_server.py` 4 项单测与端到端流式/热更验证（70/70 pytest 全过 + 浏览器实测零报错通过） | — |
+| 2026-11-27 | Web Studio (`platform/browser/`) | 新增零额外依赖网页版监视与策略热控制中心 `platform/browser/`（`server.py` stdlib `ThreadingHTTPServer` + MJPEG + SSE、`web_runtime.py` 线程安全指令队列、`web_config.py` 持久化配置校验、`start_web.bat` 与现代化离线深色前端 `static/`），并在 `SessionAutomator` / `TableturfCoreFSM` 新增 `update_config()`、`reset_counters()`、`get_web_status()` 与 `set_timing()` 支持运行中随时热修改对战模式、17 名 NPC 列表/单选、难度等级、总/阶段局数目标、`+5/+10` 快捷加场及 15 图专精卡组；新增 `tests/test_browser_server.py` 4 项单测与端到端流式/热更验证（70/70 pytest 全过 + 浏览器实测零报错通过） | `013509b` |
+| 2026-11-27 | PC Vision & Web (全 30 官方 NPC 与名称识别加固) | 扩充至全 30 名官方 v1200 NPC 并根治名称/结算识别异常：（1）`stage_catalog.py` 新增 `npc_aliases()` / `resolve_npc_query()` / `official_npc_catalog()` 统一 1..30 官方顺序、别名映射与游戏内展示覆盖（`Mother -> 员工`），修正 `npc_templates.json` `竹英雄 -> 竹荚雄`（保留别名）并重排 17 模板索引对齐官方 1..30 顺序，同步更新 `session_automator.py`（全 30 NPC 解析与严格规范名匹配，消除 `武器子`/`豆豆武器子` 与 `评审`/`小评审` 子串误撞）及 `platform/browser/` 30-NPC 选择与提示；（2）重建 `npc_char_glyphs.json` v2（54 个 `32×32` 抗锯齿灰度字模），`result_npc_recognizer.py` 改为连续中性亮度提取 `extract_banner_gray()`、收紧 ROI + 横向聚类（`max_cluster_gap=10`）+ 居中筛选 + 边缘彩带碎点剥离（`<22×22, gap>=2`）、新增道场倾斜横幅识别（`-4.5°`/`+1.4°`）与多帧加权 `ResultNpcVoter` 并接入 `vision_extractor.py` 及 `web_runtime.py`；（3）`menu_detector.py` 模板匹配升级为前景水平并集跨度 NCC + 宽度比守卫并接入 30-NPC 字模兜底，`winrate_stats.py` 支持 `REMATCH` 推算 NPC 继承与新鲜铭牌覆写；39/39 实机 `RESULT_SCORE` 截图（含场地约束与无约束）全中，71/71 `pytest` 全过 | — |

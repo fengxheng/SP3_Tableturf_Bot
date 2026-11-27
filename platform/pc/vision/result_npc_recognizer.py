@@ -29,7 +29,7 @@ if str(_PC_DIR) not in sys.path:
 from vision.stage_catalog import StageCatalog, get_default_stage_catalog
 
 DEFAULT_NPC_GLYPHS_PATH: Path = _PC_DIR / "configs" / "npc_char_glyphs.json"
-NAMEPLATE_ROI_1080: Tuple[int, int, int, int] = (120, 205, 560, 280)
+NAMEPLATE_ROI_1080: Tuple[int, int, int, int] = (215, 212, 540, 278)
 GLYPH_SIZE: int = 32
 
 
@@ -67,7 +67,7 @@ class ResultNpcRecognizer:
             ch: np.asarray(arr, dtype=np.uint8) for ch, arr in glyphs.items()
         }
         self._glyphs_blur: Dict[str, np.ndarray] = {
-            ch: cv2.GaussianBlur(arr.astype(np.float32), (5, 5), 1.2)
+            ch: cv2.GaussianBlur(arr.astype(np.float32), (3, 3), 0.9)
             for ch, arr in self._glyphs.items()
         }
 
@@ -94,24 +94,146 @@ class ResultNpcRecognizer:
             glyphs[str(ch)] = arr
         return cls(glyphs=glyphs, catalog=catalog, glyph_size=size)
 
-    def extract_nameplate_mask(self, frame_bgr: Optional[np.ndarray]) -> Optional[np.ndarray]:
-        """Extract tight binary white-text mask from the RESULT_SCORE opponent banner."""
+    def extract_banner_gray(
+        self,
+        frame_bgr: Optional[np.ndarray],
+        box_1080: Tuple[int, int, int, int],
+        *,
+        rot_deg: float = 0.0,
+        drop_edge_touching: bool = False,
+        center_cluster: bool = False,
+        expected_center_x_1080: Optional[float] = None,
+        max_cluster_gap: int = 10,
+        min_h: int = 20,
+        max_h: int = 62,
+        min_w: int = 20,
+        max_w: int = 380,
+    ) -> Optional[np.ndarray]:
+        """Extract a confetti-resistant continuous neutral-luminance nameplate crop."""
         if frame_bgr is None or frame_bgr.size == 0:
             return None
         f1080 = _ensure_1080(frame_bgr)
-        x1, y1, x2, y2 = NAMEPLATE_ROI_1080
-        roi = f1080[y1:y2, x1:x2]
-        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-        mask = ((hsv[:, :, 1] < 42) & (hsv[:, :, 2] > 195)).astype(np.uint8) * 255
+        x1, y1, x2, y2 = box_1080
+        rx1, ry1 = max(0, int(x1)), max(0, int(y1))
+        rx2, ry2 = min(1920, int(x2)), min(1080, int(y2))
+        roi = f1080[ry1:ry2, rx1:rx2]
+        if roi.size == 0:
+            return None
 
-        num, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
-        clean = np.zeros_like(mask)
+        if abs(rot_deg) > 0.1:
+            rh, rw = roi.shape[:2]
+            mat = cv2.getRotationMatrix2D((rw * 0.5, rh * 0.5), rot_deg, 1.0)
+            roi = cv2.warpAffine(roi, mat, (rw, rh), borderValue=(40, 40, 40))
+
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        sat_w = np.clip((50.0 - hsv[:, :, 1].astype(np.float32)) / 25.0, 0.0, 1.0)
+        val_w = np.clip((hsv[:, :, 2].astype(np.float32) - 160.0) / 95.0, 0.0, 1.0)
+        fmap = (sat_w * val_w * 255.0).astype(np.uint8)
+        bmask = ((hsv[:, :, 1] < 42) & (hsv[:, :, 2] > 195)).astype(np.uint8) * 255
+
+        num, labels, stats, _ = cv2.connectedComponentsWithStats(bmask, connectivity=8)
+        mh, mw = bmask.shape
+        comps: List[Tuple[int, int, int, int, int, int]] = []
         for i in range(1, num):
             area = int(stats[i, cv2.CC_STAT_AREA])
+            left = int(stats[i, cv2.CC_STAT_LEFT])
             top = int(stats[i, cv2.CC_STAT_TOP])
-            height = int(stats[i, cv2.CC_STAT_HEIGHT])
-            if area >= 12 and top <= 66 and (top + height) >= 12:
-                clean[labels == i] = 255
+            cw = int(stats[i, cv2.CC_STAT_WIDTH])
+            ch = int(stats[i, cv2.CC_STAT_HEIGHT])
+            if area < 12:
+                continue
+            if drop_edge_touching:
+                if top <= 1 or (top + ch) >= mh - 1:
+                    continue
+            else:
+                if top > mh - 10 or (top + ch) < 12:
+                    continue
+            comps.append((i, left, top, left + cw, top + ch, area))
+
+        if not comps:
+            return None
+
+        if center_cluster:
+            comps.sort(key=lambda c: c[1])
+            clusters: List[Dict[str, object]] = []
+            for c in comps:
+                if not clusters or c[1] - int(clusters[-1]["x1"]) > max_cluster_gap:  # type: ignore[arg-type]
+                    clusters.append(
+                        {
+                            "items": [c],
+                            "x0": c[1],
+                            "x1": c[3],
+                            "y0": c[2],
+                            "y1": c[4],
+                            "area": c[5],
+                        }
+                    )
+                else:
+                    cl = clusters[-1]
+                    cl_items: List[Tuple[int, int, int, int, int, int]] = cl["items"]  # type: ignore[assignment]
+                    cl_items.append(c)
+                    cl["x1"] = max(int(cl["x1"]), c[3])  # type: ignore[arg-type]
+                    cl["y0"] = min(int(cl["y0"]), c[2])  # type: ignore[arg-type]
+                    cl["y1"] = max(int(cl["y1"]), c[4])  # type: ignore[arg-type]
+                    cl["area"] = int(cl["area"]) + c[5]  # type: ignore[arg-type]
+
+            valid_cl = [
+                cl
+                for cl in clusters
+                if min_h <= (int(cl["y1"]) - int(cl["y0"])) <= max_h  # type: ignore[arg-type]
+                and min_w <= (int(cl["x1"]) - int(cl["x0"])) <= max_w  # type: ignore[arg-type]
+            ]
+            if not valid_cl:
+                return None
+
+            local_cx = (
+                (float(expected_center_x_1080) - float(rx1))
+                if expected_center_x_1080 is not None
+                else (mw * 0.5)
+            )
+            best_cl = max(
+                valid_cl,
+                key=lambda cl: float(cl["area"])  # type: ignore[arg-type]
+                - 25.0 * abs(0.5 * (int(cl["x0"]) + int(cl["x1"])) - local_cx),  # type: ignore[arg-type]
+            )
+            items: List[Tuple[int, int, int, int, int, int]] = list(best_cl["items"])  # type: ignore[arg-type]
+        else:
+            items = list(comps)
+
+        clean = np.zeros_like(bmask)
+        for c in items:
+            clean[labels == c[0]] = 255
+
+        if center_cluster:
+            # Peel small edge confetti specks that landed just within max_cluster_gap of text edges
+            for _ in range(3):
+                ys_p, xs_p = np.where(clean > 0)
+                if len(xs_p) == 0:
+                    return None
+                bx0_p, bx1_p = int(xs_p.min()), int(xs_p.max()) + 1
+                changed = False
+                for side in ("left", "right"):
+                    edge = [
+                        c
+                        for c in items
+                        if (c[1] == bx0_p if side == "left" else c[3] == bx1_p)
+                    ]
+                    if (
+                        len(edge) == 1
+                        and (edge[0][4] - edge[0][2]) < 22
+                        and (edge[0][3] - edge[0][1]) < 22
+                        and len(items) > 2
+                    ):
+                        others = [c for c in items if c[0] != edge[0][0]]
+                        ox0 = min(c[1] for c in others)
+                        ox1 = max(c[3] for c in others)
+                        gap = (ox0 - edge[0][3]) if side == "left" else (edge[0][1] - ox1)
+                        if gap >= 2:
+                            items = others
+                            clean[labels == edge[0][0]] = 0
+                            changed = True
+                if not changed:
+                    break
 
         ys, xs = np.where(clean > 0)
         if len(xs) == 0:
@@ -120,21 +242,47 @@ class ResultNpcRecognizer:
         bx0, bx1 = int(xs.min()), int(xs.max()) + 1
         h = by1 - by0
         w = bx1 - bx0
-        if not (20 <= h <= 62 and 20 <= w <= 380):
+        if not (min_h <= h <= max_h and min_w <= w <= max_w):
             return None
-        return clean[by0:by1, bx0:bx1]
 
-    def score_candidate(self, crop_mask: np.ndarray, name: str) -> Tuple[float, List[float]]:
-        """Score a cropped binary nameplate mask against a candidate NPC name."""
+        keep_halo = cv2.dilate(clean, np.ones((5, 5), np.uint8), iterations=1) > 0
+        out = np.where(keep_halo, fmap, 0).astype(np.uint8)
+        return out[by0:by1, bx0:bx1]
+
+    def extract_nameplate_mask(self, frame_bgr: Optional[np.ndarray]) -> Optional[np.ndarray]:
+        """Extract tight grayscale white-text crop from the RESULT_SCORE opponent banner."""
+        return self.extract_banner_gray(
+            frame_bgr,
+            NAMEPLATE_ROI_1080,
+            rot_deg=0.0,
+            drop_edge_touching=False,
+            center_cluster=True,
+            expected_center_x_1080=377.5,
+            max_cluster_gap=10,
+            min_h=24,
+            max_h=56,
+            min_w=30,
+            max_w=310,
+        )
+
+    def score_candidate(
+        self,
+        crop_mask: np.ndarray,
+        name: str,
+        *,
+        char_pitch_ratio: float = 1.12,
+        char_offset_ratio: float = -0.12,
+    ) -> Tuple[float, List[float]]:
+        """Score a cropped grayscale/binary nameplate against a candidate NPC name."""
         h, w = crop_mask.shape[:2]
         n = len(name)
         if n == 0 or h < 12 or w < 12:
             return -1.0, []
 
         ratio = w / float(h)
-        expected = n * 1.02
+        expected = n * float(char_pitch_ratio) + float(char_offset_ratio)
         len_sim = 1.0 - abs(ratio - expected) / max(expected, ratio, 1.0)
-        if len_sim < 0.70:
+        if len_sim < 0.72:
             return float(len_sim * 0.2), []
 
         step = w / float(n)
@@ -144,10 +292,10 @@ class ResultNpcRecognizer:
             if g_blur is None:
                 c_scores.append(0.0)
                 continue
-            cx1 = max(0, int(round(idx * step - 0.04 * step)))
-            cx2 = min(w, int(round((idx + 1) * step + 0.04 * step)))
+            cx1 = max(0, int(round(idx * step - 0.03 * step)))
+            cx2 = min(w, int(round((idx + 1) * step + 0.03 * step)))
             sub = crop_mask[:, cx1:cx2]
-            sy, sx = np.where(sub > 0)
+            sy, sx = np.where(sub > 40)
             if len(sx) == 0:
                 c_scores.append(0.0)
                 continue
@@ -157,7 +305,7 @@ class ResultNpcRecognizer:
                 (self._glyph_size, self._glyph_size),
                 interpolation=cv2.INTER_AREA,
             )
-            ch_blur = cv2.GaussianBlur(ch_rs.astype(np.float32), (5, 5), 1.2)
+            ch_blur = cv2.GaussianBlur(ch_rs.astype(np.float32), (3, 3), 0.9)
             corr = float(cv2.matchTemplate(ch_blur, g_blur, cv2.TM_CCOEFF_NORMED)[0, 0])
             if not np.isfinite(corr):
                 corr = 0.0
@@ -170,21 +318,19 @@ class ResultNpcRecognizer:
         )
         return score, c_scores
 
-    def recognize(
+    def _match_crop(
         self,
-        frame_bgr: Optional[np.ndarray],
+        crop: Optional[np.ndarray],
         stage_code: str = "",
         *,
-        min_score: float = 0.38,
-        min_margin: float = 0.05,
-        unconstrained_min_score: float = 0.42,
-        unconstrained_min_margin: float = 0.06,
+        char_pitch_ratio: float,
+        char_offset_ratio: float,
+        min_score: float,
+        min_margin: float,
+        unconstrained_min_score: float,
+        unconstrained_min_margin: float,
     ) -> ResultNpcMatch:
-        """Recognize the opponent NPC name on RESULT_SCORE, optionally constrained by stage."""
-        if not self._glyphs:
-            return ResultNpcMatch()
-        crop = self.extract_nameplate_mask(frame_bgr)
-        if crop is None:
+        if crop is None or not self._glyphs:
             return ResultNpcMatch()
 
         constrained = False
@@ -200,7 +346,12 @@ class ResultNpcRecognizer:
 
         scored: List[Tuple[float, str]] = []
         for name in candidates:
-            sc, _ = self.score_candidate(crop, name)
+            sc, _ = self.score_candidate(
+                crop,
+                name,
+                char_pitch_ratio=char_pitch_ratio,
+                char_offset_ratio=char_offset_ratio,
+            )
             scored.append((sc, name))
         scored.sort(key=lambda item: item[0], reverse=True)
 
@@ -227,6 +378,123 @@ class ResultNpcRecognizer:
             stage_constrained=constrained,
             candidates_checked=len(scored),
         )
+
+    def recognize(
+        self,
+        frame_bgr: Optional[np.ndarray],
+        stage_code: str = "",
+        *,
+        min_score: float = 0.42,
+        min_margin: float = 0.05,
+        unconstrained_min_score: float = 0.45,
+        unconstrained_min_margin: float = 0.05,
+    ) -> ResultNpcMatch:
+        """Recognize the opponent NPC name on RESULT_SCORE, optionally constrained by stage."""
+        if not self._glyphs:
+            return ResultNpcMatch()
+        crop = self.extract_nameplate_mask(frame_bgr)
+        return self._match_crop(
+            crop,
+            stage_code=stage_code,
+            char_pitch_ratio=1.12,
+            char_offset_ratio=-0.12,
+            min_score=min_score,
+            min_margin=min_margin,
+            unconstrained_min_score=unconstrained_min_score,
+            unconstrained_min_margin=unconstrained_min_margin,
+        )
+
+    def recognize_banner(
+        self,
+        frame_bgr: Optional[np.ndarray],
+        box_1080: Tuple[int, int, int, int],
+        *,
+        rot_deg: float = 0.0,
+        stage_code: str = "",
+        char_pitch_ratio: float = 0.86,
+        char_offset_ratio: float = 0.0,
+        drop_edge_touching: bool = True,
+        center_cluster: bool = True,
+        min_score: float = 0.44,
+        min_margin: float = 0.05,
+        unconstrained_min_score: float = 0.46,
+        unconstrained_min_margin: float = 0.06,
+    ) -> ResultNpcMatch:
+        """Recognize an NPC name banner from any 1080p ROI (e.g. Dojo NPC_LIST / NPC_LEVEL_SELECT)."""
+        if not self._glyphs:
+            return ResultNpcMatch()
+        crop = self.extract_banner_gray(
+            frame_bgr,
+            box_1080,
+            rot_deg=rot_deg,
+            drop_edge_touching=drop_edge_touching,
+            center_cluster=center_cluster,
+            expected_center_x_1080=None,
+            max_cluster_gap=10,
+            min_h=18,
+            max_h=56,
+            min_w=24,
+            max_w=300,
+        )
+        return self._match_crop(
+            crop,
+            stage_code=stage_code,
+            char_pitch_ratio=char_pitch_ratio,
+            char_offset_ratio=char_offset_ratio,
+            min_score=min_score,
+            min_margin=min_margin,
+            unconstrained_min_score=unconstrained_min_score,
+            unconstrained_min_margin=unconstrained_min_margin,
+        )
+
+
+class ResultNpcVoter:
+    """Multi-frame weighted voter accumulating accepted RESULT_SCORE NPC detections."""
+
+    def __init__(self) -> None:
+        self._weights: Dict[str, float] = {}
+        self._votes: Dict[str, int] = {}
+        self._best_match_by_name: Dict[str, ResultNpcMatch] = {}
+        self._observations: int = 0
+
+    @property
+    def observations_count(self) -> int:
+        return self._observations
+
+    def reset(self) -> None:
+        self._weights.clear()
+        self._votes.clear()
+        self._best_match_by_name.clear()
+        self._observations = 0
+
+    def observe(self, match: ResultNpcMatch) -> str:
+        """Record one frame's match and return the current consensus NPC name."""
+        self._observations += 1
+        name = match.npc_name.strip()
+        if name:
+            w = float(match.score) * max(0.05, float(match.margin))
+            self._weights[name] = self._weights.get(name, 0.0) + w
+            self._votes[name] = self._votes.get(name, 0) + 1
+            prev = self._best_match_by_name.get(name)
+            if prev is None or match.score > prev.score:
+                self._best_match_by_name[name] = match
+        return self.best_npc_name()
+
+    def best_match(self) -> ResultNpcMatch:
+        if not self._weights:
+            return ResultNpcMatch()
+        best_name = max(
+            self._weights,
+            key=lambda nm: (
+                self._weights[nm],
+                self._votes.get(nm, 0),
+                self._best_match_by_name[nm].score,
+            ),
+        )
+        return self._best_match_by_name[best_name]
+
+    def best_npc_name(self) -> str:
+        return self.best_match().npc_name
 
 
 def render_windows_cjk_glyph(
@@ -280,7 +548,7 @@ def render_windows_cjk_glyph(
     bits = ctypes.c_void_p()
     hbmp = gdi32.CreateDIBSection(memdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
     old_bmp = gdi32.SelectObject(memdc, hbmp)
-    hfont = gdi32.CreateFontW(-56, 0, 0, 0, 800, 0, 0, 0, 1, 0, 0, 4, 0, font_name)
+    hfont = gdi32.CreateFontW(-56, 0, 0, 0, 900, 0, 0, 0, 1, 0, 0, 4, 0, font_name)
     old_font = gdi32.SelectObject(memdc, hfont)
     try:
         gdi32.SetBkMode(memdc, 1)
@@ -297,12 +565,10 @@ def render_windows_cjk_glyph(
         gdi32.DeleteDC(memdc)
         user32.ReleaseDC(0, hdc)
 
-    mask = (img > 100).astype(np.uint8) * 255
-    mask = cv2.dilate(mask, np.ones((2, 2), np.uint8), iterations=1)
-    ys, xs = np.where(mask > 0)
+    ys, xs = np.where(img > 40)
     if len(xs) == 0:
         return np.zeros((size, size), dtype=np.uint8)
-    crop = mask[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1]
+    crop = img[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1]
     return cv2.resize(crop, (size, size), interpolation=cv2.INTER_AREA)
 
 
@@ -325,7 +591,7 @@ def build_glyph_bank_file(
         encoded_chars[ch] = base64.b64encode(zlib.compress(arr.tobytes(), level=9)).decode("ascii")
 
     payload = {
-        "version": 1,
+        "version": 2,
         "glyph_size": int(size),
         "font": font_name,
         "char_count": len(encoded_chars),

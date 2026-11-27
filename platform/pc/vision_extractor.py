@@ -58,7 +58,7 @@ from vision.preview_tracker import (
     PreviewTrackResult,
     select_best_clean_reference,
 )
-from vision.result_npc_recognizer import ResultNpcRecognizer
+from vision.result_npc_recognizer import ResultNpcRecognizer, ResultNpcVoter
 from vision.session_automator import (
     CountMode,
     LockedLevelPolicy,
@@ -424,8 +424,16 @@ def build_session_config(
 ) -> SessionConfig:
     """Resolve CLI arguments into a validated SessionConfig."""
     levels = parse_levels(getattr(args, "levels", "") or "")
-    npc_list_targets = parse_npc_spec(getattr(args, "npc_list", "") or "", npc_library)
-    single_npc_targets = parse_npc_spec(getattr(args, "npc", "") or "", npc_library)
+    npc_list_targets = parse_npc_spec(
+        getattr(args, "npc_list", "") or "",
+        npc_library,
+        stage_catalog=stage_catalog,
+    )
+    single_npc_targets = parse_npc_spec(
+        getattr(args, "npc", "") or "",
+        npc_library,
+        stage_catalog=stage_catalog,
+    )
 
     raw_mode = (getattr(args, "npc_mode", "") or "").strip().lower()
     if raw_mode:
@@ -686,12 +694,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         else (_PC_DIR / "configs" / "npc_templates.json")
     )
     npc_library = NpcTemplateLibrary.load(npc_tmpl_path)
+    result_npc_recognizer = ResultNpcRecognizer.load(catalog=stage_catalog)
     menu_detector = MenuDetector(
         debounce_frames=3,
         npc_library=npc_library,
         stage_catalog=stage_catalog,
+        nameplate_recognizer=result_npc_recognizer,
     )
-    result_npc_recognizer = ResultNpcRecognizer.load(catalog=stage_catalog)
     if npc_library.entries:
         print(f"[Menu] Loaded {len(npc_library.entries)} NPC name template(s) from {npc_tmpl_path}")
     if result_npc_recognizer.glyphs:
@@ -959,6 +968,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         reject_banner_frames = 0
         last_active_deck_slot = 0
         deck_ctx_tracker = DeckSelectContextTracker()
+        result_npc_voter = ResultNpcVoter()
 
         try:
             while True:
@@ -1099,6 +1109,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                         last_ai_special_sig = cur_special_sig
 
                 # Advance C99 battle FSM + outer menu SessionAutomator -> STM32 HORI HID
+                if (
+                    menu_res.screen != MenuScreen.RESULT_SCORE
+                    and menu_res.raw_screen != MenuScreen.RESULT_SCORE
+                ):
+                    result_npc_voter.reset()
+
                 frame_result_npc: Optional[str] = None
 
                 def _resolve_result_npc() -> str:
@@ -1106,17 +1122,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                     if frame_result_npc is None:
                         st_hint = ""
                         if winrate_tracker is not None:
-                            st_hint = (
-                                winrate_tracker.current_stage_hint()
-                                or winrate_tracker.last_recorded_map_code
-                            )
+                            st_hint = winrate_tracker.current_stage_hint()
                         elif map_confirmed:
                             st_c = stage_catalog.identify_map_config(config)
                             st_hint = st_c.code_name if st_c is not None else ""
-                        frame_result_npc = result_npc_recognizer.recognize(
-                            frame, stage_code=st_hint
-                        ).npc_name
+                        match = result_npc_recognizer.recognize(frame, stage_code=st_hint)
+                        consensus = result_npc_voter.observe(match)
+                        frame_result_npc = consensus or match.npc_name
                     return frame_result_npc
+
+                if menu_res.raw_screen == MenuScreen.RESULT_SCORE:
+                    _resolve_result_npc()
 
                 fsm_hud = None
                 session_hud = None

@@ -404,6 +404,19 @@ def test_parse_helpers_and_build_session_config() -> None:
     assert [t.index for t in t1[:4]] == [1, 3, 4, 5]
     assert t1[4].name == "独当一面水母"
 
+    t_all = parse_npc_spec("模仿水母,竹英雄,阿母,豆豆", lib)
+    assert [t.name for t in t_all] == ["模仿水母", "竹荚雄", "员工", "豆豆武器子"]
+
+    sa_match = SessionAutomator(
+        SessionConfig(),
+        push_btn=lambda *_: True,
+        is_queue_empty=lambda: True,
+        clear_queue=lambda: None,
+    )
+    assert sa_match._matches_target_name("竹荚雄", "竹英雄") is True
+    assert sa_match._matches_target_name("员工", "阿母") is True
+    assert sa_match._matches_target_name("豆豆武器子", "武器子") is False
+
     # Auto mode inference
     ns_rematch = argparse.Namespace(
         npc_mode="", max_battles=5, battles_per_stage=0, count_mode="battles",

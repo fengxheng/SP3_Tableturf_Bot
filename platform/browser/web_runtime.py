@@ -38,7 +38,7 @@ from vision.menu_detector import (
     MenuScreen,
     NpcTemplateLibrary,
 )
-from vision.result_npc_recognizer import ResultNpcRecognizer
+from vision.result_npc_recognizer import ResultNpcRecognizer, ResultNpcVoter
 from vision.session_automator import SessionAutomator
 from vision.stage_catalog import get_default_stage_catalog
 from vision.winrate_stats import (
@@ -284,18 +284,13 @@ class TableturfWebRuntime:
             return dict(res)
 
     def get_catalog(self) -> Dict[str, Any]:
-        npcs = []
-        for e in self.npc_library.entries:
-            st = self.stage_catalog.resolve_npc_stage(e.name)
-            npcs.append(
-                {
-                    "index": int(e.canonical_index),
-                    "name": e.name,
-                    "aliases": list(e.aliases),
-                    "stage_code": st.code_name if st is not None else "",
-                    "stage_name_zh": st.name_zh if st is not None else "",
-                }
-            )
+        npcs = [
+            {
+                **item,
+                "has_template": self.npc_library.has_name(item["name"], self.stage_catalog),
+            }
+            for item in self.stage_catalog.official_npc_catalog()
+        ]
 
         stages = [
             {
@@ -726,6 +721,7 @@ class TableturfWebRuntime:
                 debounce_frames=3,
                 npc_library=self.npc_library,
                 stage_catalog=self.stage_catalog,
+                nameplate_recognizer=self.result_npc_recognizer,
             )
 
             hid_adapter = None
@@ -808,6 +804,7 @@ class TableturfWebRuntime:
                 )
 
             deck_ctx_tracker = DeckSelectContextTracker()
+            result_npc_voter = ResultNpcVoter()
             ema_fps = 0.0
             prev_t = time.perf_counter()
             last_sse_t = 0.0
@@ -1028,6 +1025,12 @@ class TableturfWebRuntime:
                         ctx["last_ai_sp"] = cur_sp
                         ctx["last_ai_special_sig"] = cur_special_sig
 
+                if (
+                    menu_res.screen != MenuScreen.RESULT_SCORE
+                    and menu_res.raw_screen != MenuScreen.RESULT_SCORE
+                ):
+                    result_npc_voter.reset()
+
                 frame_result_npc: Optional[str] = None
 
                 def _resolve_result_npc() -> str:
@@ -1035,17 +1038,17 @@ class TableturfWebRuntime:
                     if frame_result_npc is None:
                         st_hint = ""
                         if winrate_tracker is not None:
-                            st_hint = (
-                                winrate_tracker.current_stage_hint()
-                                or winrate_tracker.last_recorded_map_code
-                            )
+                            st_hint = winrate_tracker.current_stage_hint()
                         elif map_confirmed:
                             st_c = self.stage_catalog.identify_map_config(config)
                             st_hint = st_c.code_name if st_c is not None else ""
-                        frame_result_npc = self.result_npc_recognizer.recognize(
-                            frame, stage_code=st_hint
-                        ).npc_name
+                        match = self.result_npc_recognizer.recognize(frame, stage_code=st_hint)
+                        consensus = result_npc_voter.observe(match)
+                        frame_result_npc = consensus or match.npc_name
                     return frame_result_npc
+
+                if menu_res.raw_screen == MenuScreen.RESULT_SCORE:
+                    _resolve_result_npc()
 
                 fsm_hud = None
                 session_hud = None

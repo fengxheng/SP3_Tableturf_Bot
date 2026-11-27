@@ -664,6 +664,7 @@ class WinRateTracker:
         # Pending lobby/deck context applied to the next battle
         self._pending_npc_name: str = ""
         self._pending_npc_level: int = 0
+        self._pending_npc_is_inferred: bool = False
         self._pending_lobby_map_code: str = ""
         self._pending_deck_slot: int = 0
         self._pending_deck_name: str = ""
@@ -679,6 +680,7 @@ class WinRateTracker:
 
         self._cur_npc_name: str = ""
         self._cur_npc_level: int = 0
+        self._cur_npc_is_inferred: bool = False
         self._cur_lobby_map_code: str = ""
         self._cur_deck_slot: int = 0
         self._cur_deck_name: str = ""
@@ -695,6 +697,7 @@ class WinRateTracker:
         self._match_start_wall = 0.0
         self._cur_npc_name = ""
         self._cur_npc_level = 0
+        self._cur_npc_is_inferred = False
         self._cur_lobby_map_code = ""
         self._cur_deck_slot = 0
         self._cur_deck_name = ""
@@ -714,6 +717,7 @@ class WinRateTracker:
         """Update pending NPC from NPC_LIST; clear stale NPC/level/map and phantom match state."""
         self._clear_active_match()
         self._saw_match_activity = False
+        self._pending_npc_is_inferred = False
         norm = self.catalog.normalize_npc_name(npc_name)
         if not norm:
             self._pending_npc_name = ""
@@ -735,12 +739,14 @@ class WinRateTracker:
         self._clear_active_match()
         if npc_name and npc_name.strip():
             norm_npc = self.catalog.normalize_npc_name(npc_name)
-            if norm_npc and norm_npc != self._pending_npc_name:
-                self._pending_npc_name = norm_npc
-                if not (map_code and map_code.strip()):
-                    self._pending_lobby_map_code = ""
-                if npc_level not in (1, 2, 3):
-                    self._pending_npc_level = 0
+            if norm_npc:
+                self._pending_npc_is_inferred = False
+                if norm_npc != self._pending_npc_name:
+                    self._pending_npc_name = norm_npc
+                    if not (map_code and map_code.strip()):
+                        self._pending_lobby_map_code = ""
+                    if npc_level not in (1, 2, 3):
+                        self._pending_npc_level = 0
         if npc_level in (1, 2, 3):
             self._pending_npc_level = int(npc_level)
         if map_code and map_code.strip():
@@ -770,6 +776,7 @@ class WinRateTracker:
 
         self._cur_npc_name = self._pending_npc_name
         self._cur_npc_level = self._pending_npc_level
+        self._cur_npc_is_inferred = self._pending_npc_is_inferred
         self._cur_lobby_map_code = self._pending_lobby_map_code
         self._cur_deck_slot = self._pending_deck_slot
         self._cur_deck_name = self._pending_deck_name
@@ -893,6 +900,7 @@ class WinRateTracker:
         # Ensure pending lobby context is preserved even if battle skipped straight from menu -> result
         npc_name = self.catalog.normalize_npc_name(self._cur_npc_name or self._pending_npc_name)
         npc_level = self._cur_npc_level or self._pending_npc_level
+        npc_is_inferred = self._cur_npc_is_inferred if self._cur_npc_name else self._pending_npc_is_inferred
         if not self._cur_lobby_map_code and self._pending_lobby_map_code:
             self._cur_lobby_map_code = self._pending_lobby_map_code
 
@@ -903,16 +911,20 @@ class WinRateTracker:
             if npc_st is not None and npc_st.code_name != map_code:
                 if self.catalog.normalize_npc_name(self._pending_npc_name) == npc_name:
                     self._pending_npc_name = ""
+                    self._pending_npc_is_inferred = False
                 npc_name = ""
+                npc_is_inferred = False
 
         res_npc = self.catalog.normalize_npc_name(result_npc_name)
-        if not npc_name and res_npc:
+        if res_npc and (not npc_name or npc_is_inferred):
             res_st = self.catalog.resolve_npc_stage(res_npc, npc_level)
             if has_verified_map and map_code:
                 if res_st is None or res_st.code_name == map_code:
                     npc_name = res_npc
+                    npc_is_inferred = True
             else:
                 npc_name = res_npc
+                npc_is_inferred = True
                 if (
                     res_st is not None
                     and not self._cur_confirmed_map_code
@@ -925,6 +937,11 @@ class WinRateTracker:
             unique_npc = self.catalog.unique_npc_for_stage(map_code)
             if unique_npc is not None:
                 npc_name = unique_npc
+                npc_is_inferred = True
+
+        if npc_name and (not self._pending_npc_name or self._pending_npc_is_inferred):
+            self._pending_npc_name = npc_name
+            self._pending_npc_is_inferred = True
 
         deck_slot = self._cur_deck_slot or self._pending_deck_slot or self.default_deck_slot
         deck_name = self._cur_deck_name or self._pending_deck_name

@@ -14,7 +14,7 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -296,6 +296,80 @@ class StageCatalog:
     def npc_display_name(self, npc: OfficialNpcInfo) -> str:
         """Return the opponent's Simplified Chinese in-game Tableturf display name."""
         return _NPC_IN_GAME_DISPLAY_OVERRIDES.get(npc.code_name, npc.name_zh)
+
+    def npc_aliases(self, npc: OfficialNpcInfo) -> Tuple[str, ...]:
+        """Return known aliases (legacy template typos, raw DB names, English name) for an NPC."""
+        disp = self.npc_display_name(npc)
+        aliases: List[str] = []
+        seen: set[str] = {disp}
+
+        def _add(val: str) -> None:
+            cleaned = val.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                aliases.append(cleaned)
+
+        for src_alias, target_name in self._npc_aliases.items():
+            if target_name == disp or target_name == npc.name_zh:
+                _add(src_alias)
+        _add(npc.name_zh)
+        _add(npc.name_en)
+        return tuple(aliases)
+
+    def resolve_npc_query(self, query: str) -> Optional[str]:
+        """Resolve an exact, alias, English, code-name, or unique substring query to display name."""
+        raw = query.strip()
+        if not raw:
+            return None
+
+        norm_raw = self.normalize_npc_name(raw)
+        for cand in (norm_raw, raw):
+            hit = self._npc_by_norm.get(_norm_token(cand))
+            if hit is not None:
+                return self.npc_display_name(hit)
+
+        q_low = raw.lower()
+        q_norm_low = norm_raw.lower()
+        matches: List[str] = []
+        seen_codes: set[str] = set()
+        for npc in self._npcs:
+            disp = self.npc_display_name(npc)
+            fields = (disp, npc.name_zh, npc.name_en, npc.code_name, *self.npc_aliases(npc))
+            if any(
+                (q_low in f.lower() or (q_norm_low and q_norm_low in f.lower()))
+                for f in fields
+                if f
+            ):
+                if npc.code_name not in seen_codes:
+                    seen_codes.add(npc.code_name)
+                    matches.append(disp)
+        if len(matches) == 1:
+            return matches[0]
+        return None
+
+    def official_npc_catalog(self) -> List[Dict[str, Any]]:
+        """Return all official NPCs in Order sequence with 1-based indices and stage metadata."""
+        out: List[Dict[str, Any]] = []
+        for idx, npc in enumerate(self._npcs, start=1):
+            st = (
+                self.resolve_stage_name(npc.maps[-1])
+                if npc.maps
+                else None
+            )
+            out.append(
+                {
+                    "index": idx,
+                    "order": int(npc.order),
+                    "code_name": npc.code_name,
+                    "name": self.npc_display_name(npc),
+                    "name_zh": npc.name_zh,
+                    "name_en": npc.name_en,
+                    "aliases": list(self.npc_aliases(npc)),
+                    "stage_code": st.code_name if st is not None else "",
+                    "stage_name_zh": st.name_zh if st is not None else "",
+                }
+            )
+        return out
 
     def stage_npc_names(self, map_code_or_name: str) -> List[str]:
         """Return ordered unique in-game display names for all official NPCs on a stage."""

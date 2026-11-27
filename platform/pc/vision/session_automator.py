@@ -113,12 +113,15 @@ def parse_levels(spec: str) -> List[int]:
 
 
 def parse_npc_spec(
-    spec: str, npc_library: Optional[NpcTemplateLibrary] = None
+    spec: str,
+    npc_library: Optional[NpcTemplateLibrary] = None,
+    stage_catalog: Optional[StageCatalog] = None,
 ) -> List[NpcTarget]:
     """Parse NPC specification such as '3', '1,3,7', '1-5', or '新手水母,独当一面水母'."""
     raw = spec.strip()
     if not raw:
         return []
+    cat = stage_catalog if stage_catalog is not None else get_default_stage_catalog()
     targets: List[NpcTarget] = []
     for part in raw.split(","):
         tok = part.strip()
@@ -140,7 +143,11 @@ def parse_npc_spec(
                 for i in range(a, b + step, step):
                     targets.append(NpcTarget(index=i))
                 continue
-        resolved = npc_library.resolve_query_name(tok) if npc_library is not None else None
+        resolved = cat.resolve_npc_query(tok)
+        if not resolved and npc_library is not None:
+            lib_hit = npc_library.resolve_query_name(tok)
+            if lib_hit:
+                resolved = cat.normalize_npc_name(lib_hit)
         targets.append(NpcTarget(name=resolved or tok))
     return targets
 
@@ -383,9 +390,22 @@ class SessionAutomator:
     def _matches_target_name(self, detected_name: str, target_name: str) -> bool:
         if not detected_name or not target_name:
             return False
-        dn = detected_name.strip().lower()
-        tn = target_name.strip().lower()
-        return dn == tn or tn in dn
+        dn_raw = detected_name.strip()
+        tn_raw = target_name.strip()
+        dn_resolved = self._stage_catalog.resolve_npc_query(dn_raw)
+        tn_resolved = self._stage_catalog.resolve_npc_query(tn_raw)
+        if dn_resolved is not None and tn_resolved is not None:
+            return dn_resolved.lower() == tn_resolved.lower()
+        dn_canon = (dn_resolved or self._stage_catalog.normalize_npc_name(dn_raw)).lower()
+        tn_canon = (tn_resolved or self._stage_catalog.normalize_npc_name(tn_raw)).lower()
+        dn_low = dn_raw.lower()
+        tn_low = tn_raw.lower()
+        return (
+            dn_canon == tn_canon
+            or tn_canon in dn_canon
+            or dn_low == tn_low
+            or tn_low in dn_low
+        )
 
     def _reset_list_nav(self) -> None:
         self._list_nav_mode = ""
