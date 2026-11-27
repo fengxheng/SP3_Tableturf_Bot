@@ -49,7 +49,16 @@ import tuner_sim as ts
 TITAN_HEAVY_IDS: Tuple[int, ...] = (251, 221, 97, 190, 144, 40, 70, 229, 201, 171, 25, 63, 59, 56, 57)
 # Previous SmallSquare specialist deck (134c) kept as realistic compact sparring baseline
 OLD_SMALLSQUARE_IDS: Tuple[int, ...] = (15, 36, 45, 52, 55, 61, 80, 103, 127, 137, 141, 150, 188, 233, 264)
+# Previous WDiamond specialist & real-Switch zero-missing baselines for Rectangle / WDiamond sparring & seeds
+OLD_WDIAMOND_IDS: Tuple[int, ...] = (25, 30, 40, 56, 57, 59, 63, 70, 95, 97, 144, 220, 251, 264, 265)
+OPT_UNIV_IDS: Tuple[int, ...] = (6, 13, 27, 28, 40, 56, 57, 64, 96, 97, 111, 123, 188, 263, 265)
+USER_D2_RECT_IDS: Tuple[int, ...] = (6, 13, 27, 28, 40, 56, 57, 64, 89, 97, 108, 123, 188, 220, 263)
+USER_D4_WDIM_IDS: Tuple[int, ...] = (25, 30, 40, 56, 57, 59, 63, 70, 89, 92, 97, 144, 220, 221, 251)
+RECT_MIRROR_SP_SEED: Tuple[int, ...] = (6, 16, 27, 28, 56, 57, 64, 73, 75, 92, 97, 123, 145, 150, 220)
+RECT_0FR_COMPACT_SEED: Tuple[int, ...] = (6, 13, 27, 28, 40, 56, 57, 64, 73, 86, 88, 92, 123, 145, 248)
+RECT_OWN36_FIX_SEED: Tuple[int, ...] = (6, 13, 27, 28, 40, 56, 57, 64, 92, 97, 123, 145, 188, 220, 263)
 COMPACT_STAGE_CELL_LIMIT: int = 145
+MAX_NO_SP_CARDS_IN_DECK: int = 2
 
 # Worker process globals (populated once per spawned worker)
 _W_DB: Optional[Dict[str, Any]] = None
@@ -103,7 +112,7 @@ def _opt_eval_batch(
     for g_idx, map_code, cand_ids, opp_w_key, opp_ids, seed, is_npc in payload:
         mspec = _W_MAPS[map_code]
         cand_cards = [_W_CARDS[cid] for cid in cand_ids]
-        opp_cards = [_W_CARDS[cid] for cid in opp_ids]
+        opp_cards = cand_cards if not opp_ids else [_W_CARDS[cid] for cid in opp_ids]
         w_opp = _W_WEIGHTS[opp_w_key]
 
         r1 = _W_SIM.play_match(
@@ -194,15 +203,78 @@ def _build_compact_stage_opponent_mix(
     return npc_slots, master_slots
 
 
+def _build_rectangle_opponent_mix(
+    db: Dict[str, Any]
+) -> Tuple[List[Tuple[str, Tuple[int, ...], int]], List[Tuple[str, Tuple[int, ...], int]]]:
+    """Return balanced Clone-Jelly Mirror (40%) + Frye/Jelly/UniversalV32 mix (60% Master) for Rectangle."""
+    presets = db["preset_decks"]
+    utsuho = tuple(presets["MiniGame_Utsuho"])
+    kur1 = tuple(presets["MiniGame_Kurage1"])
+    npc_slots: List[Tuple[str, Tuple[int, ...], int]] = [
+        ("Balance", (), 1),              # Clone Jelly 1P (100% Mirror)
+        ("Balance", (), 1),
+        ("Balance", utsuho, 1),
+        ("Balance", kur1, 1),
+    ]
+    master_slots: List[Tuple[str, Tuple[int, ...], int]] = [
+        ("Balance_2P", (), 0),           # Clone Jelly 2P (100% Mirror)
+        ("Balance_2P", (), 0),
+        ("Balance_2P", utsuho, 0),
+        ("v32", utsuho, 0),
+        ("v32", OPT_UNIV_IDS, 0),        # Anchor against overall best non-mirror deck
+        ("v32", USER_D2_RECT_IDS, 0),    # Anchor against real Switch deck=2
+    ]
+    return npc_slots, master_slots
+
+
+def _build_wdiamond_opponent_mix(
+    db: Dict[str, Any]
+) -> Tuple[List[Tuple[str, Tuple[int, ...], int]], List[Tuple[str, Tuple[int, ...], int]]]:
+    """Return realistic Li'l Judd / Shelly mix for WDiamond."""
+    presets = db["preset_decks"]
+    judge_jr = tuple(presets["MiniGame_JudgeJr"])
+    shelly = tuple(presets["MiniGame_WeaponShop_Fsodr"])
+    npc_slots: List[Tuple[str, Tuple[int, ...], int]] = [
+        ("Balance", judge_jr, 1),
+        ("Balance", judge_jr, 1),
+        ("Balance", judge_jr, 1),
+        ("Balance", shelly, 1),
+    ]
+    master_slots: List[Tuple[str, Tuple[int, ...], int]] = [
+        ("Balance_2P", judge_jr, 0),
+        ("Balance_2P", judge_jr, 0),
+        ("v32", judge_jr, 0),
+        ("v32", judge_jr, 0),
+        ("Balance_2P", shelly, 0),
+        ("v32", OLD_WDIAMOND_IDS, 0),
+    ]
+    return npc_slots, master_slots
+
+
+def _get_custom_stage_mix(
+    db: Dict[str, Any], stage: Optional[Dict[str, Any]]
+) -> Optional[Tuple[List[Tuple[str, Tuple[int, ...], int]], List[Tuple[str, Tuple[int, ...], int]], float]]:
+    if _is_compact_stage(stage):
+        npc_slots, master_slots = _build_compact_stage_opponent_mix(db, str(stage["code_name"]))
+        return npc_slots, master_slots, 0.40
+    if stage is not None and str(stage["code_name"]) == "Rectangle":
+        npc_slots, master_slots = _build_rectangle_opponent_mix(db)
+        return npc_slots, master_slots, 0.40
+    if stage is not None and str(stage["code_name"]) == "WDiamond":
+        npc_slots, master_slots = _build_wdiamond_opponent_mix(db)
+        return npc_slots, master_slots, 0.40
+    return None
+
+
 def _build_stage_opponents(db: Dict[str, Any]) -> Dict[str, List[Tuple[str, Tuple[int, ...], int]]]:
     """Return {stage_code: [(opp_weight_key, opp_deck_ids, is_npc), ...]} for every official stage."""
     presets = db["preset_decks"]
     by_stage: Dict[str, List[Tuple[str, Tuple[int, ...], int]]] = {}
     for st in db["stages"]:
         code = str(st["code_name"])
-        if _is_compact_stage(st):
-            npc_slots, master_slots = _build_compact_stage_opponent_mix(db, code)
-            # 4 slots (40%) Lv.3 1-Ply + 6 slots (60%) Strong V3.2/2-Ply Master
+        custom_mix = _get_custom_stage_mix(db, st)
+        if custom_mix is not None:
+            npc_slots, master_slots, _ = custom_mix
             by_stage[code] = npc_slots + master_slots
             continue
 
@@ -247,6 +319,112 @@ def _deck_stats(cards_by_id: Dict[int, Dict[str, Any]], deck_ids: Sequence[int])
         "fresh_count": fresh,
         "curve": {"tiny_le5": tiny, "mid_6_9": mid, "big_10_13": big, "giant_ge14": giant},
     }
+
+
+def _build_allowed_card_pool(
+    db: Dict[str, Any],
+    allow_fresh_ids: Optional[set[int]] = None,
+    max_fresh: int = -1,
+    exclude_ids: Optional[set[int]] = None,
+) -> Optional[set[int]]:
+    """Return allowed card ID set, or None when unconstrained."""
+    if allow_fresh_ids is None and max_fresh < 0 and not exclude_ids:
+        return None
+    excl = exclude_ids or set()
+    allowed: set[int] = set()
+    for c in db["cards"]:
+        cid = int(c["number"])
+        if cid in excl:
+            continue
+        if c["rarity"] == "Fresh":
+            if max_fresh == 0:
+                continue
+            if allow_fresh_ids is not None and cid not in allow_fresh_ids:
+                continue
+        allowed.add(cid)
+    return allowed
+
+
+def _is_deck_eligible(
+    deck_ids: Sequence[int],
+    cards_by_id: Dict[int, Dict[str, Any]],
+    allowed_ids: Optional[set[int]] = None,
+    max_fresh: int = -1,
+    max_no_sp: int = MAX_NO_SP_CARDS_IN_DECK,
+) -> bool:
+    if len(deck_ids) != 15 or len(set(deck_ids)) != 15:
+        return False
+    fresh_cnt = 0
+    no_sp_cnt = 0
+    for cid in deck_ids:
+        if allowed_ids is not None and cid not in allowed_ids:
+            return False
+        c = cards_by_id[cid]
+        if c["rarity"] == "Fresh":
+            fresh_cnt += 1
+        if not bool(c["has_special"]):
+            no_sp_cnt += 1
+    if max_fresh >= 0 and fresh_cnt > max_fresh:
+        return False
+    if max_no_sp >= 0 and no_sp_cnt > max_no_sp:
+        return False
+    return True
+
+
+def _repair_deck_to_pool(
+    base_ids: Tuple[int, ...],
+    cards_by_id: Dict[int, Dict[str, Any]],
+    ranked_cards: List[Dict[str, Any]],
+    allowed_ids: Optional[set[int]] = None,
+    max_fresh: int = -1,
+    max_no_sp: int = MAX_NO_SP_CARDS_IN_DECK,
+) -> Optional[Tuple[int, ...]]:
+    """Replace disallowed/excess-Fresh/excess-no-SP slots with closest high-prior legal alternatives."""
+    kept: List[int] = []
+    drop_ccs: List[int] = []
+    fresh_cnt = 0
+    no_sp_cnt = 0
+
+    for cid in base_ids:
+        c = cards_by_id[cid]
+        bad = allowed_ids is not None and cid not in allowed_ids
+        if not bad and max_fresh >= 0 and c["rarity"] == "Fresh" and fresh_cnt >= max_fresh:
+            bad = True
+        if not bad and max_no_sp >= 0 and (not bool(c["has_special"])) and no_sp_cnt >= max_no_sp:
+            bad = True
+        if bad:
+            drop_ccs.append(int(c["cell_count"]))
+        else:
+            kept.append(cid)
+            if c["rarity"] == "Fresh":
+                fresh_cnt += 1
+            if not bool(c["has_special"]):
+                no_sp_cnt += 1
+
+    used = set(kept)
+    for target_cc in drop_ccs:
+        pool_sorted = sorted(
+            (
+                c
+                for c in ranked_cards
+                if int(c["number"]) not in used
+                and (allowed_ids is None or int(c["number"]) in allowed_ids)
+                and (max_fresh < 0 or c["rarity"] != "Fresh" or fresh_cnt < max_fresh)
+                and (max_no_sp < 0 or bool(c["has_special"]) or no_sp_cnt < max_no_sp)
+            ),
+            key=lambda c: (0 if abs(int(c["cell_count"]) - target_cc) <= 1 else abs(int(c["cell_count"]) - target_cc)),
+        )
+        if not pool_sorted:
+            return None
+        pick = pool_sorted[0]
+        pcid = int(pick["number"])
+        kept.append(pcid)
+        used.add(pcid)
+        if pick["rarity"] == "Fresh":
+            fresh_cnt += 1
+        if not bool(pick["has_special"]):
+            no_sp_cnt += 1
+    return _normalize_deck(kept) if _is_deck_eligible(kept, cards_by_id, allowed_ids, max_fresh, max_no_sp) else None
 
 
 def _card_stage_prior(c: Dict[str, Any], stage: Optional[Dict[str, Any]] = None) -> float:
@@ -308,12 +486,42 @@ def _card_stage_prior(c: Dict[str, Any], stage: Optional[Dict[str, Any]] = None)
                 score += 2.0
             if is_3sp_nuke:
                 score += 7.5
+        elif code == "Rectangle":
+            min_dim = min(int(c["bbox_h"]), int(c["bbox_w"]))
+            score = 0.80 * cc + 2.8 * sp_eff + 3.2 * comp + 2.6 * ease
+            if cc <= 4:
+                score += 3.5 + 2.0 * comp - 0.5 * sp
+            if is_3sp_nuke:
+                score += 4.5 if max_dim <= 5 else 2.5
+            if 14 <= cc <= 16 and min_dim <= 5:
+                score += 1.5
+            elif cc >= 15 and min_dim >= 6 and max_dim >= 6:
+                score -= 2.0  # 6x6 / 7x6 brick penalty in 9-col Mirror corridor
+            if max_dim <= 5:
+                score += 1.0
+            return score
+        elif code == "WDiamond":
+            min_dim = min(int(c["bbox_h"]), int(c["bbox_w"]))
+            score = 0.90 * cc + 2.5 * sp_eff + 3.0 * comp + 2.3 * ease + 0.7 * reach
+            if cc <= 4:
+                score += 3.2 + 2.0 * comp - 0.5 * sp
+            if reach >= 7 and cc >= 15:
+                score += 2.5
+            if int(c["sp_surround_ease"]) >= 5:
+                score += 1.5
+            if 8 <= cc <= 13:
+                score += 1.5
+            if is_3sp_nuke:
+                score += 4.0
+            if max_dim >= 7 and min_dim >= 6 and int(c["sp_surround_ease"]) <= 2:
+                score -= 1.5
+            return score
         else:
             if is_3sp_nuke:
                 score += 3.5
             if cells >= 240:
                 score += 0.5 * cc
-            if int(stage["cols"]) >= 16 or code in ("WDiamond", "IShape", "SShape", "Zigzag", "Divide"):
+            if int(stage["cols"]) >= 16 or code in ("IShape", "SShape", "Zigzag", "Divide"):
                 score += 1.0 * reach
             if bool(stage["multi_spawn"]):
                 score += 2.0 * sp_eff
@@ -324,8 +532,10 @@ def _fill_greedy_deck(
     all_cards: List[Dict[str, Any]],
     score_fn,
     curve_targets: Tuple[int, int, int, int],
+    max_no_sp: int = MAX_NO_SP_CARDS_IN_DECK,
+    max_fresh: int = -1,
 ) -> Tuple[int, ...]:
-    """Build a legal 15-unique-card deck honoring exact (tiny<=5, mid 6..9, big 10..13, giant>=14) counts."""
+    """Build a legal 15-unique-card deck honoring curve counts and no-SP / Fresh caps."""
     buckets: List[List[Dict[str, Any]]] = [[], [], [], []]
     for c in all_cards:
         cc = int(c["cell_count"])
@@ -333,17 +543,92 @@ def _fill_greedy_deck(
         buckets[b_idx].append(c)
 
     chosen: List[int] = []
-    for b_idx, cnt in enumerate(curve_targets):
+    used: set[int] = set()
+    no_sp_cnt = 0
+    fresh_cnt = 0
+
+    for b_idx in (3, 2, 1, 0):
+        cnt = curve_targets[b_idx]
         ranked = sorted(buckets[b_idx], key=lambda c: (-score_fn(c), int(c["number"])))
-        chosen.extend(int(c["number"]) for c in ranked[:cnt])
-    return _normalize_deck(chosen)
+        taken = 0
+        for c in ranked:
+            if taken >= cnt:
+                break
+            cid = int(c["number"])
+            if cid in used:
+                continue
+            is_no_sp = not bool(c["has_special"])
+            is_fresh = c["rarity"] == "Fresh"
+            if max_no_sp >= 0 and is_no_sp and no_sp_cnt >= max_no_sp:
+                continue
+            if max_fresh >= 0 and is_fresh and fresh_cnt >= max_fresh:
+                continue
+            chosen.append(cid)
+            used.add(cid)
+            taken += 1
+            if is_no_sp:
+                no_sp_cnt += 1
+            if is_fresh:
+                fresh_cnt += 1
+        if taken < cnt:
+            for c in ranked:
+                if taken >= cnt:
+                    break
+                cid = int(c["number"])
+                if cid in used:
+                    continue
+                is_no_sp = not bool(c["has_special"])
+                is_fresh = c["rarity"] == "Fresh"
+                if max_fresh >= 0 and is_fresh and fresh_cnt >= max_fresh:
+                    continue
+                if max_no_sp >= 0 and is_no_sp and no_sp_cnt >= max_no_sp:
+                    continue
+                chosen.append(cid)
+                used.add(cid)
+                taken += 1
+
+    # Fallback top-up if any bucket had fewer eligible cards than requested
+    if len(chosen) < 15:
+        all_ranked = sorted(all_cards, key=lambda c: (-score_fn(c), int(c["number"])))
+        for c in all_ranked:
+            if len(chosen) >= 15:
+                break
+            cid = int(c["number"])
+            if cid in used:
+                continue
+            is_no_sp = not bool(c["has_special"])
+            is_fresh = c["rarity"] == "Fresh"
+            if max_fresh >= 0 and is_fresh and fresh_cnt >= max_fresh:
+                continue
+            if max_no_sp >= 0 and is_no_sp and no_sp_cnt >= max_no_sp:
+                continue
+            chosen.append(cid)
+            used.add(cid)
+            if is_no_sp:
+                no_sp_cnt += 1
+            if is_fresh:
+                fresh_cnt += 1
+    return _normalize_deck(chosen[:15])
 
 
-def _generate_seed_decks(db: Dict[str, Any], stage: Optional[Dict[str, Any]] = None) -> List[Tuple[int, ...]]:
-    """Build ~14 diverse legal 15-card archetypes + best official preset decks."""
-    all_cards = db["cards"]
+def _generate_seed_decks(
+    db: Dict[str, Any],
+    stage: Optional[Dict[str, Any]] = None,
+    allowed_ids: Optional[set[int]] = None,
+    max_fresh: int = -1,
+    max_no_sp: int = MAX_NO_SP_CARDS_IN_DECK,
+) -> List[Tuple[int, ...]]:
+    """Build diverse legal 15-card archetypes + eligible preset decks."""
+    pool_cards = [
+        c for c in db["cards"]
+        if (allowed_ids is None or int(c["number"]) in allowed_ids)
+        and (max_fresh != 0 or c["rarity"] != "Fresh")
+    ]
+    cards_by_id = build_card_lookup(db)
+    ranked_cards = sorted(pool_cards, key=lambda c: (-_card_stage_prior(c, stage), int(c["number"])))
     presets = db["preset_decks"]
     seeds: List[Tuple[int, ...]] = []
+    code = str(stage["code_name"]) if stage is not None else ""
 
     if _is_compact_stage(stage):
         compact_curves: List[Tuple[str, Any, Tuple[int, int, int, int]]] = [
@@ -357,7 +642,7 @@ def _generate_seed_decks(db: Dict[str, Any], stage: Optional[Dict[str, Any]] = N
             ("compact_budget", lambda c: _card_stage_prior(c, stage) - (50.0 if c["rarity"] == "Fresh" else 0.0), (4, 7, 4, 0)),
         ]
         for _, sfn, tgt in compact_curves:
-            seeds.append(_fill_greedy_deck(all_cards, sfn, tgt))
+            seeds.append(_fill_greedy_deck(pool_cards, sfn, tgt, max_no_sp=max_no_sp, max_fresh=max_fresh))
         seeds.append(_normalize_deck(OLD_SMALLSQUARE_IDS))
     else:
         curves: List[Tuple[str, Any, Tuple[int, int, int, int]]] = [
@@ -372,14 +657,22 @@ def _generate_seed_decks(db: Dict[str, Any], stage: Optional[Dict[str, Any]] = N
             ("clash_cut", lambda c: (4.0 if c["cell_count"] <= 6 else 0.0) + 2.5 * c["sp_eff"] + 2.5 * c["compactness"] + 0.5 * c["cell_count"], (4, 4, 4, 3)),
             ("curve_hybrid", lambda c: _card_stage_prior(c, stage) + (2.0 if c["sp_surround_ease"] >= 6 else 0.0), (3, 4, 4, 4)),
         ]
+        if code in ("Rectangle", "WDiamond"):
+            curves.extend([
+                ("rect_wdim_3543", lambda c: _card_stage_prior(c, stage), (3, 5, 4, 3)),
+                ("rect_wdim_2463", lambda c: _card_stage_prior(c, stage), (2, 4, 6, 3)),
+                ("rect_wdim_2553", lambda c: _card_stage_prior(c, stage), (2, 5, 5, 3)),
+                ("rect_wdim_2454", lambda c: _card_stage_prior(c, stage), (2, 4, 5, 4)),
+                ("rect_wdim_2364", lambda c: _card_stage_prior(c, stage) + 0.4 * c["cell_count"], (2, 3, 6, 4)),
+                ("rect_wdim_2355", lambda c: _card_stage_prior(c, stage) + 0.5 * c["cell_count"], (2, 3, 5, 5)),
+            ])
         for _, sfn, tgt in curves:
-            seeds.append(_fill_greedy_deck(all_cards, sfn, tgt))
-        seeds.append(_normalize_deck(TITAN_HEAVY_IDS))
+            seeds.append(_fill_greedy_deck(pool_cards, sfn, tgt, max_no_sp=max_no_sp, max_fresh=max_fresh))
+        seeds.extend([_normalize_deck(TITAN_HEAVY_IDS), _normalize_deck(USER_D2_RECT_IDS), _normalize_deck(USER_D4_WDIM_IDS)])
     seeds.append(_normalize_deck(presets[db["starter_deck_id"]]))
 
     # Include map-resident official Lv.3 decks + top balanced preset decks
     if stage is not None:
-        code = str(stage["code_name"])
         for n in db["npcs"]:
             if n["lv3_map"] == code:
                 seeds.append(_normalize_deck(presets[n["lv3_deck"]]))
@@ -387,10 +680,15 @@ def _generate_seed_decks(db: Dict[str, Any], stage: Optional[Dict[str, Any]] = N
         if pname in presets:
             seeds.append(_normalize_deck(presets[pname]))
 
-    # Deduplicate preserving order
+    # Repair external presets into allowed pool when constraints are active, and deduplicate
     seen: set[Tuple[int, ...]] = set()
     uniq_seeds: List[Tuple[int, ...]] = []
     for d in seeds:
+        if not _is_deck_eligible(d, cards_by_id, allowed_ids, max_fresh, max_no_sp):
+            rep = _repair_deck_to_pool(d, cards_by_id, ranked_cards, allowed_ids, max_fresh, max_no_sp)
+            if rep is None:
+                continue
+            d = rep
         if d not in seen:
             seen.add(d)
             uniq_seeds.append(d)
@@ -403,8 +701,11 @@ def _mutate_or_crossover(
     cards_by_id: Dict[int, Dict[str, Any]],
     rng: random.Random,
     seen: set[Tuple[int, ...]],
+    allowed_ids: Optional[set[int]] = None,
+    max_fresh: int = -1,
+    max_no_sp: int = MAX_NO_SP_CARDS_IN_DECK,
 ) -> Optional[Tuple[int, ...]]:
-    for _ in range(30):
+    for _ in range(80):
         roll = rng.random()
         if roll < 0.30 and len(elites) >= 2:
             pa, pb = rng.sample(elites, 2)
@@ -413,9 +714,14 @@ def _mutate_or_crossover(
             rng.shuffle(diff)
             cand = list(shared) + diff[: max(0, 15 - len(shared))]
             while len(cand) < 15:
-                pick = rng.choice(prior_order[:90])
+                pool_fill = prior_order[:90]
+                if not pool_fill:
+                    break
+                pick = rng.choice(pool_fill)
                 if pick not in cand:
                     cand.append(pick)
+            if len(cand) < 15:
+                continue
             d = _normalize_deck(cand[:15])
         else:
             parent = list(elites[0] if rng.random() < 0.45 else rng.choice(elites))
@@ -445,10 +751,12 @@ def _mutate_or_crossover(
                 cands = [cid for cid in prior_order[:140] if cid not in used]
                 if len(cands) < 2:
                     continue
-                picks = rng.sample(cands[:35], 2)
+                picks = rng.sample(cands[: min(35, len(cands))], 2)
                 parent[slots[0]] = picks[0]
                 parent[slots[1]] = picks[1]
             d = _normalize_deck(parent)
+        if not _is_deck_eligible(d, cards_by_id, allowed_ids, max_fresh, max_no_sp):
+            continue
         if d not in seen:
             seen.add(d)
             return d
@@ -459,12 +767,15 @@ def _propose_polish_swaps(
     deck_ids: Tuple[int, ...],
     prior_order: List[int],
     cards_by_id: Dict[int, Dict[str, Any]],
+    allowed_ids: Optional[set[int]] = None,
+    max_fresh: int = -1,
+    max_no_sp: int = MAX_NO_SP_CARDS_IN_DECK,
 ) -> List[Tuple[int, int, Tuple[int, ...]]]:
-    """Return up to 45 coordinate-descent 1-swap proposals (3 targeted alts per slot)."""
+    """Return coordinate-descent 1-swap proposals (up to 3 targeted alts per slot) honoring pool caps."""
     used = set(deck_ids)
     proposals: List[Tuple[int, int, Tuple[int, ...]]] = []
     seen_decks: set[Tuple[int, ...]] = {deck_ids}
-    avail = [cid for cid in prior_order if cid not in used]
+    avail = [cid for cid in prior_order if cid not in used and (allowed_ids is None or cid in allowed_ids)]
     for slot in range(15):
         orig_cc = int(cards_by_id[deck_ids[slot]]["cell_count"])
         same_cands = [cid for cid in avail if abs(int(cards_by_id[cid]["cell_count"]) - orig_cc) <= 1]
@@ -473,16 +784,17 @@ def _propose_polish_swaps(
         picks: List[int] = []
         for pool_c in (same_cands, light_cands, heavy_cands):
             for cid in pool_c:
-                if cid not in picks:
-                    picks.append(cid)
-                    break
-        for cid in picks[:3]:
-            lst = list(deck_ids)
-            lst[slot] = cid
-            nd = _normalize_deck(lst)
-            if nd not in seen_decks:
+                if cid in picks:
+                    continue
+                lst = list(deck_ids)
+                lst[slot] = cid
+                nd = _normalize_deck(lst)
+                if nd in seen_decks or not _is_deck_eligible(nd, cards_by_id, allowed_ids, max_fresh, max_no_sp):
+                    continue
+                picks.append(cid)
                 seen_decks.add(nd)
                 proposals.append((slot, cid, nd))
+                break
     return proposals
 
 
@@ -512,6 +824,10 @@ def _optimize_single_map(
     pool: ProcessPoolExecutor,
     workers: int,
     map_idx: int,
+    allowed_ids: Optional[set[int]] = None,
+    max_fresh: int = -1,
+    max_no_sp: int = MAX_NO_SP_CARDS_IN_DECK,
+    generations: int = 10,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     code = str(stage["code_name"])
@@ -519,15 +835,19 @@ def _optimize_single_map(
     prior_order = [
         int(c["number"])
         for c in sorted(db["cards"], key=lambda x: (-_card_stage_prior(x, stage), int(x["number"])))
+        if (allowed_ids is None or int(c["number"]) in allowed_ids)
+        and (max_fresh != 0 or c["rarity"] != "Fresh")
     ]
 
     rng = random.Random(91000 + map_idx * 131)
-    seeds = _generate_seed_decks(db, stage)[:14]
+    seeds = _generate_seed_decks(
+        db, stage, allowed_ids=allowed_ids, max_fresh=max_fresh, max_no_sp=max_no_sp
+    )[:18]
     seen: set[Tuple[int, ...]] = set(seeds)
 
     # Gen 0 seeds
     s_stats = _eval_decks_parallel(
-        pool, _build_map_tasks(code, seeds, opp_pool, 8, 9200000 + map_idx * 5000), len(seeds), workers
+        pool, _build_map_tasks(code, seeds, opp_pool, 10, 9200000 + map_idx * 5000), len(seeds), workers
     )
     pop = sorted(
         [(seeds[i], _specialist_fitness(s_stats[i]), s_stats[i]) for i in range(len(seeds))],
@@ -539,20 +859,26 @@ def _optimize_single_map(
         flush=True,
     )
 
-    for gen in range(1, 11):
+    for gen in range(1, generations + 1):
         elites = [p[0] for p in pop[:6]]
         children: List[Tuple[int, ...]] = []
-        for _ in range(10):
-            ch = _mutate_or_crossover(elites, prior_order, cards_by_id, rng, seen)
+        for _ in range(12):
+            ch = _mutate_or_crossover(
+                elites, prior_order, cards_by_id, rng, seen,
+                allowed_ids=allowed_ids, max_fresh=max_fresh, max_no_sp=max_no_sp,
+            )
             if ch is not None:
                 children.append(ch)
-        eval_decks = elites + children if gen in (7, 10) else children
-        n_pairs = 8 if gen <= 6 else 14
+        if not children:
+            continue
+        is_reseed_gen = gen in (7, generations)
+        eval_decks = elites + children if is_reseed_gen else children
+        n_pairs = 10 if gen <= 6 else 16
         seed_g = 9210000 + map_idx * 10000 + gen * 200
         stats = _eval_decks_parallel(
             pool, _build_map_tasks(code, eval_decks, opp_pool, n_pairs, seed_g), len(eval_decks), workers
         )
-        if gen in (7, 10):
+        if is_reseed_gen:
             pop = sorted(
                 [(eval_decks[i], _specialist_fitness(stats[i]), stats[i]) for i in range(len(eval_decks))],
                 key=lambda x: -x[1],
@@ -565,16 +891,18 @@ def _optimize_single_map(
     # Stage 2: Coordinate-descent 1-swap polish on the top candidate under common random numbers
     best_deck = pop[0][0]
     for _round in range(2):
-        proposals = _propose_polish_swaps(best_deck, prior_order, cards_by_id)
+        proposals = _propose_polish_swaps(
+            best_deck, prior_order, cards_by_id,
+            allowed_ids=allowed_ids, max_fresh=max_fresh, max_no_sp=max_no_sp,
+        )
         if not proposals:
             break
         cand_list = [best_deck] + [p[2] for p in proposals]
         p_seed = 9400000 + map_idx * 5000 + _round * 500
         p_stats = _eval_decks_parallel(
-            pool, _build_map_tasks(code, cand_list, opp_pool, 14, p_seed), len(cand_list), workers
+            pool, _build_map_tasks(code, cand_list, opp_pool, 16, p_seed), len(cand_list), workers
         )
         base_fit = _specialist_fitness(p_stats[0])
-        # Pick strictly best single swap OR greedy top-2 compatible improvement
         scored = [
             (proposals[i - 1][0], proposals[i - 1][1], _specialist_fitness(p_stats[i]), p_stats[i])
             for i in range(1, len(cand_list))
@@ -609,7 +937,14 @@ def _optimize_single_map(
 
 
 def optimize_all_maps(
-    db: Dict[str, Any], opp_by_stage: Dict[str, List[Tuple[str, Tuple[int, ...], int]]], workers: int
+    db: Dict[str, Any],
+    opp_by_stage: Dict[str, List[Tuple[str, Tuple[int, ...], int]]],
+    workers: int,
+    target_map: Optional[str] = None,
+    force: bool = False,
+    allowed_ids: Optional[set[int]] = None,
+    max_fresh: int = -1,
+    max_no_sp: int = MAX_NO_SP_CARDS_IN_DECK,
 ) -> Dict[str, Any]:
     _CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
     specialists: Dict[str, Any] = {}
@@ -617,11 +952,18 @@ def optimize_all_maps(
         for idx, stage in enumerate(db["stages"]):
             code = str(stage["code_name"])
             cp_path = _CHECKPOINT_DIR / f"map_{code}.json"
-            if cp_path.exists():
+            if target_map is not None and code != target_map:
+                if cp_path.exists():
+                    specialists[code] = json.loads(cp_path.read_text(encoding="utf-8"))
+                continue
+            if cp_path.exists() and not force:
                 specialists[code] = json.loads(cp_path.read_text(encoding="utf-8"))
                 print(f"  [{code:12s}] Loaded checkpoint -> {specialists[code]['card_ids']}", flush=True)
                 continue
-            res = _optimize_single_map(db, stage, opp_by_stage[code], pool, workers, idx)
+            res = _optimize_single_map(
+                db, stage, opp_by_stage[code], pool, workers, idx,
+                allowed_ids=allowed_ids, max_fresh=max_fresh, max_no_sp=max_no_sp,
+            )
             cp_path.write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             specialists[code] = res
     return specialists
@@ -840,9 +1182,10 @@ def _build_validation_opp_tasks(
     """Build CRN task batch matching the validation opponent mix."""
     stage = next(s for s in db["stages"] if s["code_name"] == map_code)
     tasks: List[Tuple[int, str, Tuple[int, ...], str, Tuple[int, ...], int, int]] = []
-    if _is_compact_stage(stage):
-        npc_slots, master_slots = _build_compact_stage_opponent_mix(db, map_code)
-        n_npc = int(round(num_pairs * 0.40))
+    custom_mix = _get_custom_stage_mix(db, stage)
+    if custom_mix is not None:
+        npc_slots, master_slots, npc_ratio = custom_mix
+        n_npc = int(round(num_pairs * npc_ratio))
         n_mas = max(0, num_pairs - n_npc)
         for g_idx, deck_ids in enumerate(decks):
             for p in range(n_npc):
@@ -900,12 +1243,20 @@ def _generate_refinement_seeds(
     stage: Dict[str, Any],
     univ_ids: Tuple[int, ...],
     pass1_specialists: Dict[str, Any],
+    allowed_ids: Optional[set[int]] = None,
+    max_fresh: int = -1,
+    max_no_sp: int = MAX_NO_SP_CARDS_IN_DECK,
 ) -> List[Tuple[int, ...]]:
-    """Build deduplicated stage-tailored candidate seeds anchored by Universal Optimal."""
+    """Build deduplicated stage-tailored candidate seeds anchored by Universal Optimal & allowed pool."""
     code = str(stage["code_name"])
     cards_by_id = build_card_lookup(db)
     presets = db["preset_decks"]
-    ranked_cards = sorted(db["cards"], key=lambda c: (-_card_stage_prior(c, stage), int(c["number"])))
+    pool_cards = [
+        c for c in db["cards"]
+        if (allowed_ids is None or int(c["number"]) in allowed_ids)
+        and (max_fresh != 0 or c["rarity"] != "Fresh")
+    ]
+    ranked_cards = sorted(pool_cards, key=lambda c: (-_card_stage_prior(c, stage), int(c["number"])))
 
     if _is_compact_stage(stage):
         raw: List[Tuple[int, ...]] = [
@@ -914,14 +1265,14 @@ def _generate_refinement_seeds(
             _normalize_deck(presets[db["starter_deck_id"]]),
             _normalize_deck(OLD_SMALLSQUARE_IDS),
             univ_ids,
-            _fill_greedy_deck(db["cards"], lambda c: _card_stage_prior(c, stage), (4, 7, 4, 0)),
-            _fill_greedy_deck(db["cards"], lambda c: _card_stage_prior(c, stage), (4, 6, 4, 1)),
-            _fill_greedy_deck(db["cards"], lambda c: _card_stage_prior(c, stage), (5, 7, 3, 0)),
-            _fill_greedy_deck(db["cards"], lambda c: _card_stage_prior(c, stage), (5, 6, 4, 0)),
-            _fill_greedy_deck(db["cards"], lambda c: _card_stage_prior(c, stage), (3, 7, 4, 1)),
-            _fill_greedy_deck(db["cards"], lambda c: _card_stage_prior(c, stage), (4, 8, 3, 0)),
-            _fill_greedy_deck(db["cards"], lambda c: _card_stage_prior(c, stage), (6, 6, 3, 0)),
-            _fill_greedy_deck(db["cards"], lambda c: _card_stage_prior(c, stage) - (50.0 if c["rarity"] == "Fresh" else 0.0), (4, 7, 4, 0)),
+            _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage), (4, 7, 4, 0), max_no_sp=max_no_sp, max_fresh=max_fresh),
+            _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage), (4, 6, 4, 1), max_no_sp=max_no_sp, max_fresh=max_fresh),
+            _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage), (5, 7, 3, 0), max_no_sp=max_no_sp, max_fresh=max_fresh),
+            _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage), (5, 6, 4, 0), max_no_sp=max_no_sp, max_fresh=max_fresh),
+            _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage), (3, 7, 4, 1), max_no_sp=max_no_sp, max_fresh=max_fresh),
+            _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage), (4, 8, 3, 0), max_no_sp=max_no_sp, max_fresh=max_fresh),
+            _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage), (6, 6, 3, 0), max_no_sp=max_no_sp, max_fresh=max_fresh),
+            _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage) - (50.0 if c["rarity"] == "Fresh" else 0.0), (4, 7, 4, 0), max_no_sp=max_no_sp, max_fresh=max_fresh),
         ]
         if code in pass1_specialists:
             raw.append(_normalize_deck(pass1_specialists[code]["card_ids"]))
@@ -931,47 +1282,68 @@ def _generate_refinement_seeds(
             univ_ids,
             _normalize_deck(pass1_specialists[code]["card_ids"]),
             _normalize_deck(TITAN_HEAVY_IDS),
+        ]
+        if code == "Rectangle":
+            raw.extend([
+                _normalize_deck(RECT_MIRROR_SP_SEED),
+                _normalize_deck(RECT_0FR_COMPACT_SEED),
+                _normalize_deck(RECT_OWN36_FIX_SEED),
+                _normalize_deck(USER_D2_RECT_IDS),
+                _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage), (2, 5, 4, 4), max_no_sp=max_no_sp, max_fresh=max_fresh),
+                _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage), (2, 4, 5, 4), max_no_sp=max_no_sp, max_fresh=max_fresh),
+                _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage), (3, 5, 4, 3), max_no_sp=max_no_sp, max_fresh=max_fresh),
+                _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage), (2, 4, 6, 3), max_no_sp=max_no_sp, max_fresh=max_fresh),
+                _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage), (3, 4, 5, 3), max_no_sp=max_no_sp, max_fresh=max_fresh),
+                _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage) + (4.0 if c["rarity"] != "Fresh" else 0.0), (2, 5, 5, 3), max_no_sp=max_no_sp, max_fresh=max_fresh),
+            ])
+        elif code == "WDiamond":
+            raw.extend([
+                _normalize_deck(USER_D4_WDIM_IDS),
+                _normalize_deck(OLD_WDIAMOND_IDS),
+                _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage), (2, 4, 6, 3), max_no_sp=max_no_sp, max_fresh=max_fresh),
+                _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage), (2, 3, 6, 4), max_no_sp=max_no_sp, max_fresh=max_fresh),
+                _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage), (2, 4, 5, 4), max_no_sp=max_no_sp, max_fresh=max_fresh),
+                _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage) + 0.4 * c["cell_count"], (3, 3, 5, 4), max_no_sp=max_no_sp, max_fresh=max_fresh),
+                _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage) + 0.5 * c["cell_count"], (2, 2, 6, 5), max_no_sp=max_no_sp, max_fresh=max_fresh),
+                _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage), (3, 4, 5, 3), max_no_sp=max_no_sp, max_fresh=max_fresh),
+            ])
+        raw.extend([
             _replace_deck_slots(
                 univ_ids, cards_by_id, ranked_cards,
                 drop_filter=lambda c: int(c["cell_count"]) >= 6,
                 drop_sort_key=lambda c: (float(c["sp_eff"]), int(c["cell_count"]), int(c["number"])),
                 add_filter=lambda c: (not bool(c["has_special"])) and int(c["sp_cost"]) == 3 and int(c["cell_count"]) == 12,
-                count=3,
+                count=1,
             ),
             _replace_deck_slots(
                 univ_ids, cards_by_id, ranked_cards,
                 drop_filter=lambda c: 6 <= int(c["cell_count"]) <= 10,
                 drop_sort_key=lambda c: (int(c["cell_count"]), float(c["sp_eff"]), int(c["number"])),
-                add_filter=lambda c: int(c["cell_count"]) >= 15,
-                count=3,
+                add_filter=lambda c: int(c["cell_count"]) >= 14,
+                count=2,
             ),
             _replace_deck_slots(
                 univ_ids, cards_by_id, ranked_cards,
                 drop_filter=lambda c: int(c["cell_count"]) >= 14 or int(c["reach"]) >= 6,
                 drop_sort_key=lambda c: (-int(c["cell_count"]), -int(c["reach"]), int(c["number"])),
-                add_filter=lambda c: (
-                    (3 <= int(c["cell_count"]) <= 9)
-                    or ((not bool(c["has_special"])) and int(c["sp_cost"]) == 3 and int(c["cell_count"]) == 12)
-                ),
-                count=3,
+                add_filter=lambda c: 3 <= int(c["cell_count"]) <= 11,
+                count=2,
             ),
-            _replace_deck_slots(
-                univ_ids, cards_by_id, ranked_cards,
-                drop_filter=lambda c: int(c["cell_count"]) >= 6,
-                drop_sort_key=lambda c: (int(c["reach"]), float(c["sp_eff"]), int(c["number"])),
-                add_filter=lambda c: int(c["reach"]) >= 6,
-                count=3,
-            ),
-            _fill_greedy_deck(db["cards"], lambda c: _card_stage_prior(c, stage), (4, 5, 6, 0)),
-            _fill_greedy_deck(db["cards"], lambda c: _card_stage_prior(c, stage), (3, 5, 6, 1)),
-        ]
+            _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage), (4, 5, 6, 0), max_no_sp=max_no_sp, max_fresh=max_fresh),
+            _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage), (3, 5, 6, 1), max_no_sp=max_no_sp, max_fresh=max_fresh),
+        ])
         if code != "WDiamond" and "WDiamond" in pass1_specialists:
             raw.append(_normalize_deck(pass1_specialists["WDiamond"]["card_ids"]))
-        max_seeds = 10
+        max_seeds = 14 if code in ("Rectangle", "WDiamond") else 10
 
     seen: set[Tuple[int, ...]] = set()
     seeds: List[Tuple[int, ...]] = []
     for d in raw:
+        if not _is_deck_eligible(d, cards_by_id, allowed_ids, max_fresh, max_no_sp):
+            rep = _repair_deck_to_pool(d, cards_by_id, ranked_cards, allowed_ids, max_fresh, max_no_sp)
+            if rep is None:
+                continue
+            d = rep
         if d not in seen:
             seen.add(d)
             seeds.append(d)
@@ -985,10 +1357,13 @@ def _propose_targeted_swaps(
     prior_order: List[int],
     cards_by_id: Dict[int, Dict[str, Any]],
     max_per_slot: int = 2,
+    allowed_ids: Optional[set[int]] = None,
+    max_fresh: int = -1,
+    max_no_sp: int = MAX_NO_SP_CARDS_IN_DECK,
 ) -> List[Tuple[int, int, Tuple[int, ...]]]:
-    """Propose up to max_per_slot unused replacements per slot (curve-preserving + unconstrained prior)."""
+    """Propose up to max_per_slot unused replacements per slot honoring pool & no-SP caps."""
     used = set(deck_ids)
-    avail = [cid for cid in prior_order if cid not in used]
+    avail = [cid for cid in prior_order if cid not in used and (allowed_ids is None or cid in allowed_ids)]
     seen_decks: set[Tuple[int, ...]] = {deck_ids}
     proposals: List[Tuple[int, int, Tuple[int, ...]]] = []
 
@@ -997,18 +1372,27 @@ def _propose_targeted_swaps(
         picks: List[int] = []
         for cid in avail:
             if abs(int(cards_by_id[cid]["cell_count"]) - orig_cc) <= 2:
-                picks.append(cid)
-                break
+                lst = list(deck_ids)
+                lst[slot] = cid
+                nd = _normalize_deck(lst)
+                if _is_deck_eligible(nd, cards_by_id, allowed_ids, max_fresh, max_no_sp):
+                    picks.append(cid)
+                    break
         if max_per_slot >= 2:
             for cid in avail:
-                if cid not in picks:
+                if cid in picks:
+                    continue
+                lst = list(deck_ids)
+                lst[slot] = cid
+                nd = _normalize_deck(lst)
+                if _is_deck_eligible(nd, cards_by_id, allowed_ids, max_fresh, max_no_sp):
                     picks.append(cid)
                     break
         for cid in picks[:max_per_slot]:
             lst = list(deck_ids)
             lst[slot] = cid
             nd = _normalize_deck(lst)
-            if nd not in seen_decks:
+            if nd not in seen_decks and _is_deck_eligible(nd, cards_by_id, allowed_ids, max_fresh, max_no_sp):
                 seen_decks.add(nd)
                 proposals.append((slot, cid, nd))
     return proposals
@@ -1018,6 +1402,10 @@ def _build_combo_deck(
     base_deck: Tuple[int, ...],
     sorted_swaps: List[Tuple[int, int, float, Dict[str, float]]],
     max_swaps: int,
+    cards_by_id: Optional[Dict[int, Dict[str, Any]]] = None,
+    allowed_ids: Optional[set[int]] = None,
+    max_fresh: int = -1,
+    max_no_sp: int = MAX_NO_SP_CARDS_IN_DECK,
 ) -> Optional[Tuple[int, ...]]:
     """Combine up to max_swaps disjoint single-slot improvements onto base_deck."""
     lst = list(base_deck)
@@ -1026,6 +1414,10 @@ def _build_combo_deck(
     applied = 0
     for slot, new_cid, _, _ in sorted_swaps:
         if slot in used_slots or new_cid in used_cards:
+            continue
+        trial = list(lst)
+        trial[slot] = new_cid
+        if cards_by_id is not None and not _is_deck_eligible(trial, cards_by_id, allowed_ids, max_fresh, max_no_sp):
             continue
         used_cards.discard(lst[slot])
         lst[slot] = new_cid
@@ -1046,6 +1438,9 @@ def _refine_single_stage(
     univ_ids: Tuple[int, ...],
     pass1_specialists: Dict[str, Any],
     workers: int,
+    allowed_ids: Optional[set[int]] = None,
+    max_fresh: int = -1,
+    max_no_sp: int = MAX_NO_SP_CARDS_IN_DECK,
 ) -> Dict[str, Any]:
     """Run seed tournament + 2-round coordinate-descent polish + confirmation gate for one stage."""
     t0 = time.perf_counter()
@@ -1054,11 +1449,16 @@ def _refine_single_stage(
     prior_order = [
         int(c["number"])
         for c in sorted(db["cards"], key=lambda x: (-_card_stage_prior(x, stage), int(x["number"])))
+        if (allowed_ids is None or int(c["number"]) in allowed_ids)
+        and (max_fresh != 0 or c["rarity"] != "Fresh")
     ]
     pass1_ids = _normalize_deck(pass1_specialists[code]["card_ids"])
 
     # Round 0: Seed Tournament (20 pairs = 40 games/seed, CRN)
-    seeds = _generate_refinement_seeds(db, stage, univ_ids, pass1_specialists)
+    seeds = _generate_refinement_seeds(
+        db, stage, univ_ids, pass1_specialists,
+        allowed_ids=allowed_ids, max_fresh=max_fresh, max_no_sp=max_no_sp,
+    )
     r0_stats = _eval_decks_parallel(
         pool, _build_validation_opp_tasks(db, code, seeds, 20, 9700000 + map_idx * 5000), len(seeds), workers
     )
@@ -1066,7 +1466,10 @@ def _refine_single_stage(
     best_r0 = seeds[best_r0_idx]
 
     # Round 1: Targeted 1-swap coordinate descent on best_r0
-    props1 = _propose_targeted_swaps(best_r0, prior_order, cards_by_id, max_per_slot=2)
+    props1 = _propose_targeted_swaps(
+        best_r0, prior_order, cards_by_id, max_per_slot=2,
+        allowed_ids=allowed_ids, max_fresh=max_fresh, max_no_sp=max_no_sp,
+    )
     cand_r1_list = [best_r0] + [p[2] for p in props1]
     r1_stats = _eval_decks_parallel(
         pool, _build_validation_opp_tasks(db, code, cand_r1_list, 16, 9720000 + map_idx * 5000), len(cand_r1_list), workers
@@ -1079,15 +1482,19 @@ def _refine_single_stage(
     ]
     imp1.sort(key=lambda x: -x[2])
 
-    r15_raw: List[Tuple[int, ...]] = [univ_ids, best_r0]
+    r15_raw: List[Tuple[int, ...]] = [best_r0]
+    if _is_deck_eligible(univ_ids, cards_by_id, allowed_ids, max_fresh, max_no_sp):
+        r15_raw.insert(0, univ_ids)
     if imp1:
         lst1 = list(best_r0)
         lst1[imp1[0][0]] = imp1[0][1]
-        r15_raw.append(_normalize_deck(lst1))
-        c2 = _build_combo_deck(best_r0, imp1, 2)
+        cand1 = _normalize_deck(lst1)
+        if _is_deck_eligible(cand1, cards_by_id, allowed_ids, max_fresh, max_no_sp):
+            r15_raw.append(cand1)
+        c2 = _build_combo_deck(best_r0, imp1, 2, cards_by_id, allowed_ids, max_fresh, max_no_sp)
         if c2 is not None:
             r15_raw.append(c2)
-        c3 = _build_combo_deck(best_r0, imp1, 3)
+        c3 = _build_combo_deck(best_r0, imp1, 3, cards_by_id, allowed_ids, max_fresh, max_no_sp)
         if c3 is not None:
             r15_raw.append(c3)
     r15_cands = list(dict.fromkeys(r15_raw))
@@ -1099,7 +1506,10 @@ def _refine_single_stage(
     best_r1 = r15_cands[max(range(len(r15_cands)), key=lambda i: _confirm_fitness(r15_stats[i]))]
 
     # Round 2: Targeted 15-proposal polish on best_r1
-    props2 = _propose_targeted_swaps(best_r1, prior_order, cards_by_id, max_per_slot=1)
+    props2 = _propose_targeted_swaps(
+        best_r1, prior_order, cards_by_id, max_per_slot=1,
+        allowed_ids=allowed_ids, max_fresh=max_fresh, max_no_sp=max_no_sp,
+    )
     cand_r2_list = [best_r1] + [p[2] for p in props2]
     r2_stats = _eval_decks_parallel(
         pool, _build_validation_opp_tasks(db, code, cand_r2_list, 16, 9750000 + map_idx * 5000), len(cand_r2_list), workers
@@ -1112,30 +1522,39 @@ def _refine_single_stage(
     ]
     imp2.sort(key=lambda x: -x[2])
 
-    final_raw: List[Tuple[int, ...]] = [univ_ids, pass1_ids, best_r0, best_r1]
+    final_raw: List[Tuple[int, ...]] = [d for d in (univ_ids, pass1_ids, best_r0, best_r1) if _is_deck_eligible(d, cards_by_id, allowed_ids, max_fresh, max_no_sp)]
     if imp2:
         lst2 = list(best_r1)
         lst2[imp2[0][0]] = imp2[0][1]
-        final_raw.append(_normalize_deck(lst2))
-        c2_r2 = _build_combo_deck(best_r1, imp2, 2)
+        cand2 = _normalize_deck(lst2)
+        if _is_deck_eligible(cand2, cards_by_id, allowed_ids, max_fresh, max_no_sp):
+            final_raw.append(cand2)
+        c2_r2 = _build_combo_deck(best_r1, imp2, 2, cards_by_id, allowed_ids, max_fresh, max_no_sp)
         if c2_r2 is not None:
             final_raw.append(c2_r2)
+    if not final_raw:
+        final_raw = [best_r1]
     finalists = list(dict.fromkeys(final_raw))
 
     # Round 3: High-Sample Independent Confirmation Gate (40 pairs = 80 games/finalist, CRN)
     fin_stats = _eval_decks_parallel(
         pool, _build_validation_opp_tasks(db, code, finalists, 40, 9770000 + map_idx * 5000), len(finalists), workers
     )
-    univ_idx = finalists.index(univ_ids)
-    univ_stat = fin_stats[univ_idx]
-    univ_fit = _confirm_fitness(univ_stat)
+    univ_eligible = univ_ids in finalists
+    if univ_eligible:
+        univ_idx = finalists.index(univ_ids)
+        univ_stat = fin_stats[univ_idx]
+        univ_fit = _confirm_fitness(univ_stat)
+    else:
+        univ_stat = fin_stats[0]
+        univ_fit = -1.0
 
     best_idx = max(range(len(finalists)), key=lambda i: _confirm_fitness(fin_stats[i]))
     top_cand = finalists[best_idx]
     top_stat = fin_stats[best_idx]
     top_fit = _confirm_fitness(top_stat)
 
-    if top_cand != univ_ids and top_fit >= univ_fit + 0.005:
+    if (not univ_eligible) or (top_cand != univ_ids and top_fit >= univ_fit + 0.005):
         chosen = top_cand
         chosen_stat = top_stat
     else:
@@ -1157,9 +1576,10 @@ def _refine_single_stage(
     cp_path.write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     dt = time.perf_counter() - t0
+    univ_ref = f"Univ={univ_stat['wr']*100:5.1f}%, " if univ_eligible else ""
     print(
         f"  [{code:12s}] CONFIRM ({dt:4.1f}s): SpecWR={chosen_stat['wr']*100:5.1f}% "
-        f"(Univ={univ_stat['wr']*100:5.1f}%, NPC={chosen_stat['wr_npc']*100:5.1f}% "
+        f"({univ_ref}NPC={chosen_stat['wr_npc']*100:5.1f}% "
         f"V32={chosen_stat['wr_v31']*100:5.1f}% diff={chosen_stat['diff']:+5.1f}) "
         f"cells={dstats['total_cells']} swaps=±{len(added)} -> {list(chosen)}",
         flush=True,
@@ -1175,6 +1595,9 @@ def refine_specialists_from_universal(
     workers: int,
     target_map: Optional[str] = None,
     force: bool = False,
+    allowed_ids: Optional[set[int]] = None,
+    max_fresh: int = -1,
+    max_no_sp: int = MAX_NO_SP_CARDS_IN_DECK,
 ) -> Dict[str, Any]:
     """Transfer-learning Stage-2B specialist refinement anchored by universal_optimal."""
     del opp_by_stage  # refinement matches the exact validation opponent mix via _build_validation_opp_tasks
@@ -1198,7 +1621,8 @@ def refine_specialists_from_universal(
                 print(f"  [{code:12s}] Loaded refined checkpoint -> {refined[code]['card_ids']}", flush=True)
                 continue
             refined[code] = _refine_single_stage(
-                pool, db, stage, map_idx, cards_by_id, univ_ids, pass1_specialists, workers
+                pool, db, stage, map_idx, cards_by_id, univ_ids, pass1_specialists, workers,
+                allowed_ids=allowed_ids, max_fresh=max_fresh, max_no_sp=max_no_sp,
             )
 
     return refined
@@ -1238,8 +1662,8 @@ def run_blind_validation(
             g_idx = len(groups)
             groups.append((strat, code))
 
-            # Disjoint unseen seed block: 9900000+ (80 NPC + 40 Master games on normal maps; realistic compact mix on <=145c)
-            if _is_compact_stage(st):
+            # Disjoint unseen seed block: 9900000+ (80 NPC + 40 Master games on normal maps; realistic custom mix on SmallSquare/Rectangle/WDiamond)
+            if _get_custom_stage_mix(db, st) is not None:
                 tasks.extend(
                     _build_validation_opp_tasks(db, code, [d_ids], 60, 9900000 + m_idx * 5000)
                 )
@@ -1371,19 +1795,39 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         choices=("all", "optimize-maps", "optimize-universal", "refine-specialists", "refine-map", "validate"),
         default="all",
     )
-    parser.add_argument("--map", default=None, help="Target map code for --mode refine-map (e.g. SmallSquare)")
+    parser.add_argument("--map", default=None, help="Target map code for --mode optimize-maps / refine-map (e.g. SmallSquare)")
+    parser.add_argument("--allow-fresh", default=None, help="Optional comma-separated Fresh card IDs allowed (e.g. '97,220,221,251' or '' for none)")
+    parser.add_argument("--max-fresh", type=int, default=-1, help="Max Fresh cards per deck (-1=unconstrained, 0=0-Fresh)")
+    parser.add_argument("--exclude-cards", default="", help="Optional comma-separated excluded card IDs (e.g. '111')")
     parser.add_argument("--workers", type=int, default=min(12, os.cpu_count() or 8))
     parser.add_argument("--db", default=str(_DEFAULT_DB_PATH))
     parser.add_argument("--out", default=str(_DEFAULT_OUT_PATH))
     args = parser.parse_args(argv)
+
+    allow_fresh_ids: Optional[set[int]] = None
+    if args.allow_fresh is not None:
+        allow_fresh_ids = {int(x) for x in str(args.allow_fresh).split(",") if x.strip()}
+    exclude_ids: set[int] = {int(x) for x in str(args.exclude_cards).split(",") if x.strip()}
+    allowed_ids = _build_allowed_card_pool(
+        load_official_db(Path(args.db)),
+        allow_fresh_ids=allow_fresh_ids,
+        max_fresh=int(args.max_fresh),
+        exclude_ids=exclude_ids,
+    )
 
     db = load_official_db(Path(args.db))
     opp_by_stage = _build_stage_opponents(db)
     workers = max(1, int(args.workers))
 
     if args.mode in ("all", "optimize-maps"):
-        print(f"\n=== Stage 1+2A: Optimizing 15 Per-Map Specialist Decks ({workers} workers) ===", flush=True)
-        specialists = optimize_all_maps(db, opp_by_stage, workers)
+        print(f"\n=== Stage 1+2A: Optimizing Per-Map Specialist Decks ({workers} workers) ===", flush=True)
+        specialists = optimize_all_maps(
+            db, opp_by_stage, workers,
+            target_map=str(args.map) if args.map else None,
+            force=bool(args.map),
+            allowed_ids=allowed_ids,
+            max_fresh=int(args.max_fresh),
+        )
     else:
         specialists = _load_existing_specialists(db, prefer_refined=(args.mode == "validate"))
 
@@ -1405,11 +1849,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 raise ValueError("--map is required when --mode refine-map")
             print(f"\n=== Stage 2B: Re-refining {args.map} under V3.2 ({workers} workers) ===", flush=True)
             specialists = refine_specialists_from_universal(
-                db, opp_by_stage, specialists, universal, workers, target_map=str(args.map), force=True
+                db, opp_by_stage, specialists, universal, workers,
+                target_map=str(args.map), force=True,
+                allowed_ids=allowed_ids, max_fresh=int(args.max_fresh),
             )
         else:
             print(f"\n=== Stage 2B: Transfer-Learning Specialist Refinement ({workers} workers) ===", flush=True)
-            specialists = refine_specialists_from_universal(db, opp_by_stage, specialists, universal, workers)
+            specialists = refine_specialists_from_universal(
+                db, opp_by_stage, specialists, universal, workers,
+                allowed_ids=allowed_ids, max_fresh=int(args.max_fresh),
+            )
 
     if args.mode in ("all", "validate"):
         assert universal is not None
