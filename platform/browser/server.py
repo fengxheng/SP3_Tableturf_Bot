@@ -128,15 +128,19 @@ class TableturfRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_stream(self, qs: Dict[str, list[str]]) -> None:
         rt = self.server.runtime
-        overlay = (qs.get("overlay", ["1"])[0] or "1").lower() in ("1", "true", "yes")
+        overlay: Optional[bool]
+        if "overlay" in qs:
+            overlay = (qs["overlay"][0] or "1").lower() in ("1", "true", "yes")
+        else:
+            overlay = None
         try:
-            max_w = int(qs.get("w", ["1280"])[0])
+            max_w = int(qs.get("w", ["1920"])[0])
         except ValueError:
-            max_w = 1280
+            max_w = 1920
         try:
-            quality = int(qs.get("q", ["78"])[0])
+            quality = int(qs.get("q", ["85"])[0])
         except ValueError:
-            quality = 78
+            quality = 85
 
         st = rt.get_state()["status"]
         if st not in ("STARTING", "RUNNING"):
@@ -144,7 +148,7 @@ class TableturfRequestHandler(BaseHTTPRequestHandler):
             return
 
         seq, first_jpg = rt.get_jpeg_frame(
-            overlay=overlay, max_width=max_w, quality=quality, after_seq=0, timeout=2.5
+            overlay=overlay, max_width=max_w, quality=quality, after_seq=0, timeout=6.0
         )
         if first_jpg is None:
             self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "暂无可用视频帧"})

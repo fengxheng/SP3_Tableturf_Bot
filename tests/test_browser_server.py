@@ -333,7 +333,7 @@ def test_web_server_end_to_end_stream_sse_and_hot_config(tmp_path: Path) -> None
         # Wait briefly for at least 1 frame to be published
         time.sleep(0.25)
 
-        # 4. MJPEG stream returns valid multipart JPEG frame
+        # 4. MJPEG stream returns valid multipart JPEG frame (both explicit & default dynamic overlay)
         conn_mjpeg = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
         conn_mjpeg.request("GET", "/api/stream?overlay=1&w=640&q=75")
         resp_mjpeg = conn_mjpeg.getresponse()
@@ -343,6 +343,20 @@ def test_web_server_end_to_end_stream_sse_and_hot_config(tmp_path: Path) -> None
         assert b"--frame" in chunk
         assert b"\xff\xd8" in chunk
         conn_mjpeg.close()
+
+        conn_dyn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+        conn_dyn.request("GET", "/api/stream")
+        resp_dyn = conn_dyn.getresponse()
+        assert resp_dyn.status == 200
+        chunk_dyn = resp_dyn.read(4096)
+        assert b"--frame" in chunk_dyn and b"\xff\xd8" in chunk_dyn
+        conn_dyn.close()
+
+        # Toggling debug_overlay via runtime config works smoothly with dynamic stream
+        st_rt, rt_res = _http_json(port, "POST", "/api/config/runtime", {"debug_overlay": False})
+        assert st_rt == 200 and rt_res["state"]["config"]["debug_overlay"] is False
+        st_rt2, rt_res2 = _http_json(port, "POST", "/api/config/runtime", {"debug_overlay": True})
+        assert st_rt2 == 200 and rt_res2["state"]["config"]["debug_overlay"] is True
 
         # 5. SSE events endpoint emits initial state event
         conn_sse = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)

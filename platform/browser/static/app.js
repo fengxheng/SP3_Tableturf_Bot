@@ -431,11 +431,9 @@
     toolbar.classList.remove("hidden");
 
     const dbg = !!(st.config && st.config.debug_overlay);
-    const qStr = $("streamQualitySelect").value || "w=1280&q=78";
-    const wantUrl = `/api/stream?overlay=${dbg ? 1 : 0}&${qStr}`;
-    if (state.streamActiveUrl !== wantUrl) {
-      state.streamActiveUrl = wantUrl;
-      img.src = wantUrl + `&_t=${Date.now()}`;
+    if (!state.streamActiveUrl) {
+      state.streamActiveUrl = "/api/stream";
+      img.src = `/api/stream?_t=${Date.now()}`;
     }
 
     $("btnToggleDebug").classList.toggle("active", dbg);
@@ -525,9 +523,11 @@
     } else {
       handStrip.innerHTML = cards
         .map((c) => {
-          if (!c.valid) return `<div class="hand-card-chip mono">S${c.slot}: --</div>`;
+          if (!c.valid) {
+            return `<div class="hand-card-chip empty mono"><span class="hc-slot">S${c.slot}</span><span class="hc-stat">--</span></div>`;
+          }
           const act = vis.cursor_slot === c.slot ? "active" : "";
-          return `<div class="hand-card-chip ${act} mono">S${c.slot} · ${c.count}格/${c.sp_cost}SP</div>`;
+          return `<div class="hand-card-chip ${act} mono"><span class="hc-slot">S${c.slot}</span><span class="hc-stat">${c.count}格·${c.sp_cost}SP</span></div>`;
         })
         .join("");
     }
@@ -840,9 +840,6 @@
       const cur = !!(state.liveConfig && state.liveConfig.debug_overlay);
       if (state.draftConfig) state.draftConfig.debug_overlay = !cur;
       applyHotRuntimePatch({ debug_overlay: !cur }, !cur ? "已开启 Debug 叠加层" : "已切至纯净原画");
-    });
-    $("streamQualitySelect").addEventListener("change", () => {
-      if (state.liveState) syncStreamElement(state.liveState);
     });
     $("videoStream").addEventListener("error", () => {
       setTimeout(() => {

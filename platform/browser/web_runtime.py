@@ -448,18 +448,22 @@ class TableturfWebRuntime:
     def get_jpeg_frame(
         self,
         *,
-        overlay: bool = True,
-        max_width: int = 1280,
-        quality: int = 78,
+        overlay: Optional[bool] = None,
+        max_width: int = 1920,
+        quality: int = 85,
         after_seq: int = 0,
         timeout: float = 1.0,
     ) -> Tuple[int, Optional[bytes]]:
-        if overlay:
+        want_overlay = bool(self.config.debug_overlay) if overlay is None else bool(overlay)
+        if want_overlay:
             self._last_overlay_req_t = time.monotonic()
         max_w = max(320, min(1920, int(max_width)))
         q = max(30, min(95, int(quality)))
 
         deadline = time.monotonic() + max(0.05, float(timeout))
+        img: Optional[np.ndarray] = None
+        use_overlay = False
+        cache_key: Tuple[int, bool, int, int] = (0, False, max_w, q)
         with self._frame_cond:
             while self._frame_seq <= after_seq:
                 if self._status not in ("STARTING", "RUNNING") and self._frame_seq == 0:
@@ -474,20 +478,21 @@ class TableturfWebRuntime:
             seq = self._frame_seq
             if seq == 0 or self._latest_raw is None:
                 return seq, None
-            use_overlay = bool(overlay and self._latest_overlay is not None)
+            use_overlay = bool(want_overlay and self._latest_overlay is not None)
             cache_key = (seq, use_overlay, max_w, q)
             cached = self._jpeg_cache.get(cache_key)
             if cached is not None:
                 return seq, cached
 
             img = self._latest_overlay if use_overlay else self._latest_raw
-            assert img is not None
-            h, w = img.shape[:2]
-            if w > max_w:
-                nh = max(1, int(round(h * (max_w / float(w)))))
-                send_img = cv2.resize(img, (max_w, nh), interpolation=cv2.INTER_AREA)
-            else:
-                send_img = img
+
+        assert img is not None
+        h, w = img.shape[:2]
+        if w > max_w:
+            nh = max(1, int(round(h * (max_w / float(w)))))
+            send_img = cv2.resize(img, (max_w, nh), interpolation=cv2.INTER_AREA)
+        else:
+            send_img = img
 
         ok, buf = cv2.imencode(".jpg", send_img, [int(cv2.IMWRITE_JPEG_QUALITY), q])
         if not ok:
