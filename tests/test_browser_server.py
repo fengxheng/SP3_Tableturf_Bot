@@ -430,3 +430,74 @@ def test_web_server_end_to_end_stream_sse_and_hot_config(tmp_path: Path) -> None
         server.shutdown()
         server.server_close()
         srv_thread.join(timeout=2.0)
+
+
+def test_web_runtime_hot_toggle_recorder_and_auto_map(tmp_path: Path) -> None:
+    sample_png = _make_sample_png(tmp_path / "sample_frame.png")
+    settings_path = tmp_path / "user_settings.json"
+    WebRuntimeConfig(
+        source=str(sample_png),
+        auto_record=False,
+        save_losses=False,
+        no_auto_map=True,
+    ).save(settings_path)
+
+    rt = TableturfWebRuntime(
+        settings_path=settings_path,
+        stats_dir=tmp_path / "stats",
+        match_dir=tmp_path / "matches",
+        snapshot_dir=tmp_path / "snaps",
+        map_decks_path=tmp_path / "map_decks.json",
+    )
+    server = create_server(host="127.0.0.1", port=0, runtime=rt)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    srv_thread.start()
+
+    try:
+        st_start, start_res = _http_json(port, "POST", "/api/runtime/start", {"source": str(sample_png)})
+        assert st_start == 200 and start_res["state"]["status"] == "RUNNING"
+        assert start_res["state"]["recorder"] is None
+        assert start_res["state"]["config"]["no_auto_map"] is True
+
+        # Enable save_losses while running -> creates MatchAutoRecorder dynamically
+        st1, res1 = _http_json(port, "POST", "/api/config/runtime", {"save_losses": True})
+        assert st1 == 200 and res1["hot_applied"] is True
+        assert res1["state"]["config"]["save_losses"] is True
+        assert res1["state"]["recorder"] is not None
+        assert res1["state"]["recorder"]["auto_save_losses"] is True
+
+        # Disable save_losses but keep auto_record enabled -> recorder remains active
+        st2, res2 = _http_json(
+            port, "POST", "/api/config/runtime", {"save_losses": False, "auto_record": True}
+        )
+        assert st2 == 200 and res2["hot_applied"] is True
+        assert res2["state"]["recorder"] is not None
+        assert res2["state"]["recorder"]["auto_save_losses"] is False
+
+        # Disable both -> recorder closes cleanly
+        st3, res3 = _http_json(
+            port, "POST", "/api/config/runtime", {"save_losses": False, "auto_record": False}
+        )
+        assert st3 == 200 and res3["hot_applied"] is True
+        assert res3["state"]["recorder"] is None
+
+        # Hot-toggle unseen auto map detection & export
+        st4, res4 = _http_json(port, "POST", "/api/config/runtime", {"no_auto_map": False})
+        assert st4 == 200 and res4["hot_applied"] is True
+        assert res4["state"]["config"]["no_auto_map"] is False
+
+        st5, res5 = _http_json(port, "POST", "/api/config/runtime", {"no_save_auto_maps": True})
+        assert st5 == 200 and res5["hot_applied"] is True
+        assert res5["state"]["config"]["no_save_auto_maps"] is True
+
+        st6, res6 = _http_json(port, "POST", "/api/config/runtime", {"no_auto_map": True})
+        assert st6 == 200 and res6["hot_applied"] is True
+        assert res6["state"]["config"]["no_auto_map"] is True
+    finally:
+        server.stop_event.set()
+        rt.wake_streams()
+        rt.stop()
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=2.0)

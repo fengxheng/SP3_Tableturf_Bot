@@ -28,7 +28,7 @@ from vision.capture_device import CaptureDevice, list_capture_devices
 from vision.config import MapConfig, create_default_config
 from vision.debug_overlay import render_debug_overlay
 from vision.deck_config import DEFAULT_DECK_CONFIG_PATH, format_deck_label
-from vision.map_detector import discover_map_configs
+from vision.map_detector import MapAutoDetector, discover_map_configs
 from vision.match_recorder import MatchAutoRecorder
 from vision.menu_detector import (
     DOJO_LOBBY_SCREENS,
@@ -674,6 +674,7 @@ class TableturfWebRuntime:
         auto_fsm = None
         match_recorder: Optional[MatchAutoRecorder] = None
         winrate_tracker: Optional[WinRateTracker] = None
+        ctx: Optional[Dict[str, Any]] = None
 
         try:
             cap_src = self._resolve_source_noninteractive(cfg.source)
@@ -890,6 +891,7 @@ class TableturfWebRuntime:
                 auto_fsm = ctx["auto_fsm"]
                 hid_adapter = ctx["hid_adapter"]
                 session_automator = ctx["session_automator"]
+                match_recorder = ctx["match_recorder"]
                 auto_enabled = bool(ctx["auto_enabled"])
                 extractor = ctx["extractor"]
                 config = ctx["config"]
@@ -1397,9 +1399,12 @@ class TableturfWebRuntime:
                         )
                 except Exception as exc:
                     self._append_log("STATS", "warn", f"生成胜率报告失败: {exc}")
-            if match_recorder is not None:
+            final_mr: Optional[MatchAutoRecorder] = (
+                ctx["match_recorder"] if ctx is not None else match_recorder
+            )
+            if final_mr is not None:
                 try:
-                    match_recorder.close()
+                    final_mr.close()
                 except Exception:
                     pass
             if auto_fsm is not None:
@@ -1629,14 +1634,45 @@ class TableturfWebRuntime:
             with self._state_lock:
                 self.config = new_cfg
                 self.config.save(self.settings_path)
+            want_recorder = bool(new_cfg.auto_record or new_cfg.save_losses)
             mr: Optional[MatchAutoRecorder] = ctx["match_recorder"]
-            if mr is not None:
-                mr.auto_save_losses = bool(new_cfg.save_losses)
+            if want_recorder:
+                if mr is None:
+                    mr = MatchAutoRecorder(
+                        save_root=self.match_dir,
+                        auto_save_losses=bool(new_cfg.save_losses),
+                    )
+                    last_slot = int(ctx.get("last_active_deck_slot") or 0)
+                    if last_slot > 0:
+                        mr.set_match_context(
+                            deck_slot=last_slot,
+                            deck_name=new_cfg.to_deck_map_config().get_deck_name(last_slot),
+                        )
+                    ctx["match_recorder"] = mr
+                else:
+                    mr.auto_save_losses = bool(new_cfg.save_losses)
+            elif mr is not None:
+                try:
+                    mr.close()
+                except Exception:
+                    pass
+                ctx["match_recorder"] = None
+
             ext: VisionExtractor = ctx["extractor"]
-            if ext.map_detector is not None:
-                ext.map_detector.auto_export_dir = (
-                    None if (new_cfg.no_auto_map or new_cfg.no_save_auto_maps) else self.maps_dir
-                )
+            if new_cfg.no_auto_map:
+                ext.map_detector = None
+            else:
+                export_dir = None if new_cfg.no_save_auto_maps else self.maps_dir
+                if ext.map_detector is None:
+                    ext.map_detector = MapAutoDetector(
+                        ctx["map_candidates"],
+                        enable_unseen_extraction=True,
+                        auto_export_dir=export_dir,
+                    )
+                else:
+                    ext.map_detector.enable_unseen_extraction = True
+                    ext.map_detector.auto_export_dir = export_dir
+
             auto_fsm = ctx["auto_fsm"]
             if auto_fsm is not None:
                 from py_bridge import FSMTimingConfig
@@ -1858,11 +1894,22 @@ class TableturfWebRuntime:
 
     def reload_weights(self, path: Optional[str] = None) -> Dict[str, Any]:
         if path is not None:
-            self.config = self.config.with_patch({"weights_path": path}, catalog=self.stage_catalog)
-            self.config.save(self.settings_path)
+            with self._state_lock:
+                self.config = self.config.with_patch({"weights_path": path}, catalog=self.stage_catalog)
+                self.config.save(self.settings_path)
+                stopped = self._status not in ("STARTING", "RUNNING")
+                if stopped:
+                    self._publish_state(self._build_idle_state())
+        else:
+            stopped = self._status not in ("STARTING", "RUNNING")
 
-        if self._status not in ("STARTING", "RUNNING"):
-            return {"ok": True, "reloaded": False, "weights_path": self.config.weights_path}
+        if stopped:
+            return {
+                "ok": True,
+                "reloaded": False,
+                "weights_path": self.config.weights_path,
+                "state": self.get_state(),
+            }
 
         def _apply(ctx: Dict[str, Any]) -> str:
             bridge = ctx["ai_bridge"]
@@ -1888,7 +1935,7 @@ class TableturfWebRuntime:
 
         src = self._run_on_worker(_apply)
         self._append_log("AI", "success", f"已热重载 AI 权重: {src}")
-        return {"ok": True, "reloaded": True, "source": src}
+        return {"ok": True, "reloaded": True, "source": src, "state": self.get_state()}
 
     # ------------------------------------------------------------------
     # Win-Rate Stats & Reports

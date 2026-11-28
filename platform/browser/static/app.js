@@ -12,6 +12,9 @@
     liveConfig: null,
     draftConfig: null,
     isDirty: false,
+    runtimeDraft: null,
+    runtimeDirty: false,
+    weightsDirty: false,
     logs: [],
     logFilter: "ALL",
     statsScope: "session",
@@ -71,6 +74,43 @@
 
   function stableEqual(a, b) {
     return JSON.stringify(a) === JSON.stringify(b);
+  }
+
+  function pickSessionConfig(cfg) {
+    const c = cfg || {};
+    const rawMaps = c.map_decks || {};
+    const sortedMaps = {};
+    for (const k of Object.keys(rawMaps).sort()) {
+      const val = Number(rawMaps[k]) || 0;
+      if (val > 0) sortedMaps[k] = val;
+    }
+    return {
+      npc_mode: c.npc_mode || "rematch",
+      npc: c.npc || "",
+      npc_list: c.npc_list || "",
+      levels: c.levels || "0",
+      locked_level: c.locked_level || "climb",
+      loop_npcs: !!c.loop_npcs,
+      max_battles: Number(c.max_battles) || 0,
+      battles_per_stage: Number(c.battles_per_stage) || 0,
+      count_mode: c.count_mode || "battles",
+      deck: Number(c.deck) || 0,
+      map_decks: sortedMaps,
+    };
+  }
+
+  function pickRuntimeConfig(cfg) {
+    const c = cfg || {};
+    return {
+      save_losses: !!c.save_losses,
+      auto_record: !!c.auto_record,
+      no_auto_map: !!c.no_auto_map,
+      no_save_auto_maps: !!c.no_save_auto_maps,
+      fps_limit: Number(c.fps_limit ?? 30),
+      hold_ms: Number(c.hold_ms ?? 48),
+      release_ms: Number(c.release_ms ?? 56),
+      settle_ms: Number(c.settle_ms ?? 220),
+    };
   }
 
   function formatDuration(sec) {
@@ -299,12 +339,30 @@
   // ------------------------------------------------------------------
 
   function updateDirtyBadge() {
-    const dirty = !!(state.draftConfig && state.liveConfig && !stableEqual(state.draftConfig, state.liveConfig));
+    const dirty = !!(
+      state.draftConfig
+      && state.liveConfig
+      && !stableEqual(pickSessionConfig(state.draftConfig), pickSessionConfig(state.liveConfig))
+    );
     state.isDirty = dirty;
     const badge = $("dirtyBadge");
     badge.className = `sync-badge ${dirty ? "dirty" : "synced"}`;
     badge.textContent = dirty ? "有未应用修改" : "已同步";
     $("btnRevertHot").disabled = !dirty;
+  }
+
+  function updateRuntimeDirtyBadge() {
+    const dirty = !!(
+      state.runtimeDraft
+      && state.liveConfig
+      && !stableEqual(state.runtimeDraft, pickRuntimeConfig(state.liveConfig))
+    );
+    state.runtimeDirty = dirty;
+    const badge = $("runtimeDirtyBadge");
+    if (badge) {
+      badge.className = `sync-badge ${dirty ? "dirty" : "synced"}`;
+      badge.textContent = dirty ? "有未应用修改" : "已同步";
+    }
   }
 
   function syncDraftToUi() {
@@ -381,18 +439,21 @@
       sel.value = String(md[code] || 0);
     }
 
-    // Advanced runtime fields (sync when not editing)
-    $("advSaveLosses").checked = !!d.save_losses;
-    $("advAutoRecord").checked = !!d.auto_record;
-    $("advAutoMap").checked = !d.no_auto_map;
-    $("advSaveAutoMaps").checked = !d.no_save_auto_maps;
-    if (document.activeElement !== $("advFpsLimit")) $("advFpsLimit").value = String(d.fps_limit ?? 30);
-    if (document.activeElement !== $("advHoldMs")) $("advHoldMs").value = String(d.hold_ms ?? 48);
-    if (document.activeElement !== $("advReleaseMs")) $("advReleaseMs").value = String(d.release_ms ?? 56);
-    if (document.activeElement !== $("advSettleMs")) $("advSettleMs").value = String(d.settle_ms ?? 220);
-    $("advWeightsSelect").value = d.weights_path || "";
-
     updateDirtyBadge();
+  }
+
+  function syncRuntimeDraftToUi() {
+    const r = state.runtimeDraft;
+    if (!r) return;
+    $("advSaveLosses").checked = !!r.save_losses;
+    $("advAutoRecord").checked = !!r.auto_record;
+    $("advAutoMap").checked = !r.no_auto_map;
+    $("advSaveAutoMaps").checked = !r.no_save_auto_maps;
+    if (document.activeElement !== $("advFpsLimit")) $("advFpsLimit").value = String(r.fps_limit ?? 30);
+    if (document.activeElement !== $("advHoldMs")) $("advHoldMs").value = String(r.hold_ms ?? 48);
+    if (document.activeElement !== $("advReleaseMs")) $("advReleaseMs").value = String(r.release_ms ?? 56);
+    if (document.activeElement !== $("advSettleMs")) $("advSettleMs").value = String(r.settle_ms ?? 220);
+    updateRuntimeDirtyBadge();
   }
 
   // ------------------------------------------------------------------
@@ -450,6 +511,20 @@
     if (!state.draftConfig || !state.isDirty) {
       state.draftConfig = deepClone(st.config || {});
       syncDraftToUi();
+    } else {
+      updateDirtyBadge();
+    }
+
+    if (!state.runtimeDraft || !state.runtimeDirty) {
+      state.runtimeDraft = pickRuntimeConfig(st.config || {});
+      syncRuntimeDraftToUi();
+    } else {
+      updateRuntimeDirtyBadge();
+    }
+
+    const wSel = $("advWeightsSelect");
+    if (!state.weightsDirty && document.activeElement !== wSel) {
+      wSel.value = (st.config && st.config.weights_path) || "";
     }
 
     const running = st.status === "RUNNING" || st.status === "STARTING";
@@ -775,16 +850,22 @@
     }
   }
 
-  async function applyHotRuntimePatch(patch, toastMsg = "运行参数已更新") {
+  async function applyHotRuntimePatch(patch, toastMsg = null, opts = {}) {
+    const { clearRuntimeDirty = false } = opts || {};
     try {
       const res = await apiPost("/api/config/runtime", patch);
-      if (!state.isDirty && res.state) {
-        applyLiveState(res.state);
-      } else if (res.state) {
-        state.liveConfig = deepClone(res.state.config || {});
+      if (res.state) {
+        if (clearRuntimeDirty) {
+          state.runtimeDirty = false;
+          state.runtimeDraft = pickRuntimeConfig(res.state.config || {});
+        }
         applyLiveState(res.state);
       }
-      if (toastMsg) showToast(toastMsg);
+      if (toastMsg) {
+        showToast(toastMsg);
+      } else if (toastMsg === null) {
+        showToast(res.hot_applied ? "运行参数已热更新并立即生效" : "运行参数已保存，将在启动后生效");
+      }
     } catch (err) {
       showToast(err.message, "err");
     }
@@ -838,8 +919,11 @@
     // Video Toolbar
     $("btnToggleDebug").addEventListener("click", () => {
       const cur = !!(state.liveConfig && state.liveConfig.debug_overlay);
-      if (state.draftConfig) state.draftConfig.debug_overlay = !cur;
-      applyHotRuntimePatch({ debug_overlay: !cur }, !cur ? "已开启 Debug 叠加层" : "已切至纯净原画");
+      applyHotRuntimePatch(
+        { debug_overlay: !cur },
+        !cur ? "已开启 Debug 叠加层" : "已切至纯净原画",
+        { clearRuntimeDirty: false }
+      );
     });
     $("videoStream").addEventListener("error", () => {
       setTimeout(() => {
@@ -946,23 +1030,59 @@
         }
       });
     }
-    $("btnApplyRuntime").addEventListener("click", () => {
-      applyHotRuntimePatch({
-        save_losses: $("advSaveLosses").checked,
-        auto_record: $("advAutoRecord").checked,
-        no_auto_map: !$("advAutoMap").checked,
-        no_save_auto_maps: !$("advSaveAutoMaps").checked,
-        fps_limit: Number($("advFpsLimit").value) || 30,
-        hold_ms: Number($("advHoldMs").value) || 48,
-        release_ms: Number($("advReleaseMs").value) || 56,
-        settle_ms: Number($("advSettleMs").value) || 220,
+    const bindRuntimeCheckbox = (id, key, invert = false) => {
+      $(id).addEventListener("change", () => {
+        if (!state.runtimeDraft) state.runtimeDraft = pickRuntimeConfig(state.liveConfig || {});
+        state.runtimeDraft[key] = invert ? !$(id).checked : $(id).checked;
+        updateRuntimeDirtyBadge();
       });
+    };
+    bindRuntimeCheckbox("advSaveLosses", "save_losses", false);
+    bindRuntimeCheckbox("advAutoRecord", "auto_record", false);
+    bindRuntimeCheckbox("advAutoMap", "no_auto_map", true);
+    bindRuntimeCheckbox("advSaveAutoMaps", "no_save_auto_maps", true);
+
+    const bindRuntimeNumber = (id, key) => {
+      $(id).addEventListener("input", () => {
+        if (!state.runtimeDraft) state.runtimeDraft = pickRuntimeConfig(state.liveConfig || {});
+        const raw = $(id).value.trim();
+        state.runtimeDraft[key] = raw === "" ? "" : Number(raw);
+        updateRuntimeDirtyBadge();
+      });
+    };
+    bindRuntimeNumber("advFpsLimit", "fps_limit");
+    bindRuntimeNumber("advHoldMs", "hold_ms");
+    bindRuntimeNumber("advReleaseMs", "release_ms");
+    bindRuntimeNumber("advSettleMs", "settle_ms");
+
+    $("advWeightsSelect").addEventListener("change", () => {
+      const liveW = (state.liveConfig && state.liveConfig.weights_path) || "";
+      state.weightsDirty = $("advWeightsSelect").value !== liveW;
+    });
+
+    $("btnApplyRuntime").addEventListener("click", () => {
+      applyHotRuntimePatch(
+        {
+          save_losses: $("advSaveLosses").checked,
+          auto_record: $("advAutoRecord").checked,
+          no_auto_map: !$("advAutoMap").checked,
+          no_save_auto_maps: !$("advSaveAutoMaps").checked,
+          fps_limit: Number($("advFpsLimit").value) || 30,
+          hold_ms: Number($("advHoldMs").value) || 48,
+          release_ms: Number($("advReleaseMs").value) || 56,
+          settle_ms: Number($("advSettleMs").value) || 220,
+        },
+        null,
+        { clearRuntimeDirty: true }
+      );
     });
     $("btnReloadWeights").addEventListener("click", async () => {
       try {
         const res = await apiPost("/api/actions/reload-weights", {
           weights_path: $("advWeightsSelect").value,
         });
+        state.weightsDirty = false;
+        if (res.state) applyLiveState(res.state);
         showToast(res.reloaded ? `已热重载权重: ${res.source}` : "已保存权重选择");
       } catch (err) {
         showToast(err.message, "err");
