@@ -40,6 +40,7 @@ from vision.menu_detector import (
     MenuDetectionResult,
     MenuScreen,
     NpcTemplateLibrary,
+    panel_header_top_diff,
     panel_signature_diff,
 )
 from vision.stage_catalog import StageCatalog, get_default_stage_catalog
@@ -131,7 +132,12 @@ def parse_npc_spec(
             idx = int(tok)
             if idx < 1:
                 raise ValueError(f"NPC index must be >= 1 (1-based), got {idx}")
-            targets.append(NpcTarget(index=idx))
+            info = cat.npc_by_catalog_index(idx)
+            targets.append(
+                NpcTarget(index=idx, name=cat.npc_display_name(info))
+                if info is not None
+                else NpcTarget(index=idx)
+            )
             continue
         if "-" in tok:
             left, right = tok.split("-", 1)
@@ -141,7 +147,12 @@ def parse_npc_spec(
                     raise ValueError(f"NPC index range must be >= 1, got '{tok}'")
                 step = 1 if b >= a else -1
                 for i in range(a, b + step, step):
-                    targets.append(NpcTarget(index=i))
+                    info = cat.npc_by_catalog_index(i)
+                    targets.append(
+                        NpcTarget(index=i, name=cat.npc_display_name(info))
+                        if info is not None
+                        else NpcTarget(index=i)
+                    )
                 continue
         resolved = cat.resolve_npc_query(tok)
         if not resolved and npc_library is not None:
@@ -291,6 +302,9 @@ class SessionAutomator:
         self._want_next_sequential_npc: bool = False
         self._want_wrap_to_top: bool = False
         self._known_list_idx: Optional[int] = None
+        self._known_list_max_idx: Optional[int] = None
+        self._consecutive_target_skips: int = 0
+        self._open_loop_wraps_without_play: int = 0
         self._current_npc_name: str = ""
         self._npc_from_dojo_fresh: bool = False
         self._last_battle_map_code: str = ""
@@ -298,13 +312,19 @@ class SessionAutomator:
         self._active_deck_map_code: str = ""
 
         # NPC_LIST closed-loop step state
-        self._list_nav_mode: str = ""        # "" | "TO_TOP" | "TO_INDEX" | "FIND_NAME" | "STEP_NEXT"
+        self._list_nav_mode: str = ""        # "" | "TO_TOP" | "TO_INDEX" | "FIND_NAME" | "STEP_NEXT" | "ENTER_READY"
         self._list_step_pending: bool = False
         self._list_step_dir: str = ""        # "UP" | "DOWN"
         self._list_step_ref_sig: Optional[np.ndarray] = None
+        self._list_step_ref_name: str = ""
         self._list_step_sent_ms: int = 0
         self._list_step_retries: int = 0
         self._list_settled_until_ms: int = 0
+        self._list_name_wait_until_ms: int = 0
+        self._find_name_dir: str = "DOWN"
+        self._find_name_verified_pass: bool = False
+        self._find_name_saw_any_name: bool = False
+        self._force_positional_index: bool = False
         self._entering_npc_from_list: bool = False
         self._left_list_after_enter: bool = False
         self._enter_list_sent_ms: int = 0
@@ -412,7 +432,13 @@ class SessionAutomator:
         self._list_step_pending = False
         self._list_step_dir = ""
         self._list_step_ref_sig = None
+        self._list_step_ref_name = ""
         self._list_step_retries = 0
+        self._list_name_wait_until_ms = 0
+        self._find_name_dir = "DOWN"
+        self._find_name_verified_pass = False
+        self._find_name_saw_any_name = False
+        self._force_positional_index = False
 
     def reset(self) -> None:
         """Reset transient menu navigation state on PAUSE / emergency stop (preserves stats)."""
@@ -446,6 +472,9 @@ class SessionAutomator:
         self._want_next_sequential_npc = False
         self._want_wrap_to_top = False
         self._known_list_idx = None
+        self._known_list_max_idx = None
+        self._consecutive_target_skips = 0
+        self._open_loop_wraps_without_play = 0
         self._npc_from_dojo_fresh = False
         self._last_battle_map_code = ""
         self._active_deck_slot = 0
@@ -461,6 +490,8 @@ class SessionAutomator:
                 self._result_enter_ms = None
                 self._post_static_ref = None
                 self._post_static_since_ms = None
+                self._consecutive_target_skips = 0
+                self._open_loop_wraps_without_play = 0
                 self._reset_list_nav()
 
     def observe_battle_map(self, map_code: str) -> None:
@@ -561,6 +592,8 @@ class SessionAutomator:
 
         # 2. If started mid-battle on an unconfirmed specific target NPC, cancel & go find it
         if not self._confirmed_on_target_npc and self.current_npc_target is not None:
+            self.stats.stage_battles = 0
+            self.stats.stage_wins = 0
             self._log(
                 f"Match #{self.stats.total_battles} ({outcome.name}) -> switching to "
                 f"configured NPC {self.current_npc_target.label}"
@@ -833,6 +866,17 @@ class SessionAutomator:
                         session_completed=True,
                         log=self._log(self.format_summary("No remaining unlocked targets")),
                     )
+                if self._post_action == PostBattleAction.SWITCH_NPC and self._npc_targets:
+                    self._consecutive_target_skips += 1
+                    if self._consecutive_target_skips >= len(self._npc_targets):
+                        self.session_completed = True
+                        return SessionStepResult(
+                            should_pause=True,
+                            session_completed=True,
+                            log=self._log(
+                                self.format_summary("No playable unlocked NPC targets remain")
+                            ),
+                        )
                 if self._post_action == PostBattleAction.SWITCH_NPC:
                     if self._cooldown_ready(now_ms, self.config.back_cooldown_ms):
                         self._tap(btns=Btn.B, now_ms=now_ms, lock_ms=self.config.back_cooldown_ms)
@@ -877,6 +921,8 @@ class SessionAutomator:
         if self._cooldown_ready(now_ms, self.config.confirm_cooldown_ms):
             self._tap(btns=Btn.A, now_ms=now_ms, lock_ms=self.config.confirm_cooldown_ms)
             self._post_action = PostBattleAction.REMATCH
+            self._consecutive_target_skips = 0
+            self._open_loop_wraps_without_play = 0
             climb_tag = " [climbing]" if self._climbing_to_unlock else ""
             return SessionStepResult(
                 acted=True,
@@ -887,12 +933,19 @@ class SessionAutomator:
         return SessionStepResult()
 
     def _begin_list_step(
-        self, direction: str, sig: Optional[np.ndarray], now_ms: int
+        self,
+        direction: str,
+        sig: Optional[np.ndarray],
+        now_ms: int,
+        ref_npc_name: str = "",
     ) -> SessionStepResult:
         hat = Hat.UP if direction == "UP" else Hat.DOWN
         self._list_step_pending = True
         self._list_step_dir = direction
         self._list_step_ref_sig = sig.copy() if sig is not None else None
+        self._list_step_ref_name = (
+            self._stage_catalog.normalize_npc_name(ref_npc_name) if ref_npc_name else ""
+        )
         self._list_step_sent_ms = now_ms
         self._list_step_retries = 0
         self._tap(hat=hat, now_ms=now_ms)
@@ -923,6 +976,53 @@ class SessionAutomator:
             acted=True, log=self._log(f"NPC_LIST -> enter opponent {who} (A)")
         )
 
+    def _skip_unavailable_target(
+        self, target_label: str, reason: str
+    ) -> SessionStepResult:
+        """Advance past an unavailable/missing/unmet NPC target, or pause cleanly if none remain."""
+        self._reset_list_nav()
+        if not self._npc_targets:
+            self.session_completed = True
+            msg = self._log(f"Target NPC '{target_label}' {reason} -> PAUSED")
+            return SessionStepResult(should_pause=True, session_completed=True, log=msg)
+
+        self._consecutive_target_skips += 1
+        if self._consecutive_target_skips >= len(self._npc_targets):
+            self.session_completed = True
+            msg = self._log(
+                f"All {len(self._npc_targets)} configured NPC target(s) unavailable "
+                f"(last: '{target_label}' {reason}) -> PAUSED"
+            )
+            return SessionStepResult(should_pause=True, session_completed=True, log=msg)
+
+        if self._npc_target_idx + 1 < len(self._npc_targets):
+            self._npc_target_idx += 1
+            self._level_idx = 0
+            self._confirmed_on_target_npc = False
+            self._log(
+                f"NPC_LIST -> '{target_label}' {reason} -> skipping to {self.current_npc_target.label}"
+            )
+            return SessionStepResult()
+
+        if (
+            self.config.npc_mode == NpcMode.AUTO_SWITCH
+            and self.config.loop_npcs
+            and len(self._npc_targets) > 1
+        ):
+            self._npc_target_idx = 0
+            self._level_idx = 0
+            self._confirmed_on_target_npc = False
+            self._log(
+                f"NPC_LIST -> '{target_label}' {reason} -> looping to {self.current_npc_target.label}"
+            )
+            return SessionStepResult()
+
+        self.session_completed = True
+        msg = self._log(
+            f"Target NPC '{target_label}' {reason} (end of target list) -> PAUSED"
+        )
+        return SessionStepResult(should_pause=True, session_completed=True, log=msg)
+
     def _handle_bounced_unmet_npc(
         self, menu_res: MenuDetectionResult, now_ms: int
     ) -> SessionStepResult:
@@ -936,25 +1036,7 @@ class SessionAutomator:
 
         # 1. Explicit NPC target list: advance to next target (or loop/stop)
         if self._npc_targets:
-            if self._npc_target_idx + 1 < len(self._npc_targets):
-                self._npc_target_idx += 1
-                self._level_idx = 0
-                self._confirmed_on_target_npc = False
-                self._log(
-                    f"NPC_LIST -> '{who}' is locked/unmet -> skipping to {self.current_npc_target.label}"
-                )
-                return SessionStepResult()
-            if self.config.npc_mode == NpcMode.AUTO_SWITCH and self.config.loop_npcs and len(self._npc_targets) > 1:
-                self._npc_target_idx = 0
-                self._level_idx = 0
-                self._confirmed_on_target_npc = False
-                self._log(
-                    f"NPC_LIST -> '{who}' is locked/unmet -> looping to {self.current_npc_target.label}"
-                )
-                return SessionStepResult()
-            self.session_completed = True
-            msg = self._log(f"Target NPC '{who}' is locked/unmet in Dojo -> PAUSED")
-            return SessionStepResult(should_pause=True, session_completed=True, log=msg)
+            return self._skip_unavailable_target(who, "is locked/unmet")
 
         # 2. Open-ended AUTO_SWITCH: immediately step DOWN past this unmet NPC!
         if self.config.npc_mode == NpcMode.AUTO_SWITCH:
@@ -963,7 +1045,9 @@ class SessionAutomator:
             self._want_next_sequential_npc = True
             self._list_nav_mode = "STEP_NEXT"
             self._log(f"NPC_LIST -> '{who}' is locked/unmet -> skipping to next opponent")
-            return self._begin_list_step("DOWN", menu_res.list_panel_sig, now_ms)
+            return self._begin_list_step(
+                "DOWN", menu_res.list_panel_sig, now_ms, menu_res.npc_name
+            )
 
         # 3. Single FIXED/REMATCH target is unmet -> pause cleanly rather than looping forever
         self.session_completed = True
@@ -1003,10 +1087,19 @@ class SessionAutomator:
             msg = self._log(self.format_summary("Session complete on NPC_LIST"))
             return SessionStepResult(should_pause=True, session_completed=True, log=msg)
 
-        # 2. Wait for an in-flight UP/DOWN step to confirm visually via right-panel diff
+        # 2. Wait for an in-flight UP/DOWN step to confirm visually via panel diff / header / name
         if self._list_step_pending:
             diff = panel_signature_diff(menu_res.list_panel_sig, self._list_step_ref_sig)
-            if diff >= 2.0:
+            hdr_diff = panel_header_top_diff(menu_res.list_panel_sig, self._list_step_ref_sig)
+            cur_name = (
+                self._stage_catalog.normalize_npc_name(menu_res.npc_name)
+                if menu_res.npc_name
+                else ""
+            )
+            name_changed = bool(
+                cur_name and self._list_step_ref_name and cur_name != self._list_step_ref_name
+            )
+            if diff >= 2.0 or hdr_diff >= 18.0 or name_changed:
                 # Visually confirmed the list cursor moved!
                 if self._known_list_idx is not None:
                     if self._list_step_dir == "DOWN":
@@ -1015,6 +1108,7 @@ class SessionAutomator:
                         self._known_list_idx = max(1, self._known_list_idx - 1)
                 self._list_step_pending = False
                 self._list_settled_until_ms = now_ms + self.config.list_step_settle_ms
+                self._list_name_wait_until_ms = self._list_settled_until_ms + 250
                 if self._list_nav_mode == "STEP_NEXT" and self._list_step_dir == "DOWN":
                     # Single sequential step succeeded -> enter this next NPC after settle!
                     self._want_next_sequential_npc = False
@@ -1047,17 +1141,36 @@ class SessionAutomator:
                     return SessionStepResult()
                 # Transition from TO_TOP to actual target search
                 tgt = self.current_npc_target
-                if tgt is not None and tgt.index is not None:
+                if tgt is not None and tgt.name and not self._force_positional_index:
+                    if self._matches_target_name(menu_res.npc_name, tgt.name):
+                        self._list_nav_mode = "ENTER_READY"
+                    elif self._list_nav_mode == "FIND_NAME" and self._find_name_verified_pass:
+                        return self._skip_unavailable_target(tgt.label, "not found in Dojo list")
+                    else:
+                        self._list_nav_mode = "FIND_NAME"
+                        self._find_name_dir = "DOWN"
+                        self._find_name_verified_pass = True
+                        self._find_name_saw_any_name = bool(menu_res.npc_name)
+                elif tgt is not None and tgt.index is not None:
                     self._list_nav_mode = "TO_INDEX"
-                elif tgt is not None and tgt.name:
-                    self._list_nav_mode = "FIND_NAME"
                 else:
                     self._list_nav_mode = "ENTER_READY"
                 return SessionStepResult()
             else:
                 # Hit BOTTOM of list!
+                if self._known_list_idx is not None:
+                    self._known_list_max_idx = self._known_list_idx
                 if self._list_nav_mode == "STEP_NEXT":
                     if self.config.loop_npcs and not self._global_limit_reached():
+                        self._open_loop_wraps_without_play += 1
+                        if self._open_loop_wraps_without_play >= 2:
+                            self.session_completed = True
+                            msg = self._log(
+                                self.format_summary("No playable NPCs found across full Dojo list")
+                            )
+                            return SessionStepResult(
+                                should_pause=True, session_completed=True, log=msg
+                            )
                         self._want_next_sequential_npc = False
                         self._want_wrap_to_top = True
                         self._list_nav_mode = "TO_TOP"
@@ -1067,13 +1180,49 @@ class SessionAutomator:
                     msg = self._log(self.format_summary("Reached end of unlocked NPC list"))
                     return SessionStepResult(should_pause=True, session_completed=True, log=msg)
                 elif self._list_nav_mode == "FIND_NAME":
+                    if menu_res.npc_name:
+                        self._find_name_saw_any_name = True
                     tgt = self.current_npc_target
+                    if (
+                        tgt is not None
+                        and tgt.name
+                        and self._matches_target_name(menu_res.npc_name, tgt.name)
+                    ):
+                        self._list_nav_mode = "ENTER_READY"
+                        return SessionStepResult()
+                    if not self._find_name_verified_pass:
+                        # Pass 1 did not find target -> return to TOP for full top-to-bottom scan
+                        self._list_nav_mode = "TO_TOP"
+                        return SessionStepResult()
+                    if (
+                        not self._find_name_saw_any_name
+                        and tgt is not None
+                        and tgt.index is not None
+                    ):
+                        # Name recognition returned empty on every row -> fallback to positional index
+                        self._force_positional_index = True
+                        if self._known_list_idx is not None and tgt.index <= self._known_list_idx:
+                            self._list_nav_mode = "TO_INDEX"
+                            return SessionStepResult()
+                        if len(self._npc_targets) > 1:
+                            return self._skip_unavailable_target(
+                                tgt.label, f"exceeds unlocked list end (#{self._known_list_idx})"
+                            )
+                        self._list_nav_mode = "ENTER_READY"
+                        return SessionStepResult()
                     tlabel = tgt.label if tgt is not None else "?"
-                    self.session_completed = True
-                    msg = self._log(f"Target NPC '{tlabel}' not found before end of list -> PAUSED")
-                    return SessionStepResult(should_pause=True, session_completed=True, log=msg)
+                    return self._skip_unavailable_target(tlabel, "not found in Dojo list")
                 elif self._list_nav_mode == "TO_INDEX":
-                    # Clamp cleanly if user requested an index larger than total unlocked NPCs
+                    tgt = self.current_npc_target
+                    if len(self._npc_targets) > 1:
+                        tlabel = tgt.label if tgt is not None else "?"
+                        reason = (
+                            f"exceeds unlocked list end (#{self._known_list_idx})"
+                            if self._known_list_idx is not None
+                            else "exceeds unlocked list end"
+                        )
+                        return self._skip_unavailable_target(tlabel, reason)
+                    # Single-target fallback: clamp cleanly to last unlocked NPC
                     self._log("NPC_LIST -> reached bottom before target index, entering last NPC")
                     self._list_nav_mode = "ENTER_READY"
                     return SessionStepResult()
@@ -1091,13 +1240,27 @@ class SessionAutomator:
                 self._list_nav_mode = "STEP_NEXT"
             elif self.current_npc_target is not None:
                 tgt = self.current_npc_target
-                if tgt.name:
+                if tgt.name and not self._force_positional_index:
                     if self._matches_target_name(menu_res.npc_name, tgt.name):
                         self._list_nav_mode = "ENTER_READY"
                     else:
-                        self._list_nav_mode = "TO_TOP"
+                        cur_ord = self._stage_catalog.npc_catalog_index(menu_res.npc_name)
+                        tgt_ord = self._stage_catalog.npc_catalog_index(tgt.name)
+                        if tgt_ord == 1:
+                            self._list_nav_mode = "TO_TOP"
+                        elif cur_ord is not None and tgt_ord is not None:
+                            self._list_nav_mode = "FIND_NAME"
+                            self._find_name_dir = "DOWN" if tgt_ord > cur_ord else "UP"
+                            self._find_name_verified_pass = (
+                                self._known_list_idx == 1 and self._find_name_dir == "DOWN"
+                            )
+                            self._find_name_saw_any_name = True
+                        else:
+                            self._list_nav_mode = "TO_TOP"
                 elif tgt.index is not None:
-                    if self._known_list_idx is None:
+                    if self._known_list_idx is None or (
+                        tgt.index == 1 and self._known_list_idx > 1
+                    ):
                         self._list_nav_mode = "TO_TOP"
                     else:
                         self._list_nav_mode = "TO_INDEX"
@@ -1123,32 +1286,77 @@ class SessionAutomator:
                     f"NPC_LIST -> skipping {who} (max unlocked Lv.{menu_res.list_max_unlocked_level})"
                 )
                 self._list_nav_mode = "STEP_NEXT"
-                return self._begin_list_step("DOWN", menu_res.list_panel_sig, now_ms)
+                return self._begin_list_step(
+                    "DOWN", menu_res.list_panel_sig, now_ms, menu_res.npc_name
+                )
             return self._enter_current_list_npc(menu_res, now_ms)
 
         if self._list_nav_mode == "STEP_NEXT":
-            return self._begin_list_step("DOWN", menu_res.list_panel_sig, now_ms)
+            return self._begin_list_step(
+                "DOWN", menu_res.list_panel_sig, now_ms, menu_res.npc_name
+            )
 
         if self._list_nav_mode == "TO_TOP":
-            return self._begin_list_step("UP", menu_res.list_panel_sig, now_ms)
+            if not self._want_wrap_to_top and not self._force_positional_index:
+                tgt = self.current_npc_target
+                if (
+                    tgt is not None
+                    and tgt.name
+                    and self._matches_target_name(menu_res.npc_name, tgt.name)
+                    and self._stage_catalog.npc_catalog_index(tgt.name) == 1
+                ):
+                    self._known_list_idx = 1
+                    return self._enter_current_list_npc(menu_res, now_ms)
+            return self._begin_list_step(
+                "UP", menu_res.list_panel_sig, now_ms, menu_res.npc_name
+            )
 
         if self._list_nav_mode == "TO_INDEX":
             tgt = self.current_npc_target
             if tgt is None or tgt.index is None or self._known_list_idx is None:
                 self._list_nav_mode = "TO_TOP"
                 return SessionStepResult()
+            if (
+                len(self._npc_targets) > 1
+                and self._known_list_max_idx is not None
+                and tgt.index > self._known_list_max_idx
+            ):
+                return self._skip_unavailable_target(
+                    tgt.label, f"exceeds unlocked list end (#{self._known_list_max_idx})"
+                )
+            if tgt.index == 1 and self._known_list_idx > 1:
+                self._list_nav_mode = "TO_TOP"
+                return SessionStepResult()
             if self._known_list_idx == tgt.index:
                 return self._enter_current_list_npc(menu_res, now_ms)
             direction = "DOWN" if tgt.index > self._known_list_idx else "UP"
-            return self._begin_list_step(direction, menu_res.list_panel_sig, now_ms)
+            return self._begin_list_step(
+                direction, menu_res.list_panel_sig, now_ms, menu_res.npc_name
+            )
 
         if self._list_nav_mode == "FIND_NAME":
             tgt = self.current_npc_target
             if tgt is None or not tgt.name:
                 return self._enter_current_list_npc(menu_res, now_ms)
+            if menu_res.npc_name:
+                self._find_name_saw_any_name = True
             if self._matches_target_name(menu_res.npc_name, tgt.name):
                 return self._enter_current_list_npc(menu_res, now_ms)
-            return self._begin_list_step("DOWN", menu_res.list_panel_sig, now_ms)
+            if not menu_res.npc_name and now_ms < self._list_name_wait_until_ms:
+                return SessionStepResult()
+            if not self._find_name_verified_pass:
+                cur_ord = self._stage_catalog.npc_catalog_index(menu_res.npc_name)
+                tgt_ord = self._stage_catalog.npc_catalog_index(tgt.name)
+                if cur_ord is not None and tgt_ord is not None:
+                    if self._find_name_dir == "DOWN" and cur_ord > tgt_ord:
+                        self._list_nav_mode = "TO_TOP"
+                        return SessionStepResult()
+                    if self._find_name_dir == "UP" and cur_ord < tgt_ord:
+                        self._list_nav_mode = "TO_TOP"
+                        return SessionStepResult()
+            return self._begin_list_step(
+                self._find_name_dir, menu_res.list_panel_sig, now_ms, menu_res.npc_name
+            )
 
         return SessionStepResult()
 
@@ -1436,6 +1644,9 @@ class SessionAutomator:
             self._pending_level_switch = False
             self._want_next_sequential_npc = False
             self._want_wrap_to_top = False
+            self._known_list_max_idx = None
+            self._consecutive_target_skips = 0
+            self._open_loop_wraps_without_play = 0
             self._reset_list_nav()
 
             if new_config.npc_mode == NpcMode.REMATCH or self.current_npc_target is None:
@@ -1461,7 +1672,8 @@ class SessionAutomator:
                 ):
                     matched = True
                 elif (
-                    tgt.index is not None
+                    (not tgt.name or not self._current_npc_name)
+                    and tgt.index is not None
                     and self._known_list_idx is not None
                     and self._known_list_idx == tgt.index
                 ):

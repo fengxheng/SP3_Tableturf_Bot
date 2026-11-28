@@ -140,11 +140,13 @@ class StageCatalog:
 
         self._npc_by_norm: Dict[str, OfficialNpcInfo] = {}
         self._npc_by_code: Dict[str, OfficialNpcInfo] = {}
+        self._npc_index_by_code: Dict[str, int] = {}
         stage_npc_buckets: Dict[str, List[OfficialNpcInfo]] = {}
-        for npc in self._npcs:
+        for idx, npc in enumerate(self._npcs, start=1):
             code_key = npc.code_name.strip()
             if code_key:
                 self._npc_by_code[code_key] = npc
+                self._npc_index_by_code[code_key] = idx
             for key in (npc.name_zh, npc.name_en, npc.code_name):
                 if key.strip():
                     self._npc_by_norm[_norm_token(key)] = npc
@@ -296,6 +298,30 @@ class StageCatalog:
     def npc_display_name(self, npc: OfficialNpcInfo) -> str:
         """Return the opponent's Simplified Chinese in-game Tableturf display name."""
         return _NPC_IN_GAME_DISPLAY_OVERRIDES.get(npc.code_name, npc.name_zh)
+
+    def npc_by_catalog_index(self, index: int) -> Optional[OfficialNpcInfo]:
+        """Return the OfficialNpcInfo at 1-based official catalog index (1..30), or None."""
+        idx = int(index)
+        if 1 <= idx <= len(self._npcs):
+            return self._npcs[idx - 1]
+        return None
+
+    def npc_catalog_index(self, query: str) -> Optional[int]:
+        """Return the 1-based official catalog index (1..30) for an NPC name/alias/query."""
+        raw = query.strip()
+        if not raw:
+            return None
+        norm_raw = self.normalize_npc_name(raw)
+        for cand in (norm_raw, raw):
+            hit = self._npc_by_norm.get(_norm_token(cand))
+            if hit is not None:
+                return self._npc_index_by_code.get(hit.code_name.strip())
+        resolved = self.resolve_npc_query(raw)
+        if resolved:
+            hit = self._npc_by_norm.get(_norm_token(resolved))
+            if hit is not None:
+                return self._npc_index_by_code.get(hit.code_name.strip())
+        return None
 
     def npc_aliases(self, npc: OfficialNpcInfo) -> Tuple[str, ...]:
         """Return known aliases (legacy template typos, raw DB names, English name) for an NPC."""

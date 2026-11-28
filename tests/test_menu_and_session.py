@@ -27,6 +27,7 @@ from vision.menu_detector import (
     MenuScreen,
     NpcTemplateLibrary,
     extract_list_panel_signature,
+    panel_header_top_diff,
     panel_signature_diff,
 )
 from vision.session_automator import (
@@ -407,6 +408,16 @@ def test_parse_helpers_and_build_session_config() -> None:
     t_all = parse_npc_spec("模仿水母,竹英雄,阿母,豆豆", lib)
     assert [t.name for t in t_all] == ["模仿水母", "竹荚雄", "员工", "豆豆武器子"]
 
+    t_30 = parse_npc_spec("1-9,11,15,21-24", lib)
+    assert len(t_30) == 15
+    assert [(t.index, t.name) for t in t_30[-5:]] == [
+        (15, "员工"),
+        (21, "小葵"),
+        (22, "越前"),
+        (23, "竹荚雄"),
+        (24, "丹尼"),
+    ]
+
     sa_match = SessionAutomator(
         SessionConfig(),
         push_btn=lambda *_: True,
@@ -435,7 +446,7 @@ def test_parse_helpers_and_build_session_config() -> None:
     ns_auto_start = argparse.Namespace(**{**vars(ns_rematch), "npc_mode": "auto-switch", "npc": "3"})
     cfg_as = build_session_config(ns_auto_start, lib)
     assert cfg_as.npc_mode == NpcMode.AUTO_SWITCH
-    assert cfg_as.start_npc == NpcTarget(index=3) and cfg_as.npc_targets == []
+    assert cfg_as.start_npc == NpcTarget(index=3, name="独当一面水母") and cfg_as.npc_targets == []
 
     # Live-hardware regression: transient IDLE_OR_LOADING during active battle FSM
     # (e.g. card-lift animation between TURN_HAND -> TURN_BOARD) MUST NOT hand off to SessionAutomator!
@@ -1248,3 +1259,379 @@ def test_session_post_battle_level_unlock_dialog_and_dojo_turn_hand_override() -
         dt_ms=1200,
     )
     assert r_go.acted and h.presses[-1] == (int(Btn.A), int(Hat.NEUTRAL))
+
+
+def test_session_official_30_npc_indices_subset_list_and_loop_wrap() -> None:
+    """Official 1..30 indices must match real Dojo names even on a subset list (18 unlocked NPCs),
+    skip missing targets (#30) without stalling on the last NPC ('丹尼'), and wrap cleanly."""
+    subset_names = [
+        "新手水母", "悠闲水母", "独当一面水母", "武器子", "螺螺", "花笠",
+        "椰子蟹先生", "脉子", "评审", "小评审", "刺冠",
+        "员工",          # Official #15 sits at row 12 when Story #12..#14 are absent
+        "模仿水母",      # Official #19
+        "豆豆武器子",    # Official #20
+        "小葵",          # Official #21
+        "越前",          # Official #22
+        "竹荚雄",        # Official #23
+        "丹尼",          # Official #24 (last row 18!)
+    ]
+    npcs = [(nm, _sig_for(i + 1)) for i, nm in enumerate(subset_names)]
+    targets = parse_npc_spec("1,11,15,23-24,30")
+    cfg = SessionConfig(
+        npc_mode=NpcMode.AUTO_SWITCH,
+        npc_targets=targets,
+        levels=[3],
+        battles_per_stage=1,
+        max_battles=6,
+        loop_npcs=True,
+    )
+    h = _MockHarness(cfg)
+    list_idx = 0
+    visited_npcs: List[str] = []
+
+    for battle_round in range(6):
+        entered = False
+        for _ in range(120):
+            name, sig = npcs[list_idx]
+            r = h.tick(
+                MenuDetectionResult(
+                    screen=MenuScreen.NPC_LIST,
+                    raw_screen=MenuScreen.NPC_LIST,
+                    stable_frames=5,
+                    npc_name=name,
+                    list_panel_sig=sig,
+                    list_max_unlocked_level=3,
+                ),
+                dt_ms=500,
+            )
+            if r.should_pause:
+                raise AssertionError(f"Unexpected pause on round {battle_round}: {r.log}")
+            if r.acted:
+                btns, hat = h.presses[-1]
+                if hat == int(Hat.UP):
+                    list_idx = max(0, list_idx - 1)
+                elif hat == int(Hat.DOWN):
+                    list_idx = min(len(npcs) - 1, list_idx + 1)
+                elif btns == int(Btn.A):
+                    visited_npcs.append(name)
+                    entered = True
+                    break
+        assert entered, f"Stuck on NPC_LIST at row {list_idx} ({npcs[list_idx][0]}) in round {battle_round}"
+
+        # NPC_LEVEL_SELECT -> start Lv.3
+        focus = "level_bar"
+        for _ in range(4):
+            r_l = h.tick(
+                MenuDetectionResult(
+                    screen=MenuScreen.NPC_LEVEL_SELECT,
+                    raw_screen=MenuScreen.NPC_LEVEL_SELECT,
+                    stable_frames=4,
+                    npc_level=3,
+                    max_unlocked_level=3,
+                    level_focus=focus,
+                    npc_name=npcs[list_idx][0],
+                ),
+                dt_ms=1200,
+            )
+            if r_l.acted:
+                btns, hat = h.presses[-1]
+                if hat == int(Hat.DOWN):
+                    focus = "start_btn"
+                elif btns == int(Btn.A):
+                    break
+
+        # Deck -> Battle -> Result -> Continue(cancel) -> NPC_LEVEL_SELECT
+        h.tick(MenuDetectionResult(screen=MenuScreen.DECK_SELECT, raw_screen=MenuScreen.DECK_SELECT, stable_frames=4), dt_ms=1200)
+        h.tick(MenuDetectionResult(), phase=GamePhase.TURN_HAND)
+        h.tick(
+            MenuDetectionResult(
+                screen=MenuScreen.RESULT_SCORE,
+                raw_screen=MenuScreen.RESULT_SCORE,
+                stable_frames=3,
+                match_outcome=MatchOutcome.WIN,
+                result_ready=True,
+            ),
+            phase=GamePhase.RESULT_SKIP,
+            dt_ms=1200,
+        )
+        h.tick(MenuDetectionResult(screen=MenuScreen.CONTINUE_DIALOG, raw_screen=MenuScreen.CONTINUE_DIALOG, stable_frames=4, continue_focus="continue"), dt_ms=1200)
+        h.tick(MenuDetectionResult(screen=MenuScreen.CONTINUE_DIALOG, raw_screen=MenuScreen.CONTINUE_DIALOG, stable_frames=4, continue_focus="cancel"), dt_ms=1200)
+
+        r_after = h.tick(
+            MenuDetectionResult(
+                screen=MenuScreen.NPC_LEVEL_SELECT,
+                raw_screen=MenuScreen.NPC_LEVEL_SELECT,
+                stable_frames=4,
+                npc_level=3,
+                max_unlocked_level=3,
+                level_focus="level_bar",
+                npc_name=npcs[list_idx][0],
+            ),
+            dt_ms=1400,
+        )
+        if battle_round < 5:
+            assert r_after.acted and h.presses[-1] == (int(Btn.B), int(Hat.NEUTRAL))
+        else:
+            assert r_after.should_pause and r_after.session_completed
+
+    assert visited_npcs == ["新手水母", "刺冠", "员工", "竹荚雄", "丹尼", "新手水母"]
+
+
+def test_session_list_step_name_change_and_header_diff_prevents_double_step() -> None:
+    """Adjacent NPCs with identical right card bodies (<2.0 full sig diff) must still confirm
+    cursor steps via header top-k diff or recognized npc_name change without retry double-steps."""
+    # Case 1: header top-k diff >= 18.0 while full-card mean diff < 2.0 (even when npc_name is blank)
+    sig_a = np.full((48, 48), 22.0, dtype=np.float32)
+    sig_b = sig_a.copy()
+    sig_b[4:8, 18:23] = 70.0  # 20 pixels in name band differ by 48 -> full diff ~0.42 < 2.0
+    assert panel_signature_diff(sig_a, sig_b) < 2.0
+    assert panel_header_top_diff(sig_a, sig_b) >= 18.0
+
+    h1 = _MockHarness(SessionConfig(npc_mode=NpcMode.AUTO_SWITCH, levels=[1]))
+    h1.auto._want_next_sequential_npc = True
+    r1 = h1.tick(
+        MenuDetectionResult(
+            screen=MenuScreen.NPC_LIST,
+            raw_screen=MenuScreen.NPC_LIST,
+            stable_frames=5,
+            npc_name="",
+            list_panel_sig=sig_a,
+            list_max_unlocked_level=3,
+        ),
+        dt_ms=500,
+    )
+    assert r1.acted and h1.presses[-1] == (int(Btn.NONE), int(Hat.DOWN))
+    assert h1.auto._list_step_pending is True
+
+    # Next frame arrives within 100ms with sig_b -> immediately confirmed, zero retry DOWN!
+    h1.tick(
+        MenuDetectionResult(
+            screen=MenuScreen.NPC_LIST,
+            raw_screen=MenuScreen.NPC_LIST,
+            stable_frames=5,
+            npc_name="",
+            list_panel_sig=sig_b,
+            list_max_unlocked_level=3,
+        ),
+        dt_ms=100,
+    )
+    assert h1.auto._list_step_pending is False
+    assert len(h1.presses) == 1
+    r_enter1 = h1.tick(
+        MenuDetectionResult(
+            screen=MenuScreen.NPC_LIST,
+            raw_screen=MenuScreen.NPC_LIST,
+            stable_frames=6,
+            npc_name="",
+            list_panel_sig=sig_b,
+            list_max_unlocked_level=3,
+        ),
+        dt_ms=1200,
+    )
+    assert r_enter1.acted and h1.presses[-1] == (int(Btn.A), int(Hat.NEUTRAL))
+
+    # Case 2: identical signature (0.0 diff), confirmed solely by npc_name changing '饭田' -> '水田'
+    h2 = _MockHarness(SessionConfig(npc_mode=NpcMode.AUTO_SWITCH, levels=[1]))
+    h2.auto._want_next_sequential_npc = True
+    r2 = h2.tick(
+        MenuDetectionResult(
+            screen=MenuScreen.NPC_LIST,
+            raw_screen=MenuScreen.NPC_LIST,
+            stable_frames=5,
+            npc_name="饭田",
+            list_panel_sig=sig_a,
+            list_max_unlocked_level=3,
+        ),
+        dt_ms=500,
+    )
+    assert r2.acted and h2.presses[-1] == (int(Btn.NONE), int(Hat.DOWN))
+    h2.tick(
+        MenuDetectionResult(
+            screen=MenuScreen.NPC_LIST,
+            raw_screen=MenuScreen.NPC_LIST,
+            stable_frames=5,
+            npc_name="水田",
+            list_panel_sig=sig_a,
+            list_max_unlocked_level=3,
+        ),
+        dt_ms=100,
+    )
+    assert h2.auto._list_step_pending is False
+    assert len(h2.presses) == 1
+    r_enter2 = h2.tick(
+        MenuDetectionResult(
+            screen=MenuScreen.NPC_LIST,
+            raw_screen=MenuScreen.NPC_LIST,
+            stable_frames=6,
+            npc_name="水田",
+            list_panel_sig=sig_a,
+            list_max_unlocked_level=3,
+        ),
+        dt_ms=1200,
+    )
+    assert r_enter2.acted and h2.presses[-1] == (int(Btn.A), int(Hat.NEUTRAL))
+
+
+def test_session_multi_target_all_unavailable_and_positional_out_of_range_guards() -> None:
+    """Verify out-of-range positional skipping, all-unavailable loop pause guards, and
+    mid-battle unconfirmed stage counter reset."""
+    # 1. Pure positional targets [1, 20, 21] on a 3-row list with loop_npcs=True:
+    #    skips #20 & #21 without clamping on #3, wraps to #1 cleanly via TO_TOP
+    pos_sigs = [_sig_for(10), _sig_for(11), _sig_for(12)]
+    h_pos = _MockHarness(
+        SessionConfig(
+            npc_mode=NpcMode.AUTO_SWITCH,
+            npc_targets=[NpcTarget(index=1), NpcTarget(index=20), NpcTarget(index=21)],
+            levels=[1],
+            battles_per_stage=1,
+            max_battles=2,
+            loop_npcs=True,
+        )
+    )
+    idx = 0
+    entered_indices: List[int] = []
+    for rnd in range(2):
+        for _ in range(40):
+            r = h_pos.tick(
+                MenuDetectionResult(
+                    screen=MenuScreen.NPC_LIST,
+                    raw_screen=MenuScreen.NPC_LIST,
+                    stable_frames=5,
+                    npc_name="",
+                    list_panel_sig=pos_sigs[idx],
+                    list_max_unlocked_level=3,
+                ),
+                dt_ms=500,
+            )
+            if r.acted:
+                btns, hat = h_pos.presses[-1]
+                if hat == int(Hat.UP):
+                    idx = max(0, idx - 1)
+                elif hat == int(Hat.DOWN):
+                    idx = min(2, idx + 1)
+                elif btns == int(Btn.A):
+                    entered_indices.append(idx + 1)
+                    break
+        h_pos.tick(MenuDetectionResult(), phase=GamePhase.TURN_HAND)
+        h_pos.tick(
+            MenuDetectionResult(
+                screen=MenuScreen.RESULT_SCORE,
+                raw_screen=MenuScreen.RESULT_SCORE,
+                stable_frames=3,
+                match_outcome=MatchOutcome.WIN,
+                result_ready=True,
+            ),
+            phase=GamePhase.RESULT_SKIP,
+            dt_ms=1200,
+        )
+        if rnd == 0:
+            h_pos.tick(
+                MenuDetectionResult(
+                    screen=MenuScreen.NPC_LEVEL_SELECT,
+                    raw_screen=MenuScreen.NPC_LEVEL_SELECT,
+                    stable_frames=4,
+                    npc_level=1,
+                    max_unlocked_level=3,
+                    level_focus="level_bar",
+                ),
+                dt_ms=1400,
+            )
+    assert entered_indices == [1, 1]
+    assert h_pos.auto._known_list_max_idx == 3
+
+    # 2. Explicit npc_list where ALL targets are missing from Dojo with loop_npcs=True -> pauses cleanly
+    small_npcs = [("新手水母", _sig_for(1)), ("武器子", _sig_for(4))]
+    h_miss = _MockHarness(
+        SessionConfig(
+            npc_mode=NpcMode.AUTO_SWITCH,
+            npc_targets=[NpcTarget(name="水田"), NpcTarget(name="小姬")],
+            levels=[3],
+            loop_npcs=True,
+        )
+    )
+    idx_m = 0
+    paused_miss = False
+    for _ in range(60):
+        nm, sg = small_npcs[idx_m]
+        r = h_miss.tick(
+            MenuDetectionResult(
+                screen=MenuScreen.NPC_LIST,
+                raw_screen=MenuScreen.NPC_LIST,
+                stable_frames=5,
+                npc_name=nm,
+                list_panel_sig=sg,
+                list_max_unlocked_level=3,
+            ),
+            dt_ms=500,
+        )
+        if r.should_pause and r.session_completed:
+            paused_miss = True
+            break
+        if r.acted:
+            _, hat = h_miss.presses[-1]
+            if hat == int(Hat.UP):
+                idx_m = max(0, idx_m - 1)
+            elif hat == int(Hat.DOWN):
+                idx_m = min(1, idx_m + 1)
+    assert paused_miss
+
+    # 3. Open-ended AUTO_SWITCH with loop_npcs=True and SKIP where ALL NPCs are locked -> pauses cleanly
+    h_open = _MockHarness(
+        SessionConfig(
+            npc_mode=NpcMode.AUTO_SWITCH,
+            levels=[3],
+            locked_level_policy=LockedLevelPolicy.SKIP,
+            loop_npcs=True,
+        )
+    )
+    idx_o = 0
+    paused_open = False
+    for _ in range(60):
+        nm, sg = small_npcs[idx_o]
+        r = h_open.tick(
+            MenuDetectionResult(
+                screen=MenuScreen.NPC_LIST,
+                raw_screen=MenuScreen.NPC_LIST,
+                stable_frames=5,
+                npc_name=nm,
+                list_panel_sig=sg,
+                list_max_unlocked_level=1,
+            ),
+            dt_ms=500,
+        )
+        if r.should_pause and r.session_completed:
+            paused_open = True
+            break
+        if r.acted:
+            _, hat = h_open.presses[-1]
+            if hat == int(Hat.UP):
+                idx_o = max(0, idx_o - 1)
+            elif hat == int(Hat.DOWN):
+                idx_o = min(1, idx_o + 1)
+    assert paused_open
+
+    # 4. Mid-battle start on an unconfirmed NPC resets stage counters before SWITCH_NPC
+    h_mid = _MockHarness(
+        SessionConfig(
+            npc_mode=NpcMode.FIXED,
+            npc_targets=[NpcTarget(index=3, name="独当一面水母")],
+            levels=[3],
+            battles_per_stage=1,
+        )
+    )
+    h_mid.tick(MenuDetectionResult(), phase=GamePhase.TURN_HAND)
+    h_mid.tick(
+        MenuDetectionResult(
+            screen=MenuScreen.RESULT_SCORE,
+            raw_screen=MenuScreen.RESULT_SCORE,
+            stable_frames=3,
+            match_outcome=MatchOutcome.WIN,
+            result_ready=True,
+        ),
+        phase=GamePhase.RESULT_SKIP,
+        dt_ms=1200,
+    )
+    assert h_mid.auto._post_action == PostBattleAction.SWITCH_NPC
+    assert h_mid.auto.stats.total_battles == 1
+    assert h_mid.auto.stats.stage_battles == 0
+    assert h_mid.auto.stats.stage_wins == 0

@@ -580,12 +580,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--npc",
         default="",
-        help="Target NPC by 1-based index (e.g. 3) or name (e.g. 独当一面水母); in auto-switch mode sets the starting NPC",
+        help="Target NPC by official 1-based index (1..30, e.g. 3) or name (e.g. 独当一面水母); in auto-switch mode sets the starting NPC",
     )
     parser.add_argument(
         "--npc-list",
         default="",
-        help="Comma-separated NPC indices/ranges/names for auto-switch (e.g. 1,3,7 or 1-5 or 新手水母,独当一面水母)",
+        help="Comma-separated official NPC indices/ranges/names (1..30) for auto-switch (e.g. 1,3,7 or 1-10 or 新手水母,独当一面水母)",
     )
     parser.add_argument(
         "--levels",

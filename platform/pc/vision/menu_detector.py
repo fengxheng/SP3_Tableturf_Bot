@@ -360,6 +360,23 @@ def panel_signature_diff(sig_a: Optional[np.ndarray], sig_b: Optional[np.ndarray
     return float(np.mean(np.abs(sig_a - sig_b)))
 
 
+def panel_header_top_diff(
+    sig_a: Optional[np.ndarray],
+    sig_b: Optional[np.ndarray],
+    header_rows: int = 14,
+    top_k: int = 16,
+) -> float:
+    """Return mean of top-k absolute diffs in the NPC name header band of the (48, 48) panel sig."""
+    if sig_a is None or sig_b is None or sig_a.shape != sig_b.shape or sig_a.size == 0:
+        return 0.0
+    rows = max(1, min(sig_a.shape[0], int(header_rows)))
+    ad = np.abs(sig_a[:rows, :] - sig_b[:rows, :]).ravel()
+    if ad.size == 0:
+        return 0.0
+    k = max(1, min(ad.size, int(top_k)))
+    return float(np.mean(np.sort(ad)[-k:]))
+
+
 # ---------------------------------------------------------------------------
 # Main MenuDetector
 # ---------------------------------------------------------------------------
