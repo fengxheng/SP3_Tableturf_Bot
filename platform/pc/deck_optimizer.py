@@ -57,6 +57,14 @@ USER_D4_WDIM_IDS: Tuple[int, ...] = (25, 30, 40, 56, 57, 59, 63, 70, 89, 92, 97,
 RECT_MIRROR_SP_SEED: Tuple[int, ...] = (6, 16, 27, 28, 56, 57, 64, 73, 75, 92, 97, 123, 145, 150, 220)
 RECT_0FR_COMPACT_SEED: Tuple[int, ...] = (6, 13, 27, 28, 40, 56, 57, 64, 73, 86, 88, 92, 123, 145, 248)
 RECT_OWN36_FIX_SEED: Tuple[int, ...] = (6, 13, 27, 28, 40, 56, 57, 64, 92, 97, 123, 145, 188, 220, 263)
+RECT_V32_IDS: Tuple[int, ...] = (6, 13, 27, 28, 40, 56, 57, 64, 73, 86, 92, 97, 123, 145, 220)
+SQUARE_V32_SEED: Tuple[int, ...] = (6, 13, 27, 28, 33, 40, 56, 57, 64, 92, 97, 123, 188, 220, 263)
+SQUARE_0B_SEED: Tuple[int, ...] = (6, 13, 27, 28, 30, 40, 56, 57, 64, 92, 97, 123, 188, 220, 263)
+OLD_CROSS_IDS: Tuple[int, ...] = (6, 13, 28, 40, 56, 57, 64, 96, 97, 98, 111, 123, 145, 188, 265)
+CROSS_D6_248_IDS: Tuple[int, ...] = (6, 13, 28, 40, 56, 57, 64, 89, 97, 108, 123, 145, 188, 220, 248)
+CROSS_0B_SEED: Tuple[int, ...] = (13, 27, 28, 30, 57, 61, 64, 73, 89, 92, 97, 120, 145, 220, 263)
+CROSS_LAD2F_SEED: Tuple[int, ...] = (6, 13, 27, 28, 40, 56, 57, 64, 92, 97, 123, 145, 188, 264, 265)
+CROSS_V32_SEED: Tuple[int, ...] = OPT_UNIV_IDS
 COMPACT_STAGE_CELL_LIMIT: int = 145
 MAX_NO_SP_CARDS_IN_DECK: int = 2
 
@@ -251,6 +259,56 @@ def _build_wdiamond_opponent_mix(
     return npc_slots, master_slots
 
 
+def _build_square_opponent_mix(
+    db: Dict[str, Any]
+) -> Tuple[List[Tuple[str, Tuple[int, ...], int]], List[Tuple[str, Tuple[int, ...], int]]]:
+    """Return realistic Mr. Coco Aggressive (heaviest weight) + Jel / Callie mix for Square."""
+    presets = db["preset_decks"]
+    mrcoco = tuple(presets["MiniGame_GearShopShoes"])
+    jel = tuple(presets["MiniGame_GearShopClothes"])
+    callie = tuple(presets["MiniGame_Aori"])
+    npc_slots: List[Tuple[str, Tuple[int, ...], int]] = [
+        ("Aggressive", mrcoco, 1),
+        ("Aggressive", mrcoco, 1),
+        ("Balance", jel, 1),
+        ("Aggressive", callie, 1),
+    ]
+    master_slots: List[Tuple[str, Tuple[int, ...], int]] = [
+        ("Aggressive_2P", mrcoco, 0),
+        ("Aggressive_2P", mrcoco, 0),
+        ("v32", mrcoco, 0),
+        ("v32", mrcoco, 0),
+        ("Aggressive_2P", callie, 0),
+        ("v32", RECT_V32_IDS, 0),
+    ]
+    return npc_slots, master_slots
+
+
+def _build_cross_opponent_mix(
+    db: Dict[str, Any]
+) -> Tuple[List[Tuple[str, Tuple[int, ...], int]], List[Tuple[str, Tuple[int, ...], int]]]:
+    """Return realistic Judd Balance (heaviest weight) + Sheldon / Cuttlefish mix for Cross."""
+    presets = db["preset_decks"]
+    judd = tuple(presets["MiniGame_Judge"])
+    sheldon = tuple(presets["MiniGame_WeaponShop"])
+    cuttle = tuple(presets["MiniGame_Atarime"])
+    npc_slots: List[Tuple[str, Tuple[int, ...], int]] = [
+        ("Balance", judd, 1),
+        ("Balance", judd, 1),
+        ("AccumulateSpecial", sheldon, 1),
+        ("Balance", cuttle, 1),
+    ]
+    master_slots: List[Tuple[str, Tuple[int, ...], int]] = [
+        ("Balance_2P", judd, 0),
+        ("Balance_2P", judd, 0),
+        ("v32", judd, 0),
+        ("v32", judd, 0),
+        ("Balance_2P", cuttle, 0),
+        ("v32", cuttle, 0),
+    ]
+    return npc_slots, master_slots
+
+
 def _get_custom_stage_mix(
     db: Dict[str, Any], stage: Optional[Dict[str, Any]]
 ) -> Optional[Tuple[List[Tuple[str, Tuple[int, ...], int]], List[Tuple[str, Tuple[int, ...], int]], float]]:
@@ -262,6 +320,12 @@ def _get_custom_stage_mix(
         return npc_slots, master_slots, 0.40
     if stage is not None and str(stage["code_name"]) == "WDiamond":
         npc_slots, master_slots = _build_wdiamond_opponent_mix(db)
+        return npc_slots, master_slots, 0.40
+    if stage is not None and str(stage["code_name"]) == "Square":
+        npc_slots, master_slots = _build_square_opponent_mix(db)
+        return npc_slots, master_slots, 0.40
+    if stage is not None and str(stage["code_name"]) == "Cross":
+        npc_slots, master_slots = _build_cross_opponent_mix(db)
         return npc_slots, master_slots, 0.40
     return None
 
@@ -516,6 +580,36 @@ def _card_stage_prior(c: Dict[str, Any], stage: Optional[Dict[str, Any]] = None)
             if max_dim >= 7 and min_dim >= 6 and int(c["sp_surround_ease"]) <= 2:
                 score -= 1.5
             return score
+        elif code == "Square":
+            min_dim = min(int(c["bbox_h"]), int(c["bbox_w"]))
+            score = 0.85 * cc + 2.8 * sp_eff + 3.6 * comp + 2.8 * ease
+            if cc <= 4:
+                score += 3.5 + 2.0 * comp - 0.5 * sp
+            if is_3sp_nuke:
+                score += 5.0 if max_dim <= 5 else (3.5 if min_dim <= 3 else 1.0)
+            if 12 <= cc <= 16 and min_dim <= 5:
+                score += 2.0
+            if max_dim <= 5:
+                score += 1.5
+            if min_dim >= 6 and max_dim >= 6:
+                score -= 2.5
+            if cc >= 16 and int(c["sp_surround_ease"]) <= 2:
+                score -= 2.5
+            return score
+        elif code == "Cross":
+            min_dim = min(int(c["bbox_h"]), int(c["bbox_w"]))
+            score = 0.90 * cc + 2.6 * sp_eff + 2.8 * comp + 2.8 * ease + 1.1 * reach
+            if cc <= 4:
+                score += 3.2 + 2.0 * comp - 0.5 * sp
+            if reach >= 7 and min_dim <= 5:
+                score += 3.0
+            if int(c["sp_surround_ease"]) >= 5:
+                score += 2.0
+            if is_3sp_nuke:
+                score += 4.5 if min_dim <= 5 else 2.0
+            if min_dim >= 6 and max_dim >= 6 and int(c["sp_surround_ease"]) <= 2:
+                score -= 2.5
+            return score
         else:
             if is_3sp_nuke:
                 score += 3.5
@@ -665,6 +759,33 @@ def _generate_seed_decks(
                 ("rect_wdim_2454", lambda c: _card_stage_prior(c, stage), (2, 4, 5, 4)),
                 ("rect_wdim_2364", lambda c: _card_stage_prior(c, stage) + 0.4 * c["cell_count"], (2, 3, 6, 4)),
                 ("rect_wdim_2355", lambda c: _card_stage_prior(c, stage) + 0.5 * c["cell_count"], (2, 3, 5, 5)),
+            ])
+        elif code == "Square":
+            curves.extend([
+                ("sq_2544", lambda c: _card_stage_prior(c, stage), (2, 5, 4, 4)),
+                ("sq_2463", lambda c: _card_stage_prior(c, stage), (2, 4, 6, 3)),
+                ("sq_2454", lambda c: _card_stage_prior(c, stage), (2, 4, 5, 4)),
+                ("sq_3453", lambda c: _card_stage_prior(c, stage), (3, 4, 5, 3)),
+                ("sq_2553", lambda c: _card_stage_prior(c, stage), (2, 5, 5, 3)),
+                ("sq_2373", lambda c: _card_stage_prior(c, stage) + 0.2 * c["cell_count"], (2, 3, 7, 3)),
+            ])
+            seeds.extend([_normalize_deck(SQUARE_V32_SEED), _normalize_deck(SQUARE_0B_SEED), _normalize_deck(RECT_V32_IDS)])
+        elif code == "Cross":
+            curves.extend([
+                ("cr_2454", lambda c: _card_stage_prior(c, stage), (2, 4, 5, 4)),
+                ("cr_2364", lambda c: _card_stage_prior(c, stage), (2, 3, 6, 4)),
+                ("cr_2463", lambda c: _card_stage_prior(c, stage), (2, 4, 6, 3)),
+                ("cr_2544", lambda c: _card_stage_prior(c, stage), (2, 5, 4, 4)),
+                ("cr_3363", lambda c: _card_stage_prior(c, stage) + 0.5 * c["reach"], (3, 3, 6, 3)),
+                ("cr_2355", lambda c: _card_stage_prior(c, stage) + 0.4 * c["cell_count"], (2, 3, 5, 5)),
+            ])
+            seeds.extend([
+                _normalize_deck(CROSS_V32_SEED),
+                _normalize_deck(OLD_CROSS_IDS),
+                _normalize_deck(CROSS_LAD2F_SEED),
+                _normalize_deck(CROSS_0B_SEED),
+                _normalize_deck(RECT_V32_IDS),
+                _normalize_deck(CROSS_D6_248_IDS),
             ])
         for _, sfn, tgt in curves:
             seeds.append(_fill_greedy_deck(pool_cards, sfn, tgt, max_no_sp=max_no_sp, max_fresh=max_fresh))
@@ -1307,6 +1428,35 @@ def _generate_refinement_seeds(
                 _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage) + 0.5 * c["cell_count"], (2, 2, 6, 5), max_no_sp=max_no_sp, max_fresh=max_fresh),
                 _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage), (3, 4, 5, 3), max_no_sp=max_no_sp, max_fresh=max_fresh),
             ])
+        elif code == "Square":
+            raw.extend([
+                _normalize_deck(SQUARE_V32_SEED),
+                _normalize_deck(SQUARE_0B_SEED),
+                _normalize_deck(RECT_V32_IDS),
+                _normalize_deck(USER_D2_RECT_IDS),
+                _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage), (2, 5, 4, 4), max_no_sp=max_no_sp, max_fresh=max_fresh),
+                _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage), (2, 4, 6, 3), max_no_sp=max_no_sp, max_fresh=max_fresh),
+                _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage), (2, 4, 5, 4), max_no_sp=max_no_sp, max_fresh=max_fresh),
+                _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage), (3, 4, 5, 3), max_no_sp=max_no_sp, max_fresh=max_fresh),
+                _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage), (2, 5, 5, 3), max_no_sp=max_no_sp, max_fresh=max_fresh),
+                _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage) + 0.2 * c["cell_count"], (2, 3, 7, 3), max_no_sp=max_no_sp, max_fresh=max_fresh),
+            ])
+        elif code == "Cross":
+            raw.extend([
+                _normalize_deck(CROSS_V32_SEED),
+                _normalize_deck(OLD_CROSS_IDS),
+                _normalize_deck(CROSS_LAD2F_SEED),
+                _normalize_deck(CROSS_0B_SEED),
+                _normalize_deck(RECT_V32_IDS),
+                _normalize_deck(USER_D2_RECT_IDS),
+                _normalize_deck(CROSS_D6_248_IDS),
+                _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage), (2, 4, 5, 4), max_no_sp=max_no_sp, max_fresh=max_fresh),
+                _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage), (2, 3, 6, 4), max_no_sp=max_no_sp, max_fresh=max_fresh),
+                _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage), (2, 4, 6, 3), max_no_sp=max_no_sp, max_fresh=max_fresh),
+                _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage), (2, 5, 4, 4), max_no_sp=max_no_sp, max_fresh=max_fresh),
+                _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage) + 0.5 * c["reach"], (3, 3, 6, 3), max_no_sp=max_no_sp, max_fresh=max_fresh),
+                _fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage) + 0.4 * c["cell_count"], (2, 3, 5, 5), max_no_sp=max_no_sp, max_fresh=max_fresh),
+            ])
         raw.extend([
             _replace_deck_slots(
                 univ_ids, cards_by_id, ranked_cards,
@@ -1334,7 +1484,7 @@ def _generate_refinement_seeds(
         ])
         if code != "WDiamond" and "WDiamond" in pass1_specialists:
             raw.append(_normalize_deck(pass1_specialists["WDiamond"]["card_ids"]))
-        max_seeds = 14 if code in ("Rectangle", "WDiamond") else 10
+        max_seeds = 14 if code in ("Rectangle", "WDiamond", "Square", "Cross") else 10
 
     seen: set[Tuple[int, ...]] = set()
     seeds: List[Tuple[int, ...]] = []

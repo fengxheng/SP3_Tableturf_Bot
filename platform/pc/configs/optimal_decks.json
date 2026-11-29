@@ -5,32 +5,32 @@
   "validation_total_games": 7200,
   "summary": {
     "starter_official": {
-      "wr_npc": 0.8541666666666666,
-      "wr_v31": 0.5000925925925926,
-      "wr_all": 0.7213888888888889,
+      "wr_npc": 0.8501388888888889,
+      "wr_v31": 0.5102777777777778,
+      "wr_all": 0.7122222222222222,
       "min_map_wr": 0.6416666666666667,
-      "avg_diff": 8.423333333333334
+      "avg_diff": 8.106111111111112
     },
     "titan_heavy": {
-      "wr_npc": 0.8122222222222223,
-      "wr_v31": 0.4978703703703704,
-      "wr_all": 0.6936111111111111,
+      "wr_npc": 0.8197222222222222,
+      "wr_v31": 0.5112962962962962,
+      "wr_all": 0.6955555555555556,
       "min_map_wr": 0.32916666666666666,
-      "avg_diff": 9.430555555555555
+      "avg_diff": 9.202777777777778
     },
     "universal_optimal": {
-      "wr_npc": 0.9073611111111112,
-      "wr_v31": 0.6649999999999999,
-      "wr_all": 0.8180555555555556,
+      "wr_npc": 0.9133333333333334,
+      "wr_v31": 0.6683333333333333,
+      "wr_all": 0.8161111111111111,
       "min_map_wr": 0.5791666666666667,
-      "avg_diff": 16.299444444444443
+      "avg_diff": 16.288888888888888
     },
     "specialist_optimal": {
-      "wr_npc": 0.9323611111111112,
-      "wr_v31": 0.6965740740740741,
-      "wr_all": 0.8450000000000001,
+      "wr_npc": 0.9354166666666667,
+      "wr_v31": 0.7060185185185186,
+      "wr_all": 0.8444444444444444,
       "min_map_wr": 0.7333333333333333,
-      "avg_diff": 17.695
+      "avg_diff": 17.681111111111115
     }
   },
   "per_map_validation": {
@@ -50,17 +50,17 @@
         "n": 120.0
       },
       "Cross": {
-        "wr_npc": 0.78125,
-        "wr_v31": 0.3875,
+        "wr_npc": 0.8125,
+        "wr_v31": 0.5416666666666666,
         "wr": 0.65,
-        "diff": 6.208333333333333,
+        "diff": 5.458333333333333,
         "n": 120.0
       },
       "Square": {
-        "wr_npc": 0.925,
-        "wr_v31": 0.55,
-        "wr": 0.8,
-        "diff": 9.675,
+        "wr_npc": 0.8333333333333334,
+        "wr_v31": 0.5486111111111112,
+        "wr": 0.6625,
+        "diff": 5.666666666666667,
         "n": 120.0
       },
       "CenterHole": {
@@ -157,17 +157,17 @@
         "n": 120.0
       },
       "Cross": {
-        "wr_npc": 0.8125,
-        "wr_v31": 0.5125,
-        "wr": 0.7125,
-        "diff": 10.45,
+        "wr_npc": 0.8541666666666666,
+        "wr_v31": 0.6111111111111112,
+        "wr": 0.7083333333333334,
+        "diff": 7.758333333333334,
         "n": 120.0
       },
       "Square": {
-        "wr_npc": 0.7625,
-        "wr_v31": 0.55,
-        "wr": 0.6916666666666667,
-        "diff": 7.316666666666666,
+        "wr_npc": 0.8333333333333334,
+        "wr_v31": 0.6527777777777778,
+        "wr": 0.725,
+        "diff": 6.591666666666667,
         "n": 120.0
       },
       "CenterHole": {
@@ -264,17 +264,17 @@
         "n": 120.0
       },
       "Cross": {
-        "wr_npc": 0.91875,
-        "wr_v31": 0.825,
-        "wr": 0.8875,
-        "diff": 18.541666666666668,
+        "wr_npc": 0.90625,
+        "wr_v31": 0.8333333333333334,
+        "wr": 0.8625,
+        "diff": 17.55,
         "n": 120.0
       },
       "Square": {
-        "wr_npc": 0.8875,
-        "wr_v31": 0.625,
-        "wr": 0.8,
-        "diff": 13.941666666666666,
+        "wr_npc": 0.9895833333333334,
+        "wr_v31": 0.6666666666666666,
+        "wr": 0.7958333333333333,
+        "diff": 14.775,
         "n": 120.0
       },
       "CenterHole": {
@@ -371,17 +371,17 @@
         "n": 120.0
       },
       "Cross": {
-        "wr_npc": 0.93125,
-        "wr_v31": 0.775,
-        "wr": 0.8791666666666667,
-        "diff": 17.966666666666665,
+        "wr_npc": 0.90625,
+        "wr_v31": 0.8333333333333334,
+        "wr": 0.8625,
+        "diff": 17.55,
         "n": 120.0
       },
       "Square": {
-        "wr_npc": 0.8875,
-        "wr_v31": 0.625,
-        "wr": 0.8,
-        "diff": 13.941666666666666,
+        "wr_npc": 0.9583333333333334,
+        "wr_v31": 0.7083333333333334,
+        "wr": 0.8083333333333333,
+        "diff": 14.15,
         "n": 120.0
       },
       "CenterHole": {
@@ -767,11 +767,11 @@
       }
     ],
     "validation": {
-      "wr_npc": 0.9073611111111112,
-      "wr_v31": 0.6649999999999999,
-      "wr_all": 0.8180555555555556,
+      "wr_npc": 0.9133333333333334,
+      "wr_v31": 0.6683333333333333,
+      "wr_all": 0.8161111111111111,
       "min_map_wr": 0.5791666666666667,
-      "avg_diff": 16.299444444444443
+      "avg_diff": 16.288888888888888
     }
   },
   "specialist_decks": {
@@ -1316,274 +1316,6 @@
       "card_ids": [
         6,
         13,
-        28,
-        40,
-        56,
-        57,
-        64,
-        96,
-        97,
-        98,
-        111,
-        123,
-        145,
-        188,
-        265
-      ],
-      "stats": {
-        "total_cells": 157,
-        "avg_cells": 10.47,
-        "total_sp_cost": 57,
-        "craft_bits": 165,
-        "fresh_count": 4,
-        "curve": {
-          "tiny_le5": 2,
-          "mid_6_9": 4,
-          "big_10_13": 5,
-          "giant_ge14": 4
-        }
-      },
-      "cards": [
-        {
-          "number": 98,
-          "name_zh": "莎莎",
-          "name_en": "Shiver",
-          "rarity": "Fresh",
-          "craft_bits": 25,
-          "cell_count": 17,
-          "sp_cost": 6,
-          "bbox": "7x5",
-          "role": "核心主力/终结大牌",
-          "budget_substitute": {
-            "number": 248,
-            "name_zh": "水田",
-            "name_en": "Acht",
-            "rarity": "Rare",
-            "craft_bits": 10,
-            "cell_count": 16,
-            "sp_cost": 6
-          }
-        },
-        {
-          "number": 265,
-          "name_zh": "巨颚",
-          "name_en": "Megalodontia",
-          "rarity": "Fresh",
-          "craft_bits": 25,
-          "cell_count": 17,
-          "sp_cost": 6,
-          "bbox": "5x7",
-          "role": "核心主力/终结大牌",
-          "budget_substitute": {
-            "number": 89,
-            "name_zh": "脉子",
-            "name_en": "Harmony",
-            "rarity": "Rare",
-            "craft_bits": 10,
-            "cell_count": 15,
-            "sp_cost": 5
-          }
-        },
-        {
-          "number": 96,
-          "name_zh": "小拟",
-          "name_en": "Callie",
-          "rarity": "Fresh",
-          "craft_bits": 25,
-          "cell_count": 15,
-          "sp_cost": 5,
-          "bbox": "6x5",
-          "role": "核心主力/终结大牌",
-          "budget_substitute": {
-            "number": 263,
-            "name_zh": "阿龙",
-            "name_en": "Crusty Sean",
-            "rarity": "Rare",
-            "craft_bits": 10,
-            "cell_count": 15,
-            "sp_cost": 5
-          }
-        },
-        {
-          "number": 97,
-          "name_zh": "小萤",
-          "name_en": "Marie",
-          "rarity": "Fresh",
-          "craft_bits": 25,
-          "cell_count": 15,
-          "sp_cost": 5,
-          "bbox": "6x5",
-          "role": "核心主力/终结大牌",
-          "budget_substitute": {
-            "number": 86,
-            "name_zh": "螺螺",
-            "name_en": "Gnarly Eddy",
-            "rarity": "Rare",
-            "craft_bits": 10,
-            "cell_count": 15,
-            "sp_cost": 5
-          }
-        },
-        {
-          "number": 188,
-          "name_zh": "帝王鱿鱼",
-          "name_en": "Kraken Royale",
-          "rarity": "Rare",
-          "craft_bits": 10,
-          "cell_count": 12,
-          "sp_cost": 3,
-          "bbox": "6x6",
-          "role": "中坚扩盘/压制",
-          "budget_substitute": null
-        },
-        {
-          "number": 40,
-          "name_zh": "桶装旋转枪",
-          "name_en": "Heavy Splatling",
-          "rarity": "Common",
-          "craft_bits": 5,
-          "cell_count": 12,
-          "sp_cost": 5,
-          "bbox": "6x5",
-          "role": "中坚扩盘/压制",
-          "budget_substitute": null
-        },
-        {
-          "number": 111,
-          "name_zh": "寺门",
-          "name_en": "Splash Mob",
-          "rarity": "Rare",
-          "craft_bits": 10,
-          "cell_count": 10,
-          "sp_cost": 4,
-          "bbox": "2x6",
-          "role": "中坚扩盘/压制",
-          "budget_substitute": null
-        },
-        {
-          "number": 123,
-          "name_zh": "章鱼弹跳兵",
-          "name_en": "Octohopper",
-          "rarity": "Common",
-          "craft_bits": 5,
-          "cell_count": 10,
-          "sp_cost": 4,
-          "bbox": "6x3",
-          "role": "中坚扩盘/压制",
-          "budget_substitute": null
-        },
-        {
-          "number": 145,
-          "name_zh": "蛇鱼",
-          "name_en": "Steel Eel",
-          "rarity": "Common",
-          "craft_bits": 5,
-          "cell_count": 10,
-          "sp_cost": 4,
-          "bbox": "2x7",
-          "role": "中坚扩盘/压制",
-          "budget_substitute": null
-        },
-        {
-          "number": 64,
-          "name_zh": "跳跃信标",
-          "name_en": "Squid Beakon",
-          "rarity": "Common",
-          "craft_bits": 5,
-          "cell_count": 9,
-          "sp_cost": 4,
-          "bbox": "4x3",
-          "role": "骨架推进/攒SP",
-          "budget_substitute": null
-        },
-        {
-          "number": 6,
-          "name_zh": "斯普拉射击枪",
-          "name_en": "Splattershot",
-          "rarity": "Common",
-          "craft_bits": 5,
-          "cell_count": 8,
-          "sp_cost": 3,
-          "bbox": "3x4",
-          "role": "骨架推进/攒SP",
-          "budget_substitute": null
-        },
-        {
-          "number": 13,
-          "name_zh": "火热爆破枪",
-          "name_en": "Blaster",
-          "rarity": "Common",
-          "craft_bits": 5,
-          "cell_count": 8,
-          "sp_cost": 3,
-          "bbox": "3x5",
-          "role": "骨架推进/攒SP",
-          "budget_substitute": null
-        },
-        {
-          "number": 28,
-          "name_zh": "斯普拉蓄力狙击枪",
-          "name_en": "Splat Charger",
-          "rarity": "Common",
-          "craft_bits": 5,
-          "cell_count": 8,
-          "sp_cost": 3,
-          "bbox": "2x7",
-          "role": "骨架推进/攒SP",
-          "budget_substitute": null
-        },
-        {
-          "number": 56,
-          "name_zh": "斯普拉炸弹",
-          "name_en": "Splat Bomb",
-          "rarity": "Common",
-          "craft_bits": 5,
-          "cell_count": 3,
-          "sp_cost": 1,
-          "bbox": "2x2",
-          "role": "精密补孔/切入SP",
-          "budget_substitute": null
-        },
-        {
-          "number": 57,
-          "name_zh": "吸盘炸弹",
-          "name_en": "Suction Bomb",
-          "rarity": "Common",
-          "craft_bits": 5,
-          "cell_count": 3,
-          "sp_cost": 1,
-          "bbox": "3x1",
-          "role": "精密补孔/切入SP",
-          "budget_substitute": null
-        }
-      ],
-      "validation": {
-        "wr_npc": 0.93125,
-        "wr_v31": 0.775,
-        "wr": 0.8791666666666667,
-        "diff": 17.966666666666665,
-        "n": 120.0
-      },
-      "vs_titan_delta_wr": 0.1667,
-      "vs_universal_delta_wr": -0.0083,
-      "diff_vs_universal": {
-        "added": [
-          98,
-          145
-        ],
-        "removed": [
-          27,
-          263
-        ]
-      }
-    },
-    "Square": {
-      "map_code": "Square",
-      "name_zh": "正方广场",
-      "name_en": "Square Squared",
-      "card_ids": [
-        6,
-        13,
         27,
         28,
         40,
@@ -1818,17 +1550,271 @@
         }
       ],
       "validation": {
-        "wr_npc": 0.8875,
-        "wr_v31": 0.625,
-        "wr": 0.8,
-        "diff": 13.941666666666666,
+        "wr_npc": 0.90625,
+        "wr_v31": 0.8333333333333334,
+        "wr": 0.8625,
+        "diff": 17.55,
         "n": 120.0
       },
-      "vs_titan_delta_wr": 0.1083,
+      "vs_titan_delta_wr": 0.1542,
       "vs_universal_delta_wr": 0.0,
       "diff_vs_universal": {
         "added": [],
         "removed": []
+      }
+    },
+    "Square": {
+      "map_code": "Square",
+      "name_zh": "正方广场",
+      "name_en": "Square Squared",
+      "card_ids": [
+        6,
+        13,
+        27,
+        28,
+        33,
+        40,
+        56,
+        57,
+        64,
+        92,
+        97,
+        123,
+        188,
+        220,
+        263
+      ],
+      "stats": {
+        "total_cells": 154,
+        "avg_cells": 10.27,
+        "total_sp_cost": 55,
+        "craft_bits": 130,
+        "fresh_count": 2,
+        "curve": {
+          "tiny_le5": 2,
+          "mid_6_9": 5,
+          "big_10_13": 4,
+          "giant_ge14": 4
+        }
+      },
+      "cards": [
+        {
+          "number": 220,
+          "name_zh": "横纲",
+          "name_en": "Cohozuna",
+          "rarity": "Fresh",
+          "craft_bits": 25,
+          "cell_count": 17,
+          "sp_cost": 6,
+          "bbox": "5x6",
+          "role": "核心主力/终结大牌",
+          "budget_substitute": {
+            "number": 248,
+            "name_zh": "水田",
+            "name_en": "Acht",
+            "rarity": "Rare",
+            "craft_bits": 10,
+            "cell_count": 16,
+            "sp_cost": 6
+          }
+        },
+        {
+          "number": 92,
+          "name_zh": "阿母",
+          "name_en": "Marigold",
+          "rarity": "Rare",
+          "craft_bits": 10,
+          "cell_count": 15,
+          "sp_cost": 5,
+          "bbox": "5x5",
+          "role": "核心主力/终结大牌",
+          "budget_substitute": null
+        },
+        {
+          "number": 97,
+          "name_zh": "小萤",
+          "name_en": "Marie",
+          "rarity": "Fresh",
+          "craft_bits": 25,
+          "cell_count": 15,
+          "sp_cost": 5,
+          "bbox": "6x5",
+          "role": "核心主力/终结大牌",
+          "budget_substitute": {
+            "number": 89,
+            "name_zh": "脉子",
+            "name_en": "Harmony",
+            "rarity": "Rare",
+            "craft_bits": 10,
+            "cell_count": 15,
+            "sp_cost": 5
+          }
+        },
+        {
+          "number": 263,
+          "name_zh": "阿龙",
+          "name_en": "Crusty Sean",
+          "rarity": "Rare",
+          "craft_bits": 10,
+          "cell_count": 15,
+          "sp_cost": 5,
+          "bbox": "6x6",
+          "role": "核心主力/终结大牌",
+          "budget_substitute": null
+        },
+        {
+          "number": 188,
+          "name_zh": "帝王鱿鱼",
+          "name_en": "Kraken Royale",
+          "rarity": "Rare",
+          "craft_bits": 10,
+          "cell_count": 12,
+          "sp_cost": 3,
+          "bbox": "6x6",
+          "role": "中坚扩盘/压制",
+          "budget_substitute": null
+        },
+        {
+          "number": 40,
+          "name_zh": "桶装旋转枪",
+          "name_en": "Heavy Splatling",
+          "rarity": "Common",
+          "craft_bits": 5,
+          "cell_count": 12,
+          "sp_cost": 5,
+          "bbox": "6x5",
+          "role": "中坚扩盘/压制",
+          "budget_substitute": null
+        },
+        {
+          "number": 33,
+          "name_zh": "高压油管枪",
+          "name_en": "Goo Tuber",
+          "rarity": "Common",
+          "craft_bits": 5,
+          "cell_count": 11,
+          "sp_cost": 4,
+          "bbox": "3x6",
+          "role": "中坚扩盘/压制",
+          "budget_substitute": null
+        },
+        {
+          "number": 123,
+          "name_zh": "章鱼弹跳兵",
+          "name_en": "Octohopper",
+          "rarity": "Common",
+          "craft_bits": 5,
+          "cell_count": 10,
+          "sp_cost": 4,
+          "bbox": "6x3",
+          "role": "中坚扩盘/压制",
+          "budget_substitute": null
+        },
+        {
+          "number": 64,
+          "name_zh": "跳跃信标",
+          "name_en": "Squid Beakon",
+          "rarity": "Common",
+          "craft_bits": 5,
+          "cell_count": 9,
+          "sp_cost": 4,
+          "bbox": "4x3",
+          "role": "骨架推进/攒SP",
+          "budget_substitute": null
+        },
+        {
+          "number": 6,
+          "name_zh": "斯普拉射击枪",
+          "name_en": "Splattershot",
+          "rarity": "Common",
+          "craft_bits": 5,
+          "cell_count": 8,
+          "sp_cost": 3,
+          "bbox": "3x4",
+          "role": "骨架推进/攒SP",
+          "budget_substitute": null
+        },
+        {
+          "number": 13,
+          "name_zh": "火热爆破枪",
+          "name_en": "Blaster",
+          "rarity": "Common",
+          "craft_bits": 5,
+          "cell_count": 8,
+          "sp_cost": 3,
+          "bbox": "3x5",
+          "role": "骨架推进/攒SP",
+          "budget_substitute": null
+        },
+        {
+          "number": 27,
+          "name_zh": "鱿快洁α",
+          "name_en": "Classic Squiffer",
+          "rarity": "Common",
+          "craft_bits": 5,
+          "cell_count": 8,
+          "sp_cost": 3,
+          "bbox": "2x6",
+          "role": "骨架推进/攒SP",
+          "budget_substitute": null
+        },
+        {
+          "number": 28,
+          "name_zh": "斯普拉蓄力狙击枪",
+          "name_en": "Splat Charger",
+          "rarity": "Common",
+          "craft_bits": 5,
+          "cell_count": 8,
+          "sp_cost": 3,
+          "bbox": "2x7",
+          "role": "骨架推进/攒SP",
+          "budget_substitute": null
+        },
+        {
+          "number": 56,
+          "name_zh": "斯普拉炸弹",
+          "name_en": "Splat Bomb",
+          "rarity": "Common",
+          "craft_bits": 5,
+          "cell_count": 3,
+          "sp_cost": 1,
+          "bbox": "2x2",
+          "role": "精密补孔/切入SP",
+          "budget_substitute": null
+        },
+        {
+          "number": 57,
+          "name_zh": "吸盘炸弹",
+          "name_en": "Suction Bomb",
+          "rarity": "Common",
+          "craft_bits": 5,
+          "cell_count": 3,
+          "sp_cost": 1,
+          "bbox": "3x1",
+          "role": "精密补孔/切入SP",
+          "budget_substitute": null
+        }
+      ],
+      "validation": {
+        "wr_npc": 0.9583333333333334,
+        "wr_v31": 0.7083333333333334,
+        "wr": 0.8083333333333333,
+        "diff": 14.15,
+        "n": 120.0
+      },
+      "vs_titan_delta_wr": 0.0833,
+      "vs_universal_delta_wr": 0.0125,
+      "diff_vs_universal": {
+        "added": [
+          33,
+          92,
+          220
+        ],
+        "removed": [
+          96,
+          111,
+          265
+        ]
       }
     },
     "CenterHole": {
