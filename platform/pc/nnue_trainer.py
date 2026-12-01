@@ -72,7 +72,7 @@ NNUE_Q_SCALE = 64
 def load_extended_maps() -> Dict[str, ts.MapSpec]:
     """Load all 6 arena maps, auto_16x16, and all 15 official Splatoon 3 stages."""
     maps = ts.build_arena_maps()
-    auto_16 = ts._load_playable_mask_from_json(_CONFIGS_DIR / "map_config_auto_16x16_240c_4ce1cb.json")
+    auto_16 = ts._load_playable_mask_from_json(_CONFIGS_DIR / "map_config_lakefront_property.json")
     if auto_16 is not None and "auto_16x16" not in maps:
         rs, cs = np.where(auto_16)
         r_min, r_max = int(rs.min()), int(rs.max())

@@ -305,7 +305,7 @@ def build_arena_maps() -> Dict[str, MapSpec]:
     maps["thunder_point"] = _make_map_spec("thunder_point", tp_mask, spawn_a=(20, 8))
 
     # 3. Double Gemini (real calibrated 18x17 hourglass chokepoint bridge)
-    dg_mask = _load_playable_mask_from_json(_CONFIGS_DIR / "map_config_auto_18x17_246c_fe56a7.json")
+    dg_mask = _load_playable_mask_from_json(_CONFIGS_DIR / "map_config_girder_for_battle.json")
     if dg_mask is None:
         dg_mask = np.zeros((BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=bool)
         dg_mask[4:10, 5:22] = True
@@ -314,7 +314,7 @@ def build_arena_maps() -> Dict[str, MapSpec]:
     maps["double_gemini"] = _make_map_spec("double_gemini", dg_mask, spawn_a=(18, 13))
 
     # 4. Double Diamond (real calibrated 25x17 twin diamond waist)
-    dd_mask = _load_playable_mask_from_json(_CONFIGS_DIR / "map_config_auto_25x17_249c_0fdb02.json")
+    dd_mask = _load_playable_mask_from_json(_CONFIGS_DIR / "map_config_double_gemini.json")
     if dd_mask is None:
         dd_mask = np.zeros((BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=bool)
         for r in range(1, 26):

@@ -961,7 +961,7 @@ def test_preview_tracker_handles_wall_overhang_ui_exclusion_and_offgrid() -> Non
         / "platform"
         / "pc"
         / "configs"
-        / "map_config_auto_18x17_246c_fe56a7.json"
+        / "map_config_girder_for_battle.json"
     )
     wall_mask = cfg.wall_mask_array()
     tracker = PreviewTracker(cfg.board, wall_mask)
@@ -1094,7 +1094,7 @@ def test_preview_tracker_same_color_sp_texture_diff_score_ui_and_selected_card_l
     """
     configs_dir = Path(__file__).resolve().parent.parent / "platform" / "pc" / "configs"
     tp_cfg = MapConfig.load(configs_dir / "map_config_thunder_point.json")
-    dg_cfg = MapConfig.load(configs_dir / "map_config_auto_18x17_246c_fe56a7.json")
+    dg_cfg = MapConfig.load(configs_dir / "map_config_girder_for_battle.json")
 
     tp_wm = tp_cfg.wall_mask_array()
     tp_tr = PreviewTracker(tp_cfg.board, tp_wm)
@@ -1458,7 +1458,7 @@ def test_preview_unlit_special_no_false_suppression_and_ambiguous_tie_guard() ->
         / "platform"
         / "pc"
         / "configs"
-        / "map_config_auto_16x16_240c_4ce1cb.json"
+        / "map_config_lakefront_property.json"
     )
     wm = cfg.wall_mask_array()
     tr = PreviewTracker(cfg.board, wm)
@@ -2391,7 +2391,7 @@ def test_four_layer_vision_hardening_regressions() -> None:
     from vision.deck_tracker import MatchDeckTracker
 
     configs_dir = Path(__file__).resolve().parent.parent / "platform" / "pc" / "configs"
-    cfg = MapConfig.load(configs_dir / "map_config_auto_25x17_249c_0fdb02.json")
+    cfg = MapConfig.load(configs_dir / "map_config_double_gemini.json")
     assert cfg.hand.cursor_squid_min_pixels == 130
     assert cfg.hand.cursor_squid_hsv_low == (30, 160, 190)
     assert cfg.board.special_self_heal_frames == 12

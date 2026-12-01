@@ -34,6 +34,7 @@ sp3/
 │   │   │   ├── map_config_default.json      # 默认 1080p 标定配置（已对齐 Main Street）
 │   │   │   ├── map_config_main_street.json  # 正直大道 (Main Street) 精标配置
 │   │   │   ├── map_config_thunder_point.json# 闪电角 (Thunder Point) 精标配置
+│   │   │   ├── map_config_<stage_name_en>.json # 其余 7 张官方场地自动提取配置（按官方英文名命名，如 square_squared / x_marks_the_garden / box_seats）
 │   │   │   ├── npc_templates.json           # 17 名实机采集道场 NPC 名称模板库（索引已对齐 v1200 官方 30-NPC 顺序）
 │   │   │   ├── npc_char_glyphs.json         # 30 名官方 NPC 54 字符 v2 抗锯齿灰度字模库（32x32）
 │   │   │   ├── turn_templates.json          # 1~12 回合 32x32 二值位图模板（uint32[32]）

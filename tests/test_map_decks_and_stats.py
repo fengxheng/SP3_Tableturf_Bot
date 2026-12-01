@@ -170,13 +170,13 @@ def test_stage_catalog_lookup_map_configs_and_npc_aliases() -> None:
     expected_map_codes = {
         "map_config_main_street.json": "Rectangle",
         "map_config_thunder_point.json": "Zigzag",
-        "map_config_auto_10x10_100c_72d1c2.json": "SmallSquare",
-        "map_config_auto_15x15_225c_eef899.json": "Square",
-        "map_config_auto_16x16_240c_4ce1cb.json": "CenterHole",
-        "map_config_auto_18x17_246c_fe56a7.json": "IShape",
-        "map_config_auto_23x19_245c_0b1f69.json": "Cross",
-        "map_config_auto_25x17_245c_b922c0.json": "SShape",
-        "map_config_auto_25x17_249c_0fdb02.json": "WDiamond",
+        "map_config_box_seats.json": "SmallSquare",
+        "map_config_square_squared.json": "Square",
+        "map_config_lakefront_property.json": "CenterHole",
+        "map_config_girder_for_battle.json": "IShape",
+        "map_config_x_marks_the_garden.json": "Cross",
+        "map_config_river_drift.json": "SShape",
+        "map_config_double_gemini.json": "WDiamond",
     }
     for fname, expected_code in expected_map_codes.items():
         p = configs_dir / fname
@@ -586,7 +586,7 @@ def test_winrate_tracker_dedup_stale_guard_and_exit_reports(tmp_path: Path) -> N
     tracker.on_npc_list("丹尼")
     tracker.set_lobby_context(npc_name="丹尼", npc_level=3)
     tracker.set_deck_context(deck_slot=1)
-    ishape_cfg = MapConfig.load(_PC_DIR / "configs" / "map_config_auto_18x17_246c_fe56a7.json")
+    ishape_cfg = MapConfig.load(_PC_DIR / "configs" / "map_config_girder_for_battle.json")
     tracker.on_battle_frame(
         TableturfStatePacket(game_phase=GamePhase.MULLIGAN, turn_left=12),
         ishape_cfg,
@@ -823,7 +823,7 @@ def test_real_machine_regressions_minimap_priority_bounce_and_npc_guard(
     # Even if a contradictory NPC name ('竹荚雄') leaked in before WDiamond battle, record_result clears it!
     tracker.set_lobby_context(npc_name="竹荚雄", npc_level=3, map_code="WDiamond")
     tracker.set_deck_context(deck_slot=4)
-    wd_cfg = MapConfig.load(_PC_DIR / "configs" / "map_config_auto_25x17_249c_0fdb02.json")
+    wd_cfg = MapConfig.load(_PC_DIR / "configs" / "map_config_double_gemini.json")
     tracker.on_battle_frame(
         TableturfStatePacket(game_phase=GamePhase.TURN_HAND, turn_left=12),
         wd_cfg,
@@ -838,7 +838,7 @@ def test_real_machine_regressions_minimap_priority_bounce_and_npc_guard(
     # Unique-NPC stage IShape with empty npc_name auto-infers '丹尼'
     tracker.on_npc_list("")
     tracker.set_deck_context(deck_slot=2)
-    ishape_cfg = MapConfig.load(_PC_DIR / "configs" / "map_config_auto_18x17_246c_fe56a7.json")
+    ishape_cfg = MapConfig.load(_PC_DIR / "configs" / "map_config_girder_for_battle.json")
     tracker.on_battle_frame(
         TableturfStatePacket(game_phase=GamePhase.TURN_HAND, turn_left=12),
         ishape_cfg,
@@ -922,7 +922,7 @@ def test_winrate_tracker_phantom_in_match_and_result_npc_attribution(tmp_path: P
 
     rect_cfg = MapConfig.load(_PC_DIR / "configs" / "map_config_main_street.json")
     zigzag_cfg = MapConfig.load(_PC_DIR / "configs" / "map_config_thunder_point.json")
-    small_cfg = MapConfig.load(_PC_DIR / "configs" / "map_config_auto_10x10_100c_72d1c2.json")
+    small_cfg = MapConfig.load(_PC_DIR / "configs" / "map_config_box_seats.json")
     square_cfg = create_default_config("default")
 
     # 1. Phantom _in_match regression:
@@ -1019,7 +1019,7 @@ def test_winrate_tracker_phantom_in_match_and_result_npc_attribution(tmp_path: P
     assert r_mid.map_name_zh == "正方广场"
 
     # Consecutive REMATCH on Square where WIN! confetti obscures nameplate -> keeps '椰子蟹先生'!
-    real_square_cfg = MapConfig.load(_PC_DIR / "configs" / "map_config_auto_15x15_225c_eef899.json")
+    real_square_cfg = MapConfig.load(_PC_DIR / "configs" / "map_config_square_squared.json")
     tracker.on_battle_frame(
         TableturfStatePacket(game_phase=GamePhase.TURN_HAND, turn_left=12),
         real_square_cfg,
