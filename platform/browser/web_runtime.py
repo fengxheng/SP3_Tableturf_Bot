@@ -794,10 +794,11 @@ class TableturfWebRuntime:
                     f"闭环控制已就绪 (当前状态: {'自动对战中' if auto_enabled else '已暂停'})",
                 )
 
-            if cfg.auto_record or cfg.save_losses:
+            if cfg.auto_record or cfg.save_losses or cfg.save_wins:
                 match_recorder = MatchAutoRecorder(
                     save_root=self.match_dir,
                     auto_save_losses=bool(cfg.save_losses),
+                    auto_save_wins=bool(cfg.save_wins),
                 )
 
             if cfg.enable_stats:
@@ -1282,12 +1283,20 @@ class TableturfWebRuntime:
                         res_npc = _resolve_result_npc()
                         if not res_npc and winrate_tracker is not None:
                             res_npc = winrate_tracker.last_recorded_npc_name
+                        res_deck_slot = int(ctx.get("last_active_deck_slot") or 0) or int(cur_cfg.deck)
+                        res_deck_name = (
+                            cur_cfg.to_deck_map_config().get_deck_name(res_deck_slot)
+                            if res_deck_slot > 0
+                            else ""
+                        )
                         res_notice = match_recorder.on_match_result(
                             menu_res.match_outcome.name,
                             result_ready=True,
                             raw_frame=frame,
                             overlay_frame=vis,
                             npc_name=res_npc,
+                            deck_slot=res_deck_slot,
+                            deck_name=res_deck_name,
                         )
                         if res_notice:
                             self._append_log("REC", "info", res_notice)
@@ -1634,13 +1643,14 @@ class TableturfWebRuntime:
             with self._state_lock:
                 self.config = new_cfg
                 self.config.save(self.settings_path)
-            want_recorder = bool(new_cfg.auto_record or new_cfg.save_losses)
+            want_recorder = bool(new_cfg.auto_record or new_cfg.save_losses or new_cfg.save_wins)
             mr: Optional[MatchAutoRecorder] = ctx["match_recorder"]
             if want_recorder:
                 if mr is None:
                     mr = MatchAutoRecorder(
                         save_root=self.match_dir,
                         auto_save_losses=bool(new_cfg.save_losses),
+                        auto_save_wins=bool(new_cfg.save_wins),
                     )
                     last_slot = int(ctx.get("last_active_deck_slot") or 0)
                     if last_slot > 0:
@@ -1651,6 +1661,7 @@ class TableturfWebRuntime:
                     ctx["match_recorder"] = mr
                 else:
                     mr.auto_save_losses = bool(new_cfg.save_losses)
+                    mr.auto_save_wins = bool(new_cfg.save_wins)
             elif mr is not None:
                 try:
                     mr.close()
@@ -1850,8 +1861,9 @@ class TableturfWebRuntime:
                 raise RuntimeError("当前暂无已记录的对局数据（尚在待命状态）。")
             return {
                 "path": str(saved),
+                "archive_mode": mr.archive_mode or "full",
                 "packets": int(mr.packets_recorded),
-                "keyframes": int(mr.keyframes_recorded),
+                "keyframes": 0 if mr.archive_mode == "lightweight" else int(mr.keyframes_recorded),
             }
 
         res = self._run_on_worker(_apply)

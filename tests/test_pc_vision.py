@@ -1910,8 +1910,8 @@ def test_match_auto_recorder_save_hotkey_and_next_match_cache_clear(tmp_path: Pa
 
 
 def test_match_auto_recorder_auto_save_losses_and_cli_flag(tmp_path: Path) -> None:
-    """Verify --save-losses auto-saves only LOSE matches (never WIN/DRAW), deduplicates
-    repeated RESULT_SCORE frames, works even after POST_MATCH, and records NPC/outcome metadata."""
+    """Verify --save-losses auto-saves LOSE and DRAW matches in full mode (never WIN),
+    deduplicates repeated RESULT_SCORE frames, works after POST_MATCH, and records metadata."""
     import json
     from vision.match_recorder import MatchAutoRecorder, RecorderState
 
@@ -1933,7 +1933,7 @@ def test_match_auto_recorder_auto_save_losses_and_cli_flag(tmp_path: Path) -> No
         # Context observed on NPC_LEVEL_SELECT before Match 1
         rec.set_match_context(npc_name="独当一面水母", npc_level=3)
 
-        # Match 1: WIN -> must NOT auto-save
+        # Match 1: WIN -> must NOT auto-save when auto_save_wins=False
         rec.on_frame(_pkt(1, GamePhase.MULLIGAN, 12), "thunder_point", raw_img, ov_img, now=1.0)
         rec.on_frame(_pkt(2, GamePhase.TURN_HAND, 12), "thunder_point", raw_img, ov_img, hand_settled=True, now=1.2)
         rec.on_frame(_pkt(3, GamePhase.RESULT_SKIP, 0), "thunder_point", raw_img, ov_img, now=1.4)
@@ -1953,7 +1953,7 @@ def test_match_auto_recorder_auto_save_losses_and_cli_flag(tmp_path: Path) -> No
         assert rec.on_match_result("LOSE", result_ready=False, raw_frame=raw_img) is None
         assert rec.saved_dir is None
 
-        # Ready -> auto-saves immediately!
+        # Ready -> auto-saves immediately in full mode!
         notice = rec.on_match_result("LOSE", result_ready=True, raw_frame=raw_img, overlay_frame=ov_img)
         assert notice is not None and "Auto-saved LOSS match" in notice
         loss_dir_1 = rec.saved_dir
@@ -1973,6 +1973,8 @@ def test_match_auto_recorder_auto_save_losses_and_cli_flag(tmp_path: Path) -> No
         meta1 = json.loads((loss_dir_1 / "meta.json").read_text(encoding="utf-8"))
         assert meta1["outcome"] == "LOSE"
         assert meta1["save_reason"] == "auto_loss"
+        assert meta1["archive_mode"] == "full"
+        assert meta1["has_keyframes"] is True
         assert meta1["npc_name"] == "独当一面水母"
         assert meta1["npc_level"] == 3
         assert meta1["map_name"] == "thunder_point"
@@ -1987,13 +1989,27 @@ def test_match_auto_recorder_auto_save_losses_and_cli_flag(tmp_path: Path) -> No
         vis_hud = render_debug_overlay(raw_img, cfg, _pkt(7, GamePhase.RESULT_SKIP, 0), rec_status=hud)
         assert vis_hud.shape == (1080, 1920, 3)
 
-        # Match 3: DRAW -> must NOT auto-save
+        # Match 3: DRAW -> shares full recording scheme with LOSE!
         rec.set_match_context(npc_name="豆豆武器子", npc_level=1)
         rec.on_frame(_pkt(8, GamePhase.MULLIGAN, 12), "main_street", raw_img, ov_img, now=6.0)
         rec.on_frame(_pkt(9, GamePhase.TURN_HAND, 12), "main_street", raw_img, ov_img, hand_settled=True, now=6.2)
         rec.on_frame(_pkt(10, GamePhase.RESULT_SKIP, 0), "main_street", raw_img, ov_img, now=6.4)
-        assert rec.on_match_result("DRAW", result_ready=True, raw_frame=raw_img) is None
-        assert rec.saved_dir is None
+        notice3 = rec.on_match_result("DRAW", result_ready=True, raw_frame=raw_img, overlay_frame=ov_img)
+        assert notice3 is not None and "Auto-saved DRAW match" in notice3
+        draw_dir = rec.saved_dir
+        assert draw_dir is not None and draw_dir.name.endswith("_main_street_DRAW")
+        assert rec.draws_auto_saved == 1
+        assert (draw_dir / "packets.bin").is_file()
+        assert (draw_dir / "events.log").is_file()
+        assert (draw_dir / "keyframes" / "result_draw_raw.png").is_file()
+        assert (draw_dir / "keyframes" / "result_draw_overlay.png").is_file()
+        meta_draw = json.loads((draw_dir / "meta.json").read_text(encoding="utf-8"))
+        assert meta_draw["outcome"] == "DRAW"
+        assert meta_draw["save_reason"] == "auto_draw"
+        assert meta_draw["archive_mode"] == "full"
+        assert meta_draw["has_keyframes"] is True
+        assert meta_draw["npc_name"] == "豆豆武器子"
+        assert meta_draw["npc_level"] == 1
 
         # Match 4: LOSE arriving AFTER MatchAutoRecorder already transitioned into POST_MATCH!
         rec.on_frame(_pkt(11, GamePhase.MULLIGAN, 12), "main_street", raw_img, ov_img, now=8.0)
@@ -2011,11 +2027,228 @@ def test_match_auto_recorder_auto_save_losses_and_cli_flag(tmp_path: Path) -> No
     finally:
         rec.close()
 
-    # After close: cache wiped, exactly the 2 LOSE matches preserved on disk!
+    # After close: cache wiped, 2 LOSE + 1 DRAW matches preserved on disk!
     assert not cache_dir.exists()
     saved_dirs = sorted(p.name for p in save_root.glob("match_*"))
-    assert len(saved_dirs) == 2
-    assert all(name.endswith("_LOSE") for name in saved_dirs)
+    assert len(saved_dirs) == 3
+    assert sum(1 for name in saved_dirs if name.endswith("_LOSE")) == 2
+    assert sum(1 for name in saved_dirs if name.endswith("_DRAW")) == 1
+
+
+def test_match_auto_recorder_lightweight_wins_and_draw_full_policy(tmp_path: Path) -> None:
+    """Verify lightweight WIN auto-save (no keyframes PNGs), DRAW=LOSE full policy,
+    rollover/close isolation, manual upgrade/preservation, and CLI flags."""
+    import json
+    from vision.match_recorder import MatchAutoRecorder, RecorderState
+    from vision_extractor import build_arg_parser, resolve_recorder_flags
+
+    raw_img = np.full((1080, 1920, 3), 45, dtype=np.uint8)
+    ov_img = np.full((1080, 1920, 3), 85, dtype=np.uint8)
+
+    def _pkt(seq: int, phase: GamePhase, turn: int) -> TableturfStatePacket:
+        return TableturfStatePacket(seq_num=seq, game_phase=phase, turn_left=turn, my_sp=4)
+
+    # Case A: auto_save_losses=True + auto_save_wins=True (--save-all)
+    save_root_a = tmp_path / "matches_all"
+    cache_a = tmp_path / ".cache_all"
+    rec = MatchAutoRecorder(
+        save_root=save_root_a,
+        cache_dir=cache_a,
+        post_result_sec=0.5,
+        auto_save_losses=True,
+        auto_save_wins=True,
+    )
+    try:
+        cfg = create_default_config("hud_all")
+        rec.set_match_context(npc_name="新手水母", npc_level=3)
+
+        # Match 1: WIN -> lightweight (packets.bin + events.log + meta.json only, NO keyframes/ PNGs)
+        rec.on_frame(_pkt(1, GamePhase.MULLIGAN, 12), "Cross", raw_img, ov_img, now=1.0)
+        rec.on_frame(
+            _pkt(2, GamePhase.TURN_HAND, 12), "Cross", raw_img, ov_img, hand_settled=True, now=1.2
+        )
+        rec.on_frame(
+            _pkt(3, GamePhase.TURN_BOARD, 12),
+            "Cross",
+            raw_img,
+            ov_img,
+            fsm_log="FSM: PREVIEW_NONE timeout -> B cancel",
+            now=1.4,
+        )
+        rec.on_frame(_pkt(4, GamePhase.RESULT_SKIP, 0), "Cross", raw_img, ov_img, now=1.6)
+
+        n_win = rec.on_match_result(
+            "WIN",
+            result_ready=True,
+            raw_frame=raw_img,
+            overlay_frame=ov_img,
+            deck_slot=6,
+            deck_name="Cross",
+        )
+        assert n_win is not None and "Auto-saved WIN match (lightweight)" in n_win
+        win_dir_1 = rec.saved_dir
+        assert win_dir_1 is not None and win_dir_1.name.endswith("_Cross_WIN")
+        assert rec.wins_auto_saved == 1
+        assert (win_dir_1 / "packets.bin").is_file()
+        assert (win_dir_1 / "events.log").is_file()
+        assert (win_dir_1 / "meta.json").is_file()
+        assert not (win_dir_1 / "keyframes").exists()
+        assert list(win_dir_1.rglob("*.png")) == []
+
+        raw_pkts = (win_dir_1 / "packets.bin").read_bytes()
+        assert len(raw_pkts) == 4 * PACKET_SIZE
+        assert TableturfStatePacket.unpack(raw_pkts[:PACKET_SIZE]).seq_num == 1
+
+        meta_w1 = json.loads((win_dir_1 / "meta.json").read_text(encoding="utf-8"))
+        assert meta_w1["outcome"] == "WIN"
+        assert meta_w1["save_reason"] == "auto_win"
+        assert meta_w1["archive_mode"] == "lightweight"
+        assert meta_w1["has_keyframes"] is False
+        assert meta_w1["keyframes_recorded"] == 0
+        assert meta_w1["deck_slot"] == 6
+        assert meta_w1["deck_name"] == "Cross"
+        ev_w1 = (win_dir_1 / "events.log").read_text(encoding="utf-8")
+        assert "AUTO_SAVED_WIN_LITE" in ev_w1
+
+        # Repeated RESULT_SCORE frames deduplicate cleanly
+        assert rec.on_match_result("WIN", result_ready=True, raw_frame=raw_img, overlay_frame=ov_img) is None
+        assert rec.wins_auto_saved == 1
+
+        # Render HUD for lightweight WIN + [auto-all]
+        hud_w1 = rec.get_hud_status(now=1.8)
+        assert hud_w1["archive_mode"] == "lightweight"
+        assert hud_w1["auto_save_wins"] is True
+        vis_w1 = render_debug_overlay(raw_img, cfg, _pkt(4, GamePhase.RESULT_SKIP, 0), rec_status=hud_w1)
+        assert vis_w1.shape == (1080, 1920, 3)
+
+        # POST_MATCH sync + rollover must NEVER leak keyframes into win_dir_1!
+        rec.on_frame(_pkt(5, GamePhase.RESULT_SKIP, 0), "Cross", raw_img, ov_img, now=2.5)
+        assert rec.state == RecorderState.POST_MATCH
+        assert not (win_dir_1 / "keyframes").exists()
+        assert list(win_dir_1.rglob("*.png")) == []
+
+        # Match 2: WIN arriving AFTER POST_MATCH -> also lightweight with zero keyframes!
+        rec.on_frame(_pkt(6, GamePhase.MULLIGAN, 12), "Square", raw_img, ov_img, now=4.0)
+        assert not (win_dir_1 / "keyframes").exists()  # rollover sync stayed lightweight
+        assert list(win_dir_1.rglob("*.png")) == []
+        rec.on_frame(
+            _pkt(7, GamePhase.TURN_HAND, 12), "Square", raw_img, ov_img, hand_settled=True, now=4.2
+        )
+        rec.on_frame(_pkt(8, GamePhase.RESULT_SKIP, 0), "Square", raw_img, ov_img, now=4.4)
+        rec.on_frame(_pkt(9, GamePhase.RESULT_SKIP, 0), "Square", raw_img, ov_img, now=5.1)
+        assert rec.state == RecorderState.POST_MATCH
+        n_win2 = rec.on_match_result("WIN", result_ready=True, raw_frame=raw_img, overlay_frame=ov_img)
+        assert n_win2 is not None and "lightweight" in n_win2
+        win_dir_2 = rec.saved_dir
+        assert win_dir_2 is not None and not (win_dir_2 / "keyframes").exists()
+        assert list(win_dir_2.rglob("*.png")) == []
+        assert rec.wins_auto_saved == 2
+
+        # Match 3: DRAW -> full archive with turn PNGs + result_draw_*.png
+        rec.on_frame(_pkt(10, GamePhase.MULLIGAN, 12), "WDiamond", raw_img, ov_img, now=7.0)
+        rec.on_frame(
+            _pkt(11, GamePhase.TURN_HAND, 12), "WDiamond", raw_img, ov_img, hand_settled=True, now=7.2
+        )
+        rec.on_frame(_pkt(12, GamePhase.RESULT_SKIP, 0), "WDiamond", raw_img, ov_img, now=7.4)
+        n_draw = rec.on_match_result("DRAW", result_ready=True, raw_frame=raw_img, overlay_frame=ov_img)
+        assert n_draw is not None and "Auto-saved DRAW match" in n_draw
+        draw_dir = rec.saved_dir
+        assert draw_dir is not None and draw_dir.name.endswith("_WDiamond_DRAW")
+        assert rec.draws_auto_saved == 1
+        assert (draw_dir / "keyframes" / "result_draw_raw.png").is_file()
+        assert (draw_dir / "keyframes" / "result_draw_overlay.png").is_file()
+        assert len(list((draw_dir / "keyframes").glob("turn_12_*.png"))) == 2
+        meta_draw = json.loads((draw_dir / "meta.json").read_text(encoding="utf-8"))
+        assert meta_draw["archive_mode"] == "full"
+        assert meta_draw["has_keyframes"] is True
+        assert meta_draw["save_reason"] == "auto_draw"
+        hud_draw = rec.get_hud_status(now=7.6)
+        assert render_debug_overlay(raw_img, cfg, _pkt(12, GamePhase.RESULT_SKIP, 0), rec_status=hud_draw).shape == (1080, 1920, 3)
+
+        # Match 4: Manual save mid-match -> WIN must NOT downgrade from full -> lightweight
+        rec.on_frame(_pkt(13, GamePhase.MULLIGAN, 12), "IShape", raw_img, ov_img, now=9.0)
+        rec.on_frame(
+            _pkt(14, GamePhase.TURN_HAND, 12), "IShape", raw_img, ov_img, hand_settled=True, now=9.2
+        )
+        man_dir = rec.save_current_match()
+        assert man_dir is not None
+        assert rec.archive_mode == "full" and rec.save_reason == "manual"
+        rec.on_frame(_pkt(15, GamePhase.RESULT_SKIP, 0), "IShape", raw_img, ov_img, now=9.4)
+        wins_before = rec.wins_auto_saved
+        n_man = rec.on_match_result("WIN", result_ready=True, raw_frame=raw_img, overlay_frame=ov_img)
+        assert n_man is not None and "(full)" in n_man
+        assert rec.on_match_result("WIN", result_ready=True, raw_frame=raw_img, overlay_frame=ov_img) is None
+        assert rec.wins_auto_saved == wins_before
+        assert rec.archive_mode == "full"
+        assert rec.save_reason == "manual"
+        assert (man_dir / "keyframes" / "result_win_raw.png").is_file()
+        meta_man = json.loads((man_dir / "meta.json").read_text(encoding="utf-8"))
+        assert meta_man["archive_mode"] == "full"
+        assert meta_man["has_keyframes"] is True
+        assert meta_man["save_reason"] == "manual"
+
+        # Match 5: Lightweight WIN auto-save -> manual 's' after result upgrades to full
+        rec.on_frame(_pkt(16, GamePhase.MULLIGAN, 12), "Rectangle", raw_img, ov_img, now=11.0)
+        rec.on_frame(
+            _pkt(17, GamePhase.TURN_HAND, 12), "Rectangle", raw_img, ov_img, hand_settled=True, now=11.2
+        )
+        rec.on_frame(_pkt(18, GamePhase.RESULT_SKIP, 0), "Rectangle", raw_img, ov_img, now=11.4)
+        n_win5 = rec.on_match_result("WIN", result_ready=True, raw_frame=raw_img, overlay_frame=ov_img)
+        assert n_win5 is not None
+        win_dir_5 = rec.saved_dir
+        assert win_dir_5 is not None and not (win_dir_5 / "keyframes").exists()
+        upgraded = rec.save_current_match()
+        assert upgraded == win_dir_5
+        assert rec.archive_mode == "full"
+        assert len(list((win_dir_5 / "keyframes").glob("turn_12_*.png"))) == 2
+        meta_up = json.loads((win_dir_5 / "meta.json").read_text(encoding="utf-8"))
+        assert meta_up["archive_mode"] == "full" and meta_up["has_keyframes"] is True
+    finally:
+        rec.close()
+
+    # After close(), win_dir_1 and win_dir_2 STILL have zero keyframes/ PNGs
+    assert not cache_a.exists()
+    assert not (win_dir_1 / "keyframes").exists()
+    assert list(win_dir_1.rglob("*.png")) == []
+    assert not (win_dir_2 / "keyframes").exists()
+    assert list(win_dir_2.rglob("*.png")) == []
+
+    # Case B: auto_save_losses=False + auto_save_wins=True -> only WIN saved, LOSE and DRAW ignored
+    save_root_b = tmp_path / "matches_wins_only"
+    rec_b = MatchAutoRecorder(
+        save_root=save_root_b,
+        cache_dir=tmp_path / ".cache_wins_only",
+        post_result_sec=0.5,
+        auto_save_losses=False,
+        auto_save_wins=True,
+    )
+    try:
+        rec_b.on_frame(_pkt(1, GamePhase.MULLIGAN, 12), "Cross", raw_img, now=1.0)
+        rec_b.on_frame(_pkt(2, GamePhase.RESULT_SKIP, 0), "Cross", raw_img, now=1.2)
+        assert rec_b.on_match_result("LOSE", result_ready=True, raw_frame=raw_img) is None
+        assert rec_b.saved_dir is None
+
+        rec_b.on_frame(_pkt(3, GamePhase.MULLIGAN, 12), "Cross", raw_img, now=2.0)
+        rec_b.on_frame(_pkt(4, GamePhase.RESULT_SKIP, 0), "Cross", raw_img, now=2.2)
+        assert rec_b.on_match_result("DRAW", result_ready=True, raw_frame=raw_img) is None
+        assert rec_b.saved_dir is None
+
+        rec_b.on_frame(_pkt(5, GamePhase.MULLIGAN, 12), "Cross", raw_img, now=3.0)
+        rec_b.on_frame(_pkt(6, GamePhase.RESULT_SKIP, 0), "Cross", raw_img, now=3.2)
+        assert rec_b.on_match_result("WIN", result_ready=True, raw_frame=raw_img) is not None
+        assert rec_b.saved_dir is not None and not (rec_b.saved_dir / "keyframes").exists()
+    finally:
+        rec_b.close()
+
+    saved_b = list(save_root_b.glob("match_*"))
+    assert len(saved_b) == 1 and saved_b[0].name.endswith("_WIN")
+
+    # Case C: CLI parser flag resolution
+    parser = build_arg_parser()
+    assert resolve_recorder_flags(parser.parse_args([])) == (False, False)
+    assert resolve_recorder_flags(parser.parse_args(["--save-losses"])) == (True, False)
+    assert resolve_recorder_flags(parser.parse_args(["--save-wins"])) == (False, True)
+    assert resolve_recorder_flags(parser.parse_args(["--save-all"])) == (True, True)
 
 
 def test_match_deck_tracker_enemy_sp_and_session_deck_learning() -> None:

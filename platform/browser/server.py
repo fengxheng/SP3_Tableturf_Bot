@@ -419,6 +419,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--source", default=None, help="Initial video source override")
     parser.add_argument("--hid-port", default=None, help="Initial STM32 HID serial port override")
     parser.add_argument("--auto", action="store_true", help="Enable autopilot immediately when started")
+    parser.add_argument(
+        "--save-wins",
+        action="store_true",
+        help="Auto-save won matches in lightweight mode (without keyframes PNGs)",
+    )
+    parser.add_argument(
+        "--save-all",
+        action="store_true",
+        help="Auto-save all matches (LOSE/DRAW full with keyframes, WIN lightweight without PNGs)",
+    )
     parser.add_argument("--settings", default=None, help="Optional path to user_settings.json")
     args = parser.parse_args(argv)
 
@@ -430,6 +440,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         overrides["hid_port"] = args.hid_port
     if args.auto:
         overrides["auto_start_pilot"] = True
+    if args.save_all:
+        overrides["save_losses"] = True
+        overrides["save_wins"] = True
+    elif args.save_wins:
+        overrides["save_wins"] = True
     if overrides:
         runtime.hot_update_runtime(overrides)
 

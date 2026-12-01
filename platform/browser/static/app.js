@@ -103,6 +103,7 @@
     const c = cfg || {};
     return {
       save_losses: !!c.save_losses,
+      save_wins: !!c.save_wins,
       auto_record: !!c.auto_record,
       no_auto_map: !!c.no_auto_map,
       no_save_auto_maps: !!c.no_save_auto_maps,
@@ -446,6 +447,7 @@
     const r = state.runtimeDraft;
     if (!r) return;
     $("advSaveLosses").checked = !!r.save_losses;
+    $("advSaveWins").checked = !!r.save_wins;
     $("advAutoRecord").checked = !!r.auto_record;
     $("advAutoMap").checked = !r.no_auto_map;
     $("advSaveAutoMaps").checked = !r.no_save_auto_maps;
@@ -1038,6 +1040,7 @@
       });
     };
     bindRuntimeCheckbox("advSaveLosses", "save_losses", false);
+    bindRuntimeCheckbox("advSaveWins", "save_wins", false);
     bindRuntimeCheckbox("advAutoRecord", "auto_record", false);
     bindRuntimeCheckbox("advAutoMap", "no_auto_map", true);
     bindRuntimeCheckbox("advSaveAutoMaps", "no_save_auto_maps", true);
@@ -1064,6 +1067,7 @@
       applyHotRuntimePatch(
         {
           save_losses: $("advSaveLosses").checked,
+          save_wins: $("advSaveWins").checked,
           auto_record: $("advAutoRecord").checked,
           no_auto_map: !$("advAutoMap").checked,
           no_save_auto_maps: !$("advSaveAutoMaps").checked,

@@ -218,6 +218,7 @@ def test_web_config_load_bootstrap_save_and_validation(tmp_path: Path) -> None:
     cfg = WebRuntimeConfig.load(settings_path, map_decks_path=decks_path)
     assert cfg.deck == 3
     assert cfg.map_decks == {"SmallSquare": 7}
+    assert cfg.save_wins is False
 
     cfg2 = cfg.with_patch(
         {
@@ -227,6 +228,7 @@ def test_web_config_load_bootstrap_save_and_validation(tmp_path: Path) -> None:
             "max_battles": 12,
             "count_mode": "wins",
             "loop_npcs": True,
+            "save_wins": True,
         }
     )
     cfg2.save(settings_path)
@@ -234,6 +236,7 @@ def test_web_config_load_bootstrap_save_and_validation(tmp_path: Path) -> None:
     assert reloaded.npc_mode == "auto-switch"
     assert reloaded.max_battles == 12
     assert reloaded.loop_npcs is True
+    assert reloaded.save_wins is True
 
     npc_lib = NpcTemplateLibrary.load(_PC_DIR / "configs" / "npc_templates.json")
     scfg = reloaded.validate_and_build_session_config(npc_library=npc_lib)
@@ -455,29 +458,54 @@ def test_web_runtime_hot_toggle_recorder_and_auto_map(tmp_path: Path) -> None:
     srv_thread.start()
 
     try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+        conn.request("GET", "/")
+        r_idx = conn.getresponse()
+        html = r_idx.read().decode("utf-8")
+        conn.close()
+        assert r_idx.status == 200
+        assert "advSaveWins" in html
+
         st_start, start_res = _http_json(port, "POST", "/api/runtime/start", {"source": str(sample_png)})
         assert st_start == 200 and start_res["state"]["status"] == "RUNNING"
         assert start_res["state"]["recorder"] is None
         assert start_res["state"]["config"]["no_auto_map"] is True
+        assert start_res["state"]["config"]["save_wins"] is False
 
-        # Enable save_losses while running -> creates MatchAutoRecorder dynamically
+        # Enable save_wins while running (auto_record=False, save_losses=False) -> creates MatchAutoRecorder dynamically
+        st_win, res_win = _http_json(port, "POST", "/api/config/runtime", {"save_wins": True})
+        assert st_win == 200 and res_win["hot_applied"] is True
+        assert res_win["state"]["config"]["save_wins"] is True
+        assert res_win["state"]["recorder"] is not None
+        assert res_win["state"]["recorder"]["auto_save_wins"] is True
+        assert res_win["state"]["recorder"]["auto_save_losses"] is False
+
+        # Enable save_losses alongside save_wins -> both active
         st1, res1 = _http_json(port, "POST", "/api/config/runtime", {"save_losses": True})
         assert st1 == 200 and res1["hot_applied"] is True
         assert res1["state"]["config"]["save_losses"] is True
         assert res1["state"]["recorder"] is not None
         assert res1["state"]["recorder"]["auto_save_losses"] is True
+        assert res1["state"]["recorder"]["auto_save_wins"] is True
 
-        # Disable save_losses but keep auto_record enabled -> recorder remains active
+        # Disable save_losses and save_wins, keep auto_record enabled -> recorder remains active
         st2, res2 = _http_json(
-            port, "POST", "/api/config/runtime", {"save_losses": False, "auto_record": True}
+            port,
+            "POST",
+            "/api/config/runtime",
+            {"save_losses": False, "save_wins": False, "auto_record": True},
         )
         assert st2 == 200 and res2["hot_applied"] is True
         assert res2["state"]["recorder"] is not None
         assert res2["state"]["recorder"]["auto_save_losses"] is False
+        assert res2["state"]["recorder"]["auto_save_wins"] is False
 
-        # Disable both -> recorder closes cleanly
+        # Disable all three -> recorder closes cleanly
         st3, res3 = _http_json(
-            port, "POST", "/api/config/runtime", {"save_losses": False, "auto_record": False}
+            port,
+            "POST",
+            "/api/config/runtime",
+            {"save_losses": False, "save_wins": False, "auto_record": False},
         )
         assert st3 == 200 and res3["hot_applied"] is True
         assert res3["state"]["recorder"] is None

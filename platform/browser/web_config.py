@@ -87,6 +87,7 @@ class WebRuntimeConfig:
     debug_overlay: bool = True
     auto_record: bool = True
     save_losses: bool = True
+    save_wins: bool = False
     enable_stats: bool = True
 
     # Hot-Modifiable Session
@@ -132,6 +133,7 @@ class WebRuntimeConfig:
         self.debug_overlay = _coerce_bool(self.debug_overlay, True)
         self.auto_record = _coerce_bool(self.auto_record, True)
         self.save_losses = _coerce_bool(self.save_losses, True)
+        self.save_wins = _coerce_bool(self.save_wins, False)
         self.enable_stats = _coerce_bool(self.enable_stats, True)
 
         raw_mode = str(self.npc_mode or "rematch").strip().lower()
@@ -214,6 +216,7 @@ class WebRuntimeConfig:
             "debug_overlay": bool(self.debug_overlay),
             "auto_record": bool(self.auto_record),
             "save_losses": bool(self.save_losses),
+            "save_wins": bool(self.save_wins),
             "enable_stats": bool(self.enable_stats),
             "npc_mode": self.npc_mode,
             "npc": self.npc,
@@ -259,6 +262,7 @@ class WebRuntimeConfig:
             debug_overlay=data["debug_overlay"],
             auto_record=data["auto_record"],
             save_losses=data["save_losses"],
+            save_wins=data["save_wins"],
             enable_stats=data["enable_stats"],
             npc_mode=data["npc_mode"],
             npc=data["npc"],

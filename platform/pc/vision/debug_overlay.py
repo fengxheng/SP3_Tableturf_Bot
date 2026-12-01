@@ -424,15 +424,32 @@ def render_debug_overlay(
         r_state = str(rec_status.get("state", "STANDBY"))
         r_saved = bool(rec_status.get("saved", False))
         r_reason = str(rec_status.get("save_reason", ""))
+        r_mode = str(rec_status.get("archive_mode", ""))
         r_auto_loss = bool(rec_status.get("auto_save_losses", False))
+        r_auto_win = bool(rec_status.get("auto_save_wins", False))
         dur_s = int(float(rec_status.get("duration_sec", 0.0)))
         mm, ss = divmod(dur_s, 60)
-        tag_hint = "[auto-loss]" if r_auto_loss else "[s=save]"
+        if r_auto_loss and r_auto_win:
+            tag_hint = "[auto-all]"
+        elif r_auto_loss:
+            tag_hint = "[auto-L/D]"
+        elif r_auto_win:
+            tag_hint = "[auto-win]"
+        else:
+            tag_hint = "[s=save]"
         if r_saved:
             pill_bg = (25, 110, 40)
             dot_col = (80, 255, 120)
             if r_reason == "auto_loss":
                 pill_txt = f"LOSS SAVED {mm:02d}:{ss:02d}"
+            elif r_reason == "auto_draw":
+                pill_txt = f"DRAW SAVED {mm:02d}:{ss:02d}"
+            elif r_reason == "auto_win":
+                pill_txt = (
+                    f"WIN LITE {mm:02d}:{ss:02d}"
+                    if r_mode == "lightweight"
+                    else f"WIN SAVED {mm:02d}:{ss:02d}"
+                )
             else:
                 pill_txt = f"MATCH SAVED {mm:02d}:{ss:02d} [s=upd]"
         elif r_state == "RECORDING":
@@ -446,7 +463,7 @@ def render_debug_overlay(
         else:
             pill_bg = (45, 45, 50)
             dot_col = (140, 140, 140)
-            pill_txt = f"STANDBY {tag_hint}" if r_auto_loss else "REC STANDBY [s=save]"
+            pill_txt = f"STANDBY {tag_hint}" if (r_auto_loss or r_auto_win) else "REC STANDBY [s=save]"
 
         px0, py0, px1, py1 = vis.shape[1] - 320, 4, vis.shape[1] - 10, 36
         cv2.rectangle(vis, (px0, py0), (px1, py1), pill_bg, -1)

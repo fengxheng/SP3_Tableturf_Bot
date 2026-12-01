@@ -475,7 +475,15 @@ def build_session_config(
     )
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def resolve_recorder_flags(args: argparse.Namespace) -> Tuple[bool, bool]:
+    """Resolve CLI recorder flags into (auto_save_losses_and_draws, auto_save_wins_lightweight)."""
+    save_all = bool(getattr(args, "save_all", False))
+    auto_save_losses = bool(getattr(args, "save_losses", False) or save_all)
+    auto_save_wins = bool(getattr(args, "save_wins", False) or save_all)
+    return auto_save_losses, auto_save_wins
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Tableturf PC Vision Extractor (V2-02)")
     parser.add_argument(
         "--source",
@@ -511,12 +519,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--match-dir",
         default="",
-        help="Directory to save matches when pressing 's' or via --save-losses (default: debug_output/matches)",
+        help="Directory to save matches when pressing 's' or via --save-losses/--save-wins/--save-all (default: debug_output/matches)",
     )
     parser.add_argument(
         "--save-losses",
         action="store_true",
-        help="Automatically save lost matches (packets.bin, events.log, keyframes, meta.json) to --match-dir for training/replay",
+        help="Automatically save lost and drawn matches in full mode (packets.bin, events.log, keyframes, meta.json) to --match-dir",
+    )
+    parser.add_argument(
+        "--save-wins",
+        action="store_true",
+        help="Automatically save won matches in lightweight mode (packets.bin, events.log, meta.json; skips keyframes PNGs) to --match-dir",
+    )
+    parser.add_argument(
+        "--save-all",
+        action="store_true",
+        help="Automatically save all matches (LOSE/DRAW full with keyframes, WIN lightweight without keyframes PNGs)",
     )
     parser.add_argument(
         "--debug",
@@ -640,7 +658,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Path to npc_templates.json for NPC name recognition (default: platform/pc/configs/npc_templates.json)",
     )
     parser.add_argument("--fps-limit", type=float, default=30.0, help="Max processing rate in Hz")
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_arg_parser()
     args = parser.parse_args(argv)
+    auto_save_losses, auto_save_wins = resolve_recorder_flags(args)
 
     if args.list_devices:
         devs = list_capture_devices()
@@ -916,9 +940,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             cv2.resizeWindow(win_name, 1280, 720)
 
         match_recorder: Optional[MatchAutoRecorder] = None
-        if (not args.no_auto_record) or args.save_losses:
-            if args.no_auto_record and args.save_losses:
-                print("[REC] Note: --save-losses overrides --no-auto-record to cache match data")
+        if (not args.no_auto_record) or auto_save_losses or auto_save_wins:
+            if args.no_auto_record and (auto_save_losses or auto_save_wins):
+                print("[REC] Note: --save-losses/--save-wins/--save-all overrides --no-auto-record to cache match data")
             match_save_root = (
                 Path(args.match_dir)
                 if args.match_dir
@@ -926,12 +950,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
             match_recorder = MatchAutoRecorder(
                 save_root=match_save_root,
-                auto_save_losses=bool(args.save_losses),
+                auto_save_losses=auto_save_losses,
+                auto_save_wins=auto_save_wins,
             )
-            auto_loss_txt = " | auto-save LOSSES: ON" if args.save_losses else ""
+            mode_parts = []
+            if auto_save_losses:
+                mode_parts.append("LOSE/DRAW:full")
+            if auto_save_wins:
+                mode_parts.append("WIN:lightweight")
+            auto_txt = f" | auto-save: {', '.join(mode_parts)}" if mode_parts else ""
             print(
                 f"[REC] Per-match data auto-cache READY (press [s] to save -> {match_save_root}"
-                f"{auto_loss_txt}; unsaved cache auto-clears on next match)"
+                f"{auto_txt}; unsaved cache auto-clears on next match)"
             )
 
         stats_root = (
@@ -1372,12 +1402,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                         res_npc = _resolve_result_npc()
                         if not res_npc and winrate_tracker is not None:
                             res_npc = winrate_tracker.last_recorded_npc_name
+                        res_deck_slot = last_active_deck_slot or deck_config.default_deck
+                        res_deck_name = (
+                            deck_config.get_deck_name(res_deck_slot) if res_deck_slot > 0 else ""
+                        )
                         res_notice = match_recorder.on_match_result(
                             menu_res.match_outcome.name,
                             result_ready=True,
                             raw_frame=frame,
                             overlay_frame=vis,
                             npc_name=res_npc,
+                            deck_slot=res_deck_slot,
+                            deck_name=res_deck_name,
                         )
                         if res_notice:
                             print(res_notice)
