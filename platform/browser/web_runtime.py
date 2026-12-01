@@ -944,6 +944,13 @@ class TableturfWebRuntime:
                     if extractor.map_detector is not None
                     else None
                 )
+                if session_automator is not None and extractor.map_detector is not None:
+                    extractor.set_expected_map(
+                        self.stage_catalog.find_map_config(
+                            session_automator.active_deck_map_code,
+                            extractor.map_detector.candidates,
+                        )
+                    )
                 res = extractor.process_frame(
                     frame,
                     target_slot=track_slot,
@@ -1337,6 +1344,7 @@ class TableturfWebRuntime:
                             npc_name=res_npc,
                             deck_slot=res_deck_slot,
                             deck_name=res_deck_name,
+                            extra=ctx["extractor"].deck_tracker.belief_log_summary(),
                         )
                         if res_notice:
                             self._append_log("REC", "info", res_notice)

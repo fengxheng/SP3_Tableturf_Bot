@@ -1737,6 +1737,41 @@ def test_map_auto_detector_discovery_debounce_and_extractor_switch() -> None:
     assert int(r5.packet.board[20, 8]) == int(BoardCell.MY_SPECIAL)
 
 
+def test_mulligan_aligns_map_to_expected_stage() -> None:
+    """The MULLIGAN dialog hides the board, so the stage known from menus must be applied before the redraw decision."""
+    from vision.stage_catalog import get_default_stage_catalog
+
+    configs_dir = Path(__file__).resolve().parent.parent / "platform" / "pc" / "configs"
+    ms_cfg = MapConfig.load(configs_dir / "map_config_main_street.json")
+    tp_cfg = MapConfig.load(configs_dir / "map_config_thunder_point.json")
+
+    cat = get_default_stage_catalog()
+    assert cat.find_map_config("Zigzag", [ms_cfg, tp_cfg]) is tp_cfg
+    assert cat.find_map_config("Rectangle", [ms_cfg, tp_cfg]) is ms_cfg
+    assert cat.find_map_config("Square", [ms_cfg, tp_cfg]) is None
+    assert cat.find_map_config("", [ms_cfg, tp_cfg]) is None
+
+    ext = VisionExtractor(ms_cfg, map_candidates=[ms_cfg, tp_cfg])
+    ext.set_expected_map(tp_cfg)
+    blank = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+    r_hand = ext.process_frame(blank, phase_override=GamePhase.TURN_HAND)
+    assert not r_hand.map_switched and ext.config.map_name == "main_street"
+
+    r1 = ext.process_frame(blank, phase_override=GamePhase.MULLIGAN)
+    assert r1.map_switched and ext.config.map_name == "thunder_point"
+    tp_playable = int(np.count_nonzero(~tp_cfg.wall_mask_array().astype(bool)))
+    assert int(np.count_nonzero(r1.packet.board != int(BoardCell.WALL))) == tp_playable
+
+    r2 = ext.process_frame(blank, phase_override=GamePhase.MULLIGAN)
+    assert not r2.map_switched
+
+    ext.set_expected_map(None)
+    ext.switch_map(ms_cfg)
+    r3 = ext.process_frame(blank, phase_override=GamePhase.MULLIGAN)
+    assert not r3.map_switched and ext.config.map_name == "main_street"
+
+
 def test_unseen_map_online_extraction_and_auto_export(tmp_path: Path) -> None:
     """Verify an unseen hollow-square map (18x18, 44px pitch, 4x4 inner hole) is auto-extracted & exported."""
     configs_dir = Path(__file__).resolve().parent.parent / "platform" / "pc" / "configs"
@@ -2084,6 +2119,7 @@ def test_match_auto_recorder_lightweight_wins_and_draw_full_policy(tmp_path: Pat
             overlay_frame=ov_img,
             deck_slot=6,
             deck_name="Cross",
+            extra="enemy_mode=1 enemy_crossed=7",
         )
         assert n_win is not None and "Auto-saved WIN match (lightweight)" in n_win
         win_dir_1 = rec.saved_dir
@@ -2109,6 +2145,7 @@ def test_match_auto_recorder_lightweight_wins_and_draw_full_policy(tmp_path: Pat
         assert meta_w1["deck_name"] == "Cross"
         ev_w1 = (win_dir_1 / "events.log").read_text(encoding="utf-8")
         assert "AUTO_SAVED_WIN_LITE" in ev_w1
+        assert "MATCH_RESULT outcome=WIN" in ev_w1 and "enemy_mode=1 enemy_crossed=7" in ev_w1
 
         # Repeated RESULT_SCORE frames deduplicate cleanly
         assert rec.on_match_result("WIN", result_ready=True, raw_frame=raw_img, overlay_frame=ov_img) is None

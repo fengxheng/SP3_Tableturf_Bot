@@ -14,7 +14,7 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -104,6 +104,7 @@ class StageCatalog:
 
         self._stage_by_exact: Dict[str, StageInfo] = {}
         self._stage_by_norm: Dict[str, StageInfo] = {}
+        self._cfg_stage_cache: Dict[str, str] = {}
         self._stage_d4: Dict[str, Tuple[Tuple[np.ndarray, np.ndarray, np.ndarray], ...]] = {}
         for st in self._stages:
             for key in (st.code_name, st.name_zh, st.name_en):
@@ -273,6 +274,22 @@ class StageCatalog:
         except Exception:
             pass
         return self.resolve_stage_name(cfg.map_name)
+
+    def find_map_config(
+        self, stage_code: str, configs: Sequence[MapConfig]
+    ) -> Optional[MapConfig]:
+        """Return the first MapConfig in configs whose identified stage equals stage_code."""
+        target = self.resolve_stage_name(stage_code) if stage_code.strip() else None
+        if target is None:
+            return None
+        for cfg in configs:
+            key = cfg.map_name
+            if key not in self._cfg_stage_cache:
+                st = self.identify_map_config(cfg)
+                self._cfg_stage_cache[key] = st.code_name if st is not None else ""
+            if self._cfg_stage_cache[key] == target.code_name:
+                return cfg
+        return None
 
     def normalize_npc_name(self, npc_name: str) -> str:
         """Trim whitespace and normalize known NPC template aliases."""

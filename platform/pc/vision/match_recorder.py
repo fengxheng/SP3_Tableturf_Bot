@@ -452,6 +452,7 @@ class MatchAutoRecorder:
         npc_name: str = "",
         deck_slot: int = 0,
         deck_name: str = "",
+        extra: str = "",
     ) -> Optional[str]:
         """Record final match outcome on RESULT_SCORE and auto-save per configured outcome policy.
 
@@ -478,6 +479,8 @@ class MatchAutoRecorder:
             ctx = f" npc={self.npc_name} lv={self.npc_level}" if self.npc_name or self.npc_level else ""
             if self.deck_slot > 0:
                 ctx += f" deck={self.deck_slot}"
+            if extra.strip():
+                ctx += f" {extra.strip()}"
             self.log_event(f"MATCH_RESULT outcome={norm}{ctx}")
             will_auto_save_lightweight_win = (
                 norm == "WIN" and self.auto_save_wins and self.saved_dir is None

@@ -165,6 +165,11 @@ class VisionExtractor:
         )
         self._seq_num: int = 0
         self._selected_card_slot: Optional[int] = None
+        self._expected_map: Optional[MapConfig] = None
+
+    def set_expected_map(self, cfg: Optional[MapConfig]) -> None:
+        """Stage known before battle (DECK_SELECT minimap / Dojo NPC); applied on MULLIGAN frames."""
+        self._expected_map = cfg
 
     def switch_map(self, new_config: MapConfig) -> None:
         """Hot-switch active board geometry & wall_mask to new_config without disrupting UI tracking."""
@@ -240,8 +245,18 @@ class VisionExtractor:
             and (hand_res.special_active == 1)
         )
 
-        # 2b. Automatic map recognition on clean un-dimmed TURN_HAND frames
+        # 2a. The MULLIGAN dialog hides the board, so auto-detection cannot run before the
+        # redraw decision; align to the stage already known from the menus instead.
         map_switched = False
+        if (
+            phase == GamePhase.MULLIGAN
+            and self._expected_map is not None
+            and self._expected_map.map_name != self.config.map_name
+        ):
+            self.switch_map(self._expected_map)
+            map_switched = True
+
+        # 2b. Automatic map recognition on clean un-dimmed TURN_HAND frames
         if self.map_detector is not None and allow_clean_latch:
             detected_cfg = self.map_detector.update(frame_bgr, self.config.map_name)
             if detected_cfg is not None:
@@ -1050,6 +1065,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                             track_slot = int(adec.card_slot)
                             track_rot = int(adec.rotation)
 
+                if session_automator is not None and extractor.map_detector is not None:
+                    extractor.set_expected_map(
+                        stage_catalog.find_map_config(
+                            session_automator.active_deck_map_code,
+                            extractor.map_detector.candidates,
+                        )
+                    )
+
                 res = extractor.process_frame(
                     frame,
                     target_slot=track_slot,
@@ -1451,6 +1474,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                             npc_name=res_npc,
                             deck_slot=res_deck_slot,
                             deck_name=res_deck_name,
+                            extra=extractor.deck_tracker.belief_log_summary(),
                         )
                         if res_notice:
                             print(res_notice)

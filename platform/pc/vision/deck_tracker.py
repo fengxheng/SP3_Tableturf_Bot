@@ -427,6 +427,15 @@ class MatchDeckTracker:
     def enemy_npc_idx(self) -> int:
         return int(self._enemy_npc_idx)
 
+    def belief_log_summary(self) -> str:
+        """One-line belief snapshot for events.log (the final T1 enemy card is never diffed)."""
+        own = len(self._own_rom_deck) if self._own_rom_deck is not None else 0
+        crossed = bin(self._enemy_played_mask & 0x7FFF).count("1")
+        return (
+            f"enemy_mode={self._enemy_mode} npc_idx={self._enemy_npc_idx} "
+            f"enemy_crossed={crossed} enemy_obs_turns={self._obs_turns} own_rom={own}/15"
+        )
+
     def _active_enemy_rom_deck(self) -> Optional[Tuple[int, ...]]:
         tables = _load_rom_catalog_tables()
         if self._enemy_mode == int(AIEnemyMode.MIRROR):

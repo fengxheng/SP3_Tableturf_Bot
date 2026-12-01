@@ -408,6 +408,11 @@ class SessionAutomator:
         return tgt.name if tgt is not None else ""
 
     @property
+    def active_deck_map_code(self) -> str:
+        """Stage code resolved on the last DECK_SELECT (minimap > Dojo NPC > last battle map)."""
+        return self._active_deck_map_code
+
+    @property
     def current_npc_target(self) -> Optional[NpcTarget]:
         if self._npc_targets and 0 <= self._npc_target_idx < len(self._npc_targets):
             return self._npc_targets[self._npc_target_idx]

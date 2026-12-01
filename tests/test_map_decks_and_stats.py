@@ -1364,6 +1364,8 @@ def test_v33_rom_lookup_noise_guard_elimination_and_passerby_profiling() -> None
     b2[2, 2] = int(BoardCell.WALL)
     tracker_npc.update(board=b2, hand=hand_real, phase=GamePhase.TURN_HAND, turn_left=10)
     assert tracker_npc.enemy_played_mask == (1 << sp_slot)  # other_slot NOT eliminated!
+    summary = tracker_npc.belief_log_summary()
+    assert "enemy_mode=1" in summary and "enemy_crossed=1" in summary
 
     # 4. Online Passerby obs_* profiling (12-cell no-SP weapon + micro 3-cell + SP attack)
     p_trk = MatchDeckTracker(turn_debounce_frames=1)

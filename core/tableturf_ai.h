@@ -41,7 +41,11 @@ TT_API int32_t Tableturf_AI_ComputeTopMoves(
     int32_t                       max_moves
 );
 
-/** V3.3 Context-Aware Extensions (ctx == NULL falls back to safe default context). */
+/**
+ * V3.3 Context-Aware Extensions. ctx == NULL (and feature_flags == 0) resolve to
+ * UNKNOWN_PASSERBY + TT_FEAT_PHASE1_DEFAULT, i.e. V3.3 behavior, not V3.2; use the
+ * frozen V3.2 DLL for V3.2 baselines.
+ */
 TT_API size_t Tableturf_AI_MatchContextSize(void);
 TT_API void   Tableturf_AI_InitMatchContext(AI_MatchContext_t *ctx);
 TT_API const TT_RomCard_t *Tableturf_AI_GetRomCard(uint16_t card_idx);
