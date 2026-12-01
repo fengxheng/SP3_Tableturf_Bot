@@ -1236,3 +1236,161 @@ def test_stage_catalog_30_npcs_queries_and_dojo_banner_recognition() -> None:
         res_lvl = md.detect_once(lvl_f)
         assert res_lvl.screen == MenuScreen.NPC_LEVEL_SELECT
         assert res_lvl.npc_name == npc_name, f"NPC_LEVEL_SELECT failed for {npc_name}: {res_lvl}"
+
+
+def test_v33_deck_config_optional_deck_cards_and_backward_compat(tmp_path: Path) -> None:
+    from web_config import WebRuntimeConfig
+
+    cat = get_default_stage_catalog()
+    plain = DeckMapConfig(default_deck=2, map_decks={"SmallSquare": 3}, deck_names={2: "主卡组"})
+    assert plain.get_deck_card_numbers(2) is None
+    plain_path = tmp_path / "plain_decks.json"
+    plain.save(plain_path)
+    raw_plain = json.loads(plain_path.read_text(encoding="utf-8"))
+    assert "deck_cards" not in raw_plain
+
+    cards15 = list(range(1, 16))
+    rich = DeckMapConfig(
+        default_deck=1,
+        map_decks={"SmallSquare": 2},
+        deck_names={1: "Starter"},
+        deck_cards={1: cards15},
+    )
+    assert rich.get_deck_card_numbers(1) == cards15
+    assert rich.get_deck_card_numbers(2) is None
+    rich_path = tmp_path / "rich_decks.json"
+    rich.save(rich_path)
+    reloaded = DeckMapConfig.load(rich_path, catalog=cat)
+    assert reloaded.get_deck_card_numbers(1) == cards15
+    merged = reloaded.merged_with(default_deck_override=2, catalog=cat)
+    assert merged.get_deck_card_numbers(1) == cards15
+
+    # Invalid card IDs / duplicates / length rejected
+    with pytest.raises(ValueError):
+        DeckMapConfig(deck_cards={1: list(range(1, 15))})
+    with pytest.raises(ValueError):
+        DeckMapConfig(deck_cards={1: [1] * 15})
+    with pytest.raises(ValueError):
+        DeckMapConfig(deck_cards={1: list(range(253, 268))})  # 267 out of range
+
+    # WebRuntimeConfig round-trip preserves deck_cards
+    wcfg = WebRuntimeConfig.from_dict({"deck": 1, "deck_cards": {"1": cards15}}, catalog=cat)
+    assert wcfg.to_dict()["deck_cards"]["1"] == cards15
+    assert wcfg.to_deck_map_config().get_deck_card_numbers(1) == cards15
+
+
+def test_v33_rom_lookup_noise_guard_elimination_and_passerby_profiling() -> None:
+    from protocol import BoardCell, CardCell, GamePhase, HandCardInfo
+    from py_bridge import AIEnemyMode, TT_ROM_MIRROR_NPC_IDX, TT_ROM_NPC_UNKNOWN
+    from tableturf_db import card_to_hand_info, load_official_db
+    from vision.deck_tracker import (
+        MatchDeckTracker,
+        _load_rom_catalog_tables,
+        lookup_rom_card_index,
+        resolve_live_enemy_identity,
+    )
+
+    db = load_official_db()
+    all_cards = sorted(db["cards"], key=lambda c: int(c["number"]))
+    assert len(all_cards) == 266
+
+    # 1. All 266 cards uniquely reverse-lookup + pattern-only fallback works when sp_cost OCR corrupted
+    seen_indices = set()
+    for c in all_cards:
+        info = card_to_hand_info(c)
+        idx = lookup_rom_card_index(info)
+        assert idx == int(c["number"]) - 1
+        seen_indices.add(idx)
+    assert len(seen_indices) == 266
+
+    noisy_sp_card = card_to_hand_info(all_cards[10])
+    noisy_sp_card.sp_cost = 6 if noisy_sp_card.sp_cost != 6 else 1
+    assert lookup_rom_card_index(noisy_sp_card) == 10
+
+    corrupt_card = HandCardInfo(valid=1, sp_cost=2, cell_count=3)
+    corrupt_card.grid[0, 0] = int(CardCell.NORMAL)
+    assert lookup_rom_card_index(corrupt_card) is None
+
+    # 2. Noise guard: unrecognized OCR card shape never wipes known ROM roster
+    npc0_nums = [int(x) for x in db["preset_decks"][db["npcs"][0]["lv3_deck"]]]
+    tracker = MatchDeckTracker(known_deck_numbers=npc0_nums, turn_debounce_frames=1)
+    board = np.full((26, 26), int(BoardCell.EMPTY), dtype=np.uint8)
+    hand_real = [card_to_hand_info(all_cards[n - 1]) for n in npc0_nums[:4]]
+    tracker.update(board=board, hand=hand_real, phase=GamePhase.MULLIGAN, turn_left=12)
+    tracker.update(board=board, hand=hand_real, phase=GamePhase.TURN_HAND, turn_left=12)
+    assert tracker.learned_deck_size == 15
+    tracker.update(
+        board=board,
+        hand=[corrupt_card, hand_real[1], hand_real[2], hand_real[3]],
+        phase=GamePhase.TURN_HAND,
+        turn_left=11,
+    )
+    assert tracker.learned_deck_size == 15
+    assert tracker.build_match_context().own_deck.valid
+
+    # 3. Conservative match_count==1 elimination & exact SP deduction vs clash guard
+    tables = _load_rom_catalog_tables()
+    npc0_deck = tables.npc_decks[0]
+    tracker_npc = MatchDeckTracker(known_deck_numbers=npc0_nums, turn_debounce_frames=1)
+    tracker_npc.set_enemy_identity(AIEnemyMode.OFFICIAL_NPC, 0)
+    b0 = np.full((26, 26), int(BoardCell.EMPTY), dtype=np.uint8)
+    b0[15, 10] = int(BoardCell.MY_NORMAL)
+    tracker_npc.update(board=b0, hand=hand_real, phase=GamePhase.MULLIGAN, turn_left=12)
+    tracker_npc.update(board=b0, hand=hand_real, phase=GamePhase.TURN_HAND, turn_left=12)
+
+    # Place card at npc0_deck[3] rotated cleanly on board (with SP attack if it has SP > 0, else pick an SP card)
+    sp_slot = next(s for s, idx in enumerate(npc0_deck) if tables.cards[idx].sp_cost > 0 and tables.cards[idx].sp_cost <= 3)
+    target_card = card_to_hand_info(all_cards[npc0_deck[sp_slot]])
+    b1 = b0.copy()
+    pts = np.argwhere(target_card.grid != int(CardCell.EMPTY))
+    for pr, pc in pts:
+        v = int(target_card.grid[int(pr), int(pc)])
+        b1[4 + int(pr), 4 + int(pc)] = int(
+            BoardCell.ENEMY_SPECIAL if v == int(CardCell.SPECIAL) else BoardCell.ENEMY_NORMAL
+        )
+    tracker_npc.update(board=b1, hand=hand_real, phase=GamePhase.TURN_HAND, turn_left=11)
+    assert tracker_npc.enemy_played_mask == (1 << sp_slot)
+
+    # Simultaneous WALL clash guard: new WALL prevents elimination
+    b2 = b1.copy()
+    other_slot = (sp_slot + 1) % 15
+    other_card = card_to_hand_info(all_cards[npc0_deck[other_slot]])
+    pts2 = np.argwhere(other_card.grid != int(CardCell.EMPTY))
+    for pr, pc in pts2:
+        v = int(other_card.grid[int(pr), int(pc)])
+        b2[16 + int(pr), 16 + int(pc)] = int(
+            BoardCell.ENEMY_SPECIAL if v == int(CardCell.SPECIAL) else BoardCell.ENEMY_NORMAL
+        )
+    b2[2, 2] = int(BoardCell.WALL)
+    tracker_npc.update(board=b2, hand=hand_real, phase=GamePhase.TURN_HAND, turn_left=10)
+    assert tracker_npc.enemy_played_mask == (1 << sp_slot)  # other_slot NOT eliminated!
+
+    # 4. Online Passerby obs_* profiling (12-cell no-SP weapon + micro 3-cell + SP attack)
+    p_trk = MatchDeckTracker(turn_debounce_frames=1)
+    pb0 = np.full((26, 26), int(BoardCell.EMPTY), dtype=np.uint8)
+    pb0[10, 10] = int(BoardCell.MY_NORMAL)
+    p_trk.update(board=pb0, hand=hand_real, phase=GamePhase.MULLIGAN, turn_left=12)
+    p_trk.update(board=pb0, hand=hand_real, phase=GamePhase.TURN_HAND, turn_left=12)
+    # Turn 11: 12c no-SP card (#73 is 12c/3sp no-SP)
+    pb1 = pb0.copy()
+    nosp12 = next(c for c in all_cards if int(c["cell_count"]) == 12 and "S" not in "".join(c["pattern"]))
+    h_nosp12 = card_to_hand_info(nosp12)
+    for pr, pc in np.argwhere(h_nosp12.grid != int(CardCell.EMPTY)):
+        pb1[2 + int(pr), 2 + int(pc)] = int(BoardCell.ENEMY_NORMAL)
+    p_trk.update(board=pb1, hand=hand_real, phase=GamePhase.TURN_HAND, turn_left=11)
+    ctx_p = p_trk.build_match_context()
+    assert ctx_p.enemy_belief.obs_turns == 1
+    assert ctx_p.enemy_belief.obs_heavy_12c_cnt == 1
+    assert ctx_p.enemy_belief.obs_nosp_3sp_cnt == 1
+    assert ctx_p.enemy_belief.obs_avg_cells_x10 == 120
+
+    # 5. resolve_live_enemy_identity mappings
+    cat = get_default_stage_catalog()
+    m1, i1, _ = resolve_live_enemy_identity("竹英雄", catalog=cat)
+    assert m1 == AIEnemyMode.OFFICIAL_NPC and i1 != TT_ROM_NPC_UNKNOWN
+    m_mir, i_mir, _ = resolve_live_enemy_identity("模仿水母", catalog=cat)
+    assert m_mir == AIEnemyMode.MIRROR and i_mir == TT_ROM_MIRROR_NPC_IDX
+    m_unk, i_unk, _ = resolve_live_enemy_identity("路人玩家XYZ", catalog=cat)
+    assert m_unk == AIEnemyMode.UNKNOWN_PASSERBY and i_unk == TT_ROM_NPC_UNKNOWN
+    m_ov, i_ov, _ = resolve_live_enemy_identity("竹荚雄", enemy_mode_override="passerby", catalog=cat)
+    assert m_ov == AIEnemyMode.UNKNOWN_PASSERBY and i_ov == TT_ROM_NPC_UNKNOWN

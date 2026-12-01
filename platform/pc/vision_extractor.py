@@ -40,7 +40,7 @@ from vision.deck_config import (
     format_deck_label,
     parse_map_decks_spec,
 )
-from vision.deck_tracker import MatchDeckTracker
+from vision.deck_tracker import MatchDeckTracker, sync_tracker_match_context
 from vision.hand_detector import HandDetectionResult, HandDetector
 from vision.map_detector import MapAutoDetector, discover_map_configs
 from vision.match_recorder import MatchAutoRecorder
@@ -657,6 +657,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="",
         help="Path to npc_templates.json for NPC name recognition (default: platform/pc/configs/npc_templates.json)",
     )
+    parser.add_argument(
+        "--enemy-mode",
+        choices=("auto", "passerby"),
+        default="auto",
+        help="Opponent AI belief mode: 'auto' (resolve NPC / Mirror from menu/CLI) or 'passerby' (blind passerby assumption)",
+    )
     parser.add_argument("--fps-limit", type=float, default=30.0, help="Max processing rate in Hz")
     return parser
 
@@ -810,15 +816,32 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"settle={fsm_timing.settle_wait_ms}ms prv_to={fsm_timing.preview_timeout_ms}ms)"
         )
 
+    def _sync_tracker_context(npc_hint: str = "", active_slot: int = 0) -> None:
+        eff_slot = int(active_slot or deck_config.default_deck or 0)
+        cards = deck_config.get_deck_card_numbers(eff_slot)
+        sa_npc = session_automator.active_npc_name if session_automator is not None else ""
+        wr_npc = winrate_tracker.last_recorded_npc_name if winrate_tracker is not None else ""
+        eff_npc = npc_hint or sa_npc or wr_npc or args.npc
+        sync_tracker_match_context(
+            extractor.deck_tracker,
+            deck_cards=cards,
+            npc_name=eff_npc,
+            enemy_mode_override=args.enemy_mode,
+            catalog=stage_catalog,
+        )
+
+    _sync_tracker_context()
+
     def _compute_ai_moves(pkt: TableturfStatePacket):
         if ai_bridge is None:
             return None
+        match_ctx = extractor.deck_tracker.build_match_context()
         if pkt.game_phase == GamePhase.MULLIGAN:
-            return [ai_bridge.compute_best_move(pkt, ai_weights)]
+            return [ai_bridge.compute_best_move(pkt, ai_weights, match_ctx=match_ctx)]
         if pkt.game_phase == GamePhase.TURN_HAND:
-            top = ai_bridge.compute_top_moves(pkt, ai_weights, max_moves=4)
+            top = ai_bridge.compute_top_moves(pkt, ai_weights, max_moves=4, match_ctx=match_ctx)
             if not top:
-                return [ai_bridge.compute_best_move(pkt, ai_weights)]
+                return [ai_bridge.compute_best_move(pkt, ai_weights, match_ctx=match_ctx)]
             return top
         return None
 
@@ -885,6 +908,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 menu_img = menu_detector.detect_once(frame, battle_phase=res.packet.game_phase)
                 sender.send_packet(res.packet)
                 menu_part = ""
+                img_npc = ""
                 if menu_img.screen != MenuScreen.NONE:
                     img_npc = menu_img.npc_name
                     if menu_img.screen == MenuScreen.RESULT_SCORE and not img_npc:
@@ -904,6 +928,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     f"prv=({res.packet.preview_row},{res.packet.preview_col}){menu_part}"
                 )
                 if debug_overlay:
+                    _sync_tracker_context(npc_hint=img_npc)
                     ai_moves = _compute_ai_moves(res.packet)
                     vis = render_debug_overlay(
                         frame, config, res.packet, res.preview_result, fps=0.0, ai_moves=ai_moves
@@ -1105,6 +1130,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 else:
                     mulligan_settle_frames = 0
 
+                _sync_tracker_context(
+                    npc_hint=menu_res.npc_name,
+                    active_slot=(last_active_deck_slot or debounced_obs_deck_slot or 0),
+                )
+
                 if ai_bridge is not None:
                     cur_turn = res.packet.turn_left
                     cur_sp = res.packet.my_sp
@@ -1221,6 +1251,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                                 elif cur_phase == GamePhase.MULLIGAN:
                                     can_step = mulligan_settle_frames >= 5
                             if can_step:
+                                auto_fsm.set_match_context(
+                                    extractor.deck_tracker.build_match_context()
+                                )
                                 auto_fsm.step(res.packet)
                         else:
                             # Outside active card play (RESULT_SKIP / confirmed menu / post-battle wait):
@@ -1249,6 +1282,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                                 ):
                                     extractor.deck_tracker.reset_session()
                                 last_active_deck_slot = sres.selected_deck_slot
+                                _sync_tracker_context(
+                                    npc_hint=menu_res.npc_name,
+                                    active_slot=last_active_deck_slot,
+                                )
                             if (
                                 sres.recorded_outcome != MatchOutcome.UNKNOWN
                                 and winrate_tracker is not None

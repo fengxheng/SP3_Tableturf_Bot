@@ -4,81 +4,84 @@
 
 #include "tableturf_types.h"
 
-static const AI_WeightsConfig_t g_tuned_ai_weights = {
-    .stages = {
-        /* Stage 0: Early game (turns 12..9) */
-        {
-            .w_area         = 150,
-            .w_sp_gain      = 700,
-            .w_near_sp      = 95,
-            .w_advance      = 40,
-            .w_block        = 45,
-            .p_sp_unit      = 1800,
-            .p_dead_hole_1     = 240,
-            .p_dead_hole_2     = 120,
-            .pass_threshold    = -281,
-            .w_frontier        = 50,
-            .w_territory       = 60,
-            .p_enemy_sp        = 800,
-            .w_sp_anchor       = 37,
-            .w_enemy_overwrite = 40,
-            .w_big_card        = 135,
-            .w_mobility        = 16,
-            .w_adversarial     = 40,
-            .p_sp_waste        = 450,
-            .w_nnue            = 400
-        },
-        /* Stage 1: Mid game (turns 8..3) */
-        {
-            .w_area         = 195,
-            .w_sp_gain      = 760,
-            .w_near_sp      = 90,
-            .w_advance      = 20,
-            .w_block        = 50,
-            .p_sp_unit      = 650,
-            .p_dead_hole_1     = 360,
-            .p_dead_hole_2     = 187,
-            .pass_threshold    = -120,
-            .w_frontier        = 25,
-            .w_territory       = 15,
-            .p_enemy_sp        = 700,
-            .w_sp_anchor       = 30,
-            .w_enemy_overwrite = 69,
-            .w_big_card        = 65,
-            .w_mobility        = 43,
-            .w_adversarial     = 34,
-            .p_sp_waste        = 450,
-            .w_nnue            = 460
-        },
-        /* Stage 2: Late game (turns 2..1) */
-        {
-            .w_area         = 260,
-            .w_sp_gain      = 120,
-            .w_near_sp      = 10,
-            .w_advance      = 8,
-            .w_block        = 25,
-            .p_sp_unit      = 294,
-            .p_dead_hole_1     = 237,
-            .p_dead_hole_2     = 70,
-            .pass_threshold    = -450,
-            .w_frontier        = 0,
-            .w_territory       = 5,
-            .p_enemy_sp        = 464,
-            .w_sp_anchor       = 25,
-            .w_enemy_overwrite = 110,
-            .w_big_card        = 0,
-            .w_mobility        = 30,
-            .w_adversarial     = 42,
-            .p_sp_waste        = 103,
-            .w_nnue            = 50
-        }
-    },
-    .ply2_discount_pct        = 40,
-    .beam_width               = 8,
-    .mulligan_min_total_cells = 40,
-    .mulligan_max_total_cells = 99,
-    .mulligan_min_big_cards   = 1,
-    .mulligan_max_big_cards   = 4
-};
+#define TT_DEFAULT_AI_WEIGHTS_INIT { \
+    .stages = { \
+        { \
+            .w_area            = 150, \
+            .w_sp_gain         = 700, \
+            .w_near_sp         = 95, \
+            .w_advance         = 40, \
+            .w_block           = 45, \
+            .p_sp_unit         = 1800, \
+            .p_dead_hole_1     = 240, \
+            .p_dead_hole_2     = 120, \
+            .pass_threshold    = -281, \
+            .w_frontier        = 50, \
+            .w_territory       = 60, \
+            .p_enemy_sp        = 800, \
+            .w_sp_anchor       = 37, \
+            .w_enemy_overwrite = 40, \
+            .w_big_card        = 135, \
+            .w_mobility        = 16, \
+            .w_adversarial     = 40, \
+            .p_sp_waste        = 450, \
+            .w_nnue            = 400 \
+        }, \
+        { \
+            .w_area            = 195, \
+            .w_sp_gain         = 760, \
+            .w_near_sp         = 90, \
+            .w_advance         = 20, \
+            .w_block           = 50, \
+            .p_sp_unit         = 650, \
+            .p_dead_hole_1     = 360, \
+            .p_dead_hole_2     = 187, \
+            .pass_threshold    = -120, \
+            .w_frontier        = 25, \
+            .w_territory       = 15, \
+            .p_enemy_sp        = 700, \
+            .w_sp_anchor       = 30, \
+            .w_enemy_overwrite = 69, \
+            .w_big_card        = 65, \
+            .w_mobility        = 43, \
+            .w_adversarial     = 34, \
+            .p_sp_waste        = 450, \
+            .w_nnue            = 460 \
+        }, \
+        { \
+            .w_area            = 260, \
+            .w_sp_gain         = 120, \
+            .w_near_sp         = 10, \
+            .w_advance         = 8, \
+            .w_block           = 25, \
+            .p_sp_unit         = 294, \
+            .p_dead_hole_1     = 237, \
+            .p_dead_hole_2     = 70, \
+            .pass_threshold    = -450, \
+            .w_frontier        = 0, \
+            .w_territory       = 5, \
+            .p_enemy_sp        = 464, \
+            .w_sp_anchor       = 25, \
+            .w_enemy_overwrite = 110, \
+            .w_big_card        = 0, \
+            .w_mobility        = 30, \
+            .w_adversarial     = 42, \
+            .p_sp_waste        = 103, \
+            .w_nnue            = 50 \
+        } \
+    }, \
+    .ply2_discount_pct        = 40, \
+    .beam_width               = 8, \
+    .mulligan_min_total_cells = 40, \
+    .mulligan_max_total_cells = 99, \
+    .mulligan_min_big_cards   = 1, \
+    .mulligan_max_big_cards   = 4 \
+}
+
+#ifdef TT_DEFINE_GLOBAL_DEFAULT_WEIGHTS
+const AI_WeightsConfig_t g_default_ai_weights = TT_DEFAULT_AI_WEIGHTS_INIT;
+#else
+static const AI_WeightsConfig_t g_tuned_ai_weights = TT_DEFAULT_AI_WEIGHTS_INIT;
+#endif
 
 #endif /* TABLETURF_DEFAULT_WEIGHTS_H */

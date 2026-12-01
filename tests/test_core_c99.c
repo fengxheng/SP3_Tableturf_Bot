@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "card_catalog_rom.h"
 #include "tableturf_ai.h"
 #include "tableturf_fsm.h"
 #include "tableturf_types.h"
@@ -1842,6 +1843,133 @@ static void test_v32_compact_smallsquare_discard_endgame_and_sp_discipline(void)
     ASSERT_TRUE(feat_big[63] > feat_small[63] + 50);
 }
 
+static void test_v33_phase1_context_rom_bilateral_and_fsm(void) {
+    AI_MatchContext_t ctx;
+    Tableturf_HAL_t hal = make_mock_hal();
+    Tableturf_FSM_t fsm;
+    AI_Decision_t dec_default, dec_none, dec_bi, dec_wc, top[4];
+    const TT_RomCard_t *rc;
+    const TT_RomNpc_t *npc;
+    uint16_t idx;
+    uint8_t n_idx;
+    int32_t cnt;
+
+    /* 1. Protocol & ABI size locks */
+    ASSERT_EQ(sizeof(TableturfStatePacket_t), TT_PACKET_SIZE);
+    ASSERT_EQ(Tableturf_AI_MatchContextSize(), sizeof(AI_MatchContext_t));
+    ASSERT_EQ(Tableturf_AI_GetRomCatalogCrc32(), TT_ROM_CATALOG_CRC32);
+
+    /* 2. ROM catalog bounds, card/NPC invariants & Mirror Jellyfish index */
+    for (idx = 0u; idx < TT_ROM_CARD_COUNT; ++idx) {
+        rc = Tableturf_AI_GetRomCard(idx);
+        ASSERT_TRUE(rc != NULL);
+        ASSERT_EQ(rc->card_number, (uint16_t)(idx + 1u));
+        ASSERT_TRUE(rc->cell_count >= 1u && rc->cell_count <= 18u);
+        ASSERT_TRUE(rc->sp_cost <= 6u);
+    }
+    ASSERT_TRUE(Tableturf_AI_GetRomCard((uint16_t)TT_ROM_CARD_COUNT) == NULL);
+
+    for (n_idx = 0u; n_idx < TT_ROM_NPC_COUNT; ++n_idx) {
+        uint8_t k;
+        npc = Tableturf_AI_GetRomNpc(n_idx);
+        ASSERT_TRUE(npc != NULL);
+        ASSERT_TRUE(npc->lv3_ai_style <= (uint8_t)AI_NPC_STYLE_ACCUMULATE_SPECIAL);
+        for (k = 0u; k < 15u; ++k) {
+            ASSERT_TRUE(npc->card_indices[k] < TT_ROM_CARD_COUNT);
+        }
+    }
+    ASSERT_TRUE(Tableturf_AI_GetRomNpc((uint8_t)TT_ROM_NPC_COUNT) == NULL);
+
+    /* 3. InitMatchContext defaults & feature flag modes */
+    Tableturf_AI_InitMatchContext(&ctx);
+    ASSERT_EQ(ctx.struct_size, sizeof(AI_MatchContext_t));
+    ASSERT_EQ(ctx.own_deck.valid, 0u);
+    ASSERT_EQ(ctx.enemy_belief.mode, (uint8_t)AI_ENEMY_MODE_UNKNOWN_PASSERBY);
+    ASSERT_EQ(ctx.enemy_belief.official_npc_idx, TT_ROM_NPC_UNKNOWN);
+    ASSERT_EQ(ctx.enemy_belief.aggression_est, 50u);
+    ASSERT_EQ(ctx.budget.feature_flags, TT_FEAT_PHASE1_DEFAULT);
+
+    /* 4. Real enemy pool (OFFICIAL_NPC + played_mask, MIRROR, PASSERBY) vs NONE_EXPLICIT */
+    init_empty_packet(&g_pkt);
+    fill_playable_rect(&g_pkt, 3, 17, 3, 17);
+    g_pkt.board[14][10] = (uint8_t)CELL_MY_SPECIAL;
+    g_pkt.board[13][10] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.board[6][10] = (uint8_t)CELL_ENEMY_SPECIAL;
+    g_pkt.board[7][10] = (uint8_t)CELL_ENEMY_NORMAL;
+    g_pkt.turn_left = 7u;
+    g_pkt.my_sp = 3u;
+    g_pkt.deck_info.enemy_sp = 3u;
+    set_card_rect(&g_pkt.hand[0], 0, 0, 2, 3, 2u);
+    set_card_rect(&g_pkt.hand[1], 0, 0, 3, 2, 3u);
+
+    ctx.enemy_belief.mode = (uint8_t)AI_ENEMY_MODE_OFFICIAL_NPC;
+    ctx.enemy_belief.official_npc_idx = 0u;
+    ctx.enemy_belief.played_mask = 0x7FFFu; /* all marked played -> safe full-deck fallback */
+    dec_default = Tableturf_AI_ComputeBestMoveEx(&g_pkt, NULL, &ctx);
+    ASSERT_EQ(dec_default.action_type, (uint8_t)AI_ACTION_PLACE);
+
+    npc = Tableturf_AI_GetRomNpc(0u);
+    ctx.own_deck.valid = 1u;
+    memcpy(ctx.own_deck.card_indices, npc->card_indices, sizeof(ctx.own_deck.card_indices));
+    ctx.enemy_belief.mode = (uint8_t)AI_ENEMY_MODE_MIRROR;
+    ctx.enemy_belief.official_npc_idx = TT_ROM_MIRROR_NPC_IDX;
+    ctx.enemy_belief.played_mask = 0u;
+    cnt = Tableturf_AI_ComputeTopMovesEx(&g_pkt, NULL, &ctx, top, 4);
+    ASSERT_TRUE(cnt >= 1);
+    ASSERT_EQ(top[0].action_type, (uint8_t)AI_ACTION_PLACE);
+
+    ctx.enemy_belief.mode = (uint8_t)AI_ENEMY_MODE_UNKNOWN_PASSERBY;
+    ctx.enemy_belief.obs_turns = 4u;
+    ctx.enemy_belief.obs_nosp_3sp_cnt = 1u;
+    ctx.enemy_belief.obs_avg_cells_x10 = 110u;
+    ctx.enemy_belief.obs_heavy_12c_cnt = 2u;
+    ctx.budget.feature_flags = TT_FEAT_PHASE1_DEFAULT | TT_FEAT_PASSERBY_WORSTCASE;
+    dec_wc = Tableturf_AI_ComputeBestMoveEx(&g_pkt, NULL, &ctx);
+    ASSERT_EQ(dec_wc.action_type, (uint8_t)AI_ACTION_PLACE);
+
+    ctx.budget.feature_flags = TT_FEAT_NONE_EXPLICIT;
+    dec_none = Tableturf_AI_ComputeBestMoveEx(&g_pkt, NULL, &ctx);
+    ASSERT_EQ(dec_none.action_type, (uint8_t)AI_ACTION_PLACE);
+
+    /* 5. Bilateral Endgame Turn 1..4 checks */
+    init_empty_packet(&g_pkt);
+    fill_playable_rect(&g_pkt, 6, 13, 6, 13);
+    g_pkt.board[10][8] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.board[10][7] = (uint8_t)CELL_MY_SPECIAL;
+    g_pkt.board[8][10] = (uint8_t)CELL_ENEMY_NORMAL;
+    g_pkt.board[8][11] = (uint8_t)CELL_ENEMY_SPECIAL;
+    g_pkt.my_sp = 4u;
+    g_pkt.deck_info.enemy_sp = 4u;
+    set_card_rect(&g_pkt.hand[0], 0, 0, 2, 2, 1u);
+    set_card_rect(&g_pkt.hand[1], 0, 0, 2, 3, 2u);
+    g_pkt.turn_left = 1u;
+    Tableturf_AI_InitMatchContext(&ctx);
+    ctx.budget.feature_flags = TT_FEAT_BILATERAL_ENDGAME | TT_FEAT_REAL_ENEMY_THREATS;
+    dec_bi = Tableturf_AI_ComputeBestMoveEx(&g_pkt, NULL, &ctx);
+    ASSERT_EQ(dec_bi.action_type, (uint8_t)AI_ACTION_PLACE);
+
+    g_pkt.turn_left = 2u;
+    dec_bi = Tableturf_AI_ComputeBestMoveEx(&g_pkt, NULL, &ctx);
+    ASSERT_EQ(dec_bi.action_type, (uint8_t)AI_ACTION_PLACE);
+
+    g_pkt.turn_left = 4u;
+    dec_bi = Tableturf_AI_ComputeBestMoveEx(&g_pkt, NULL, &ctx);
+    ASSERT_EQ(dec_bi.action_type, (uint8_t)AI_ACTION_PLACE);
+
+    /* 6. C99 FSM SetMatchContext wiring */
+    Tableturf_FSM_Init(&fsm, &hal, NULL, NULL);
+    ASSERT_TRUE(fsm.match_ctx == NULL);
+    Tableturf_FSM_SetMatchContext(&fsm, &ctx);
+    ASSERT_TRUE(fsm.match_ctx == &ctx);
+    g_pkt.seq_num = 200u;
+    g_pkt.turn_left = 8u;
+    g_mock_q_len = 0;
+    Tableturf_FSM_Step(&fsm, &g_pkt);
+    ASSERT_EQ(fsm.active_decision.action_type, (uint8_t)AI_ACTION_PLACE);
+    Tableturf_FSM_SetMatchContext(&fsm, NULL);
+    ASSERT_TRUE(fsm.match_ctx == NULL);
+}
+
 int main(void) {
     printf("Running Tableturf C99 Core Unit Tests...\n");
     RUN_TEST(test_protocol_layout_and_crc16);
@@ -1863,6 +1991,7 @@ int main(void) {
     RUN_TEST(test_v30_nnue_features_symmetry_and_quantized_eval);
     RUN_TEST(test_v31_dehoard_micro_sp_guard_and_threat0_pass_symmetry);
     RUN_TEST(test_v32_compact_smallsquare_discard_endgame_and_sp_discipline);
+    RUN_TEST(test_v33_phase1_context_rom_bilateral_and_fsm);
 
     printf("\nSummary: %d/%d tests passed.\n", g_tests_run - g_tests_failed, g_tests_run);
     return (g_tests_failed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;

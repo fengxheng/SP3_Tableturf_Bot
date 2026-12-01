@@ -400,6 +400,14 @@ class SessionAutomator:
         return self._levels[-1] if self._levels else 0
 
     @property
+    def active_npc_name(self) -> str:
+        """Best current opponent NPC name from Dojo detection or queued target."""
+        if self._current_npc_name:
+            return self._current_npc_name
+        tgt = self.current_npc_target
+        return tgt.name if tgt is not None else ""
+
+    @property
     def current_npc_target(self) -> Optional[NpcTarget]:
         if self._npc_targets and 0 <= self._npc_target_idx < len(self._npc_targets):
             return self._npc_targets[self._npc_target_idx]

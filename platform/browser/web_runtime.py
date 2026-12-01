@@ -30,6 +30,7 @@ from vision.debug_overlay import render_debug_overlay
 from vision.deck_config import DEFAULT_DECK_CONFIG_PATH, format_deck_label
 from vision.map_detector import MapAutoDetector, discover_map_configs
 from vision.match_recorder import MatchAutoRecorder
+from vision.deck_tracker import sync_tracker_match_context
 from vision.menu_detector import (
     DOJO_LOBBY_SCREENS,
     MatchOutcome,
@@ -857,21 +858,46 @@ class TableturfWebRuntime:
             ready_ev.set()
             self._append_log("CAPTURE", "success", "视频采集与视觉识别管线已启动。")
 
+            def _sync_tracker_context(
+                cfg_obj: WebRuntimeConfig,
+                *,
+                npc_hint: str = "",
+                active_slot: int = 0,
+            ) -> None:
+                deck_cfg = cfg_obj.to_deck_map_config()
+                eff_slot = int(active_slot or ctx.get("last_active_deck_slot") or cfg_obj.deck or 0)
+                cards = deck_cfg.get_deck_card_numbers(eff_slot)
+                sa = ctx["session_automator"]
+                wt = ctx["winrate_tracker"]
+                sa_npc = sa.active_npc_name if sa is not None else ""
+                wt_npc = wt.last_recorded_npc_name if wt is not None else ""
+                eff_npc = npc_hint or sa_npc or wt_npc or cfg_obj.npc
+                sync_tracker_match_context(
+                    ctx["extractor"].deck_tracker,
+                    deck_cards=cards,
+                    npc_name=eff_npc,
+                    catalog=self.stage_catalog,
+                )
+
+            _sync_tracker_context(cfg)
+
             def _compute_ai_moves(pkt: TableturfStatePacket):
                 bridge = ctx["ai_bridge"]
                 if bridge is None:
                     return None
                 w = ctx["ai_weights"]
+                match_ctx = ctx["extractor"].deck_tracker.build_match_context()
                 if pkt.game_phase == GamePhase.MULLIGAN:
-                    return [bridge.compute_best_move(pkt, w)]
+                    return [bridge.compute_best_move(pkt, w, match_ctx=match_ctx)]
                 if pkt.game_phase == GamePhase.TURN_HAND:
-                    top = bridge.compute_top_moves(pkt, w, max_moves=4)
+                    top = bridge.compute_top_moves(pkt, w, max_moves=4, match_ctx=match_ctx)
                     if not top:
-                        return [bridge.compute_best_move(pkt, w)]
+                        return [bridge.compute_best_move(pkt, w, match_ctx=match_ctx)]
                     return top
                 return None
 
             ctx["compute_ai_moves"] = _compute_ai_moves
+            ctx["sync_tracker_context"] = _sync_tracker_context
 
             while not self._stop_event.is_set():
                 t0 = time.perf_counter()
@@ -996,6 +1022,12 @@ class TableturfWebRuntime:
                 else:
                     ctx["mulligan_settle_frames"] = 0
 
+                _sync_tracker_context(
+                    cur_cfg,
+                    npc_hint=menu_res.npc_name,
+                    active_slot=int(ctx.get("last_active_deck_slot") or debounced_obs_deck_slot or 0),
+                )
+
                 if ctx["ai_bridge"] is not None:
                     cur_turn = res.packet.turn_left
                     cur_sp = res.packet.my_sp
@@ -1112,6 +1144,9 @@ class TableturfWebRuntime:
                                 elif cur_phase == GamePhase.MULLIGAN:
                                     can_step = ctx["mulligan_settle_frames"] >= 5
                             if can_step:
+                                auto_fsm.set_match_context(
+                                    extractor.deck_tracker.build_match_context()
+                                )
                                 auto_fsm.step(res.packet)
                         else:
                             ctx["reject_banner_frames"] = 0
@@ -1139,6 +1174,11 @@ class TableturfWebRuntime:
                                 ):
                                     extractor.deck_tracker.reset_session()
                                 ctx["last_active_deck_slot"] = sres.selected_deck_slot
+                                _sync_tracker_context(
+                                    cur_cfg,
+                                    npc_hint=menu_res.npc_name,
+                                    active_slot=sres.selected_deck_slot,
+                                )
                             if (
                                 sres.recorded_outcome != MatchOutcome.UNKNOWN
                                 and winrate_tracker is not None
@@ -1685,6 +1725,9 @@ class TableturfWebRuntime:
                     ext.map_detector.auto_export_dir = export_dir
 
             auto_fsm = ctx["auto_fsm"]
+            sync_fn = ctx.get("sync_tracker_context")
+            if sync_fn is not None:
+                sync_fn(new_cfg)
             if auto_fsm is not None:
                 from py_bridge import FSMTimingConfig
 
@@ -1694,6 +1737,7 @@ class TableturfWebRuntime:
                 ft.settle_wait_ms = int(new_cfg.settle_ms)
                 ft.preview_timeout_ms = int(new_cfg.preview_timeout_ms)
                 auto_fsm.set_timing(ft)
+                auto_fsm.set_match_context(ext.deck_tracker.build_match_context())
             self._publish_state(self._build_running_state(ctx), broadcast=True)
 
         self._run_on_worker(_apply)

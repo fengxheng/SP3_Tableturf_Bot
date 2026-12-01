@@ -5,9 +5,15 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
-from vision.deck_config import DEFAULT_DECK_CONFIG_PATH, DeckMapConfig, _normalize_map_key, _validate_slot
+from vision.deck_config import (
+    DEFAULT_DECK_CONFIG_PATH,
+    DeckMapConfig,
+    _normalize_map_key,
+    _validate_slot,
+    normalize_deck_cards_map,
+)
 from vision.menu_detector import NpcTemplateLibrary
 from vision.session_automator import (
     CountMode,
@@ -105,6 +111,7 @@ class WebRuntimeConfig:
     deck: int = 0
     map_decks: Dict[str, int] = field(default_factory=dict)
     deck_names: Dict[int, str] = field(default_factory=dict)
+    deck_cards: Dict[int, List[int]] = field(default_factory=dict)
 
     # Timing (ms)
     hold_ms: int = 48
@@ -192,6 +199,7 @@ class WebRuntimeConfig:
             if slot > 0 and name:
                 norm_names[slot] = name
         self.deck_names = norm_names
+        self.deck_cards = normalize_deck_cards_map(self.deck_cards)
 
         self.hold_ms = _coerce_int(self.hold_ms, "hold_ms", min_val=40, max_val=500)
         self.release_ms = _coerce_int(self.release_ms, "release_ms", min_val=48, max_val=500)
@@ -230,6 +238,7 @@ class WebRuntimeConfig:
             "deck": int(self.deck),
             "map_decks": {k: int(self.map_decks[k]) for k in sorted(self.map_decks)},
             "deck_names": {str(k): self.deck_names[k] for k in sorted(self.deck_names)},
+            **({"deck_cards": {str(k): list(self.deck_cards[k]) for k in sorted(self.deck_cards)}} if self.deck_cards else {}),
             "hold_ms": int(self.hold_ms),
             "release_ms": int(self.release_ms),
             "settle_ms": int(self.settle_ms),
@@ -247,6 +256,8 @@ class WebRuntimeConfig:
         for key in data:
             if key in raw and raw[key] is not None:
                 data[key] = raw[key]
+        if "deck_cards" in raw and raw["deck_cards"] is not None:
+            data["deck_cards"] = raw["deck_cards"]
         cfg = cls(
             source=data["source"],
             hid_port=data["hid_port"],
@@ -276,6 +287,7 @@ class WebRuntimeConfig:
             deck=data["deck"],
             map_decks=data["map_decks"],
             deck_names=data["deck_names"],
+            deck_cards=data.get("deck_cards", {}) or {},
             hold_ms=data["hold_ms"],
             release_ms=data["release_ms"],
             settle_ms=data["settle_ms"],
@@ -291,7 +303,7 @@ class WebRuntimeConfig:
             raise ValueError("更新内容必须是 JSON 对象")
         merged = self.to_dict()
         for key, val in patch.items():
-            if key in merged and val is not None:
+            if (key in merged or key == "deck_cards") and val is not None:
                 merged[key] = val
         return WebRuntimeConfig.from_dict(merged, catalog=catalog)
 
@@ -316,6 +328,7 @@ class WebRuntimeConfig:
                 cfg.deck = deck_cfg.default_deck
                 cfg.map_decks = dict(deck_cfg.map_decks)
                 cfg.deck_names = dict(deck_cfg.deck_names)
+                cfg.deck_cards = {k: list(v) for k, v in deck_cfg.deck_cards.items()}
             except Exception:
                 pass
         cfg.normalize_and_validate(catalog=cat)
@@ -335,6 +348,7 @@ class WebRuntimeConfig:
             default_deck=self.deck,
             map_decks=dict(self.map_decks),
             deck_names=dict(self.deck_names),
+            deck_cards={k: list(v) for k, v in self.deck_cards.items()},
         )
 
     def validate_and_build_session_config(

@@ -41,6 +41,27 @@ TT_API int32_t Tableturf_AI_ComputeTopMoves(
     int32_t                       max_moves
 );
 
+/** V3.3 Context-Aware Extensions (ctx == NULL falls back to safe default context). */
+TT_API size_t Tableturf_AI_MatchContextSize(void);
+TT_API void   Tableturf_AI_InitMatchContext(AI_MatchContext_t *ctx);
+TT_API const TT_RomCard_t *Tableturf_AI_GetRomCard(uint16_t card_idx);
+TT_API const TT_RomNpc_t  *Tableturf_AI_GetRomNpc(uint8_t npc_idx);
+TT_API uint32_t Tableturf_AI_GetRomCatalogCrc32(void);
+
+TT_API AI_Decision_t Tableturf_AI_ComputeBestMoveEx(
+    const TableturfStatePacket_t *state,
+    const AI_WeightsConfig_t     *weights,
+    const AI_MatchContext_t      *ctx
+);
+
+TT_API int32_t Tableturf_AI_ComputeTopMovesEx(
+    const TableturfStatePacket_t *state,
+    const AI_WeightsConfig_t     *weights,
+    const AI_MatchContext_t      *ctx,
+    AI_Decision_t                *out_moves,
+    int32_t                       max_moves
+);
+
 /**
  * Check whether placing card (slot, rotation, use_sp) at (anchor_row, anchor_col)
  * is legal on the given state packet. Exposed for unit tests & simulator reuse.

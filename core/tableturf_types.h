@@ -214,6 +214,92 @@ typedef struct {
 } AI_Decision_t;
 
 /* -------------------------------------------------------------------------- */
+/* V3.3 (Phase 1) ROM Catalog, Opponent Belief & Ablation Context (V2-07 §4) */
+/* -------------------------------------------------------------------------- */
+
+#define TT_ROM_CARD_COUNT     266u
+#define TT_ROM_NPC_COUNT      30u
+#define TT_ROM_NO_SP_POS      0xFFu
+#define TT_ROM_NPC_UNKNOWN    0xFFu
+#define TT_ROM_CARD_INVALID   0xFFFFu
+#define TT_ROM_MIRROR_NPC_IDX 18u
+
+typedef enum {
+    AI_NPC_STYLE_BALANCE            = 0,
+    AI_NPC_STYLE_AGGRESSIVE         = 1,
+    AI_NPC_STYLE_ACCUMULATE_SPECIAL = 2
+} AI_NpcStyle_e;
+
+typedef enum {
+    AI_ENEMY_MODE_UNKNOWN_PASSERBY = 0,
+    AI_ENEMY_MODE_OFFICIAL_NPC     = 1,
+    AI_ENEMY_MODE_MIRROR           = 2
+} AI_EnemyMode_e;
+
+/* Phase 1 ablatable feature flags (AI_SearchBudget_t.feature_flags) */
+#define TT_FEAT_REAL_ENEMY_THREATS  (1u << 0)
+#define TT_FEAT_BILATERAL_ENDGAME   (1u << 1)
+/* Opt-in only: failed N=1,080 LOO ablation (50/50 -> 49.31%/-0.35, 75/25 -> 49.54%/-0.11). */
+#define TT_FEAT_PASSERBY_WORSTCASE  (1u << 2)
+#define TT_FEAT_EXP_MAP_TOPO        (1u << 3)
+#define TT_FEAT_PHASE1_DEFAULT      (TT_FEAT_REAL_ENEMY_THREATS | TT_FEAT_BILATERAL_ENDGAME)
+#define TT_FEAT_NONE_EXPLICIT       (1u << 31)
+
+typedef struct {
+    uint64_t norm_mask;   /* 8x8 bitmap of normal tiles (row-major pos = r*8 + c) */
+    uint8_t  sp_pos;      /* 0..63 = r*8 + c; TT_ROM_NO_SP_POS (0xFF) if no special tile */
+    uint8_t  sp_cost;     /* 0..6 */
+    uint8_t  cell_count;  /* 1..18 */
+    uint8_t  reach;       /* max(bbox_h, bbox_w) */
+    uint16_t card_number; /* Official card ID 1..266 */
+} TT_RomCard_t;
+
+typedef struct {
+    uint16_t card_indices[15]; /* 0-based indices into g_tt_rom_cards[0..265] */
+    uint8_t  npc_order;        /* Official Leanny Order field */
+    uint8_t  lv3_ai_style;     /* AI_NpcStyle_e */
+} TT_RomNpc_t;
+
+typedef struct {
+    uint8_t  valid;            /* 1 = all 15 card_indices populated; 0 = unknown */
+    uint16_t card_indices[15]; /* g_tt_rom_cards indices */
+    uint16_t played_mask;      /* bit i = 1 if card i was played or discarded */
+    uint16_t hand_mask;        /* bit i = 1 if card i is currently in hand */
+} AI_OwnDeckContext_t;
+
+typedef struct {
+    uint8_t  mode;                  /* AI_EnemyMode_e */
+    uint8_t  official_npc_idx;      /* 0..29 when OFFICIAL_NPC, else TT_ROM_NPC_UNKNOWN (0xFF) */
+    uint8_t  ai_style_prior;        /* AI_NpcStyle_e */
+    uint8_t  aggression_est;        /* 0..100 online aggression estimate (default 50) */
+    uint16_t played_mask;           /* bit i = 1 only on unique match_count==1 elimination */
+    uint8_t  obs_turns;             /* Observed non-mulligan enemy turns */
+    uint8_t  obs_avg_cells_x10;     /* Mean observed enemy card cells * 10 */
+    uint8_t  obs_heavy_12c_cnt;     /* Observed >=12-cell cards */
+    uint8_t  obs_micro_5c_cnt;      /* Observed <=5-cell cards */
+    uint8_t  obs_nosp_3sp_cnt;      /* Observed no-SP 12c/3sp weapon cards */
+    uint8_t  obs_max_reach;         /* Max observed card reach */
+    uint8_t  obs_sp_attacks_used;   /* Observed enemy Special Attack count */
+} AI_EnemyDeckBelief_t;
+
+typedef struct {
+    uint16_t rollout_budget; /* 0 = V3.3 fast mode (Phase 2/3 Rollout uses >0) */
+    uint16_t time_limit_ms;  /* Hard ms cap (0 = deterministic rollout_budget only) */
+    uint8_t  top_k;          /* Stage 1.5 candidate pool size */
+    uint8_t  halving_keep_k; /* Successive Halving survivors */
+    uint8_t  reserved_mode;  /* Reserved alignment */
+    uint32_t feature_flags;  /* TT_FEAT_* mask (0 resolves to TT_FEAT_PHASE1_DEFAULT) */
+    uint32_t rng_seed;       /* Deterministic xorshift32 seed */
+} AI_SearchBudget_t;
+
+typedef struct {
+    uint32_t             struct_size; /* Must equal sizeof(AI_MatchContext_t) */
+    AI_OwnDeckContext_t  own_deck;
+    AI_EnemyDeckBelief_t enemy_belief;
+    AI_SearchBudget_t    budget;
+} AI_MatchContext_t;
+
+/* -------------------------------------------------------------------------- */
 /* HORI Pokken Switch HID Button & HAT Constants (V2-04 §4.1)                 */
 /* -------------------------------------------------------------------------- */
 

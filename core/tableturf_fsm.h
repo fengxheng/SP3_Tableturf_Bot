@@ -69,10 +69,17 @@ typedef struct {
     uint8_t                   rejected_turn;
     uint8_t                   rejected_count;
     FSM_RejectedMove_t        rejected_moves[TT_FSM_MAX_REJECTED_MOVES];
+    const AI_MatchContext_t  *match_ctx; /* Optional V3.3 context (NULL -> default) */
 } Tableturf_FSM_t;
 
 /** Populate timing config with V2-04 recommended defaults. */
 TT_API void Tableturf_FSM_GetDefaultTiming(FSM_TimingConfig_t *timing);
+
+/** Bind or clear an external AI_MatchContext_t pointer (must outlive active FSM steps). */
+TT_API void Tableturf_FSM_SetMatchContext(
+    Tableturf_FSM_t         *fsm,
+    const AI_MatchContext_t *ctx
+);
 
 /** Initialize the FSM instance with HAL callbacks and optional weights/timing (may be NULL). */
 TT_API void Tableturf_FSM_Init(

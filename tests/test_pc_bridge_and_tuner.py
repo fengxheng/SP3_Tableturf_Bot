@@ -280,3 +280,134 @@ def test_v30_nnue_trainer_parity_maps_and_decks(bridge: TableturfCoreBridge) -> 
     out = nnue_forward_quantized_c_exact(feats, turns, nz_w1, nz_b1, nz_w2, nz_b2, nz_w3, nz_b3)
     assert out.shape == (32,)
     assert int(out.min()) >= -4000 and int(out.max()) <= 4000
+
+
+def test_v33_ssot_headers_and_rom_catalog_parity(bridge: TableturfCoreBridge) -> None:
+    import json
+    from export_rom_catalog import (
+        DEFAULT_DB_PATH,
+        DEFAULT_OUT_PATH,
+        compute_rom_catalog_crc32_from_tables,
+        extract_validated_rom_tables,
+        render_rom_catalog_header,
+    )
+
+    repo_root = Path(__file__).resolve().parents[1]
+
+    # 1. card_catalog_rom.h Single Source of Truth drift check
+    db = json.loads(DEFAULT_DB_PATH.read_text(encoding="utf-8"))
+    cards, npcs = extract_validated_rom_tables(db)
+    expected_rom_hdr = render_rom_catalog_header(DEFAULT_DB_PATH)
+    assert DEFAULT_OUT_PATH.read_text(encoding="utf-8") == expected_rom_hdr
+    assert bridge.get_rom_catalog_crc32() == compute_rom_catalog_crc32_from_tables(cards, npcs)
+
+    # 2. default_weights.h & tuned_weights.json Single Source of Truth drift check
+    tuned_path = repo_root / "platform" / "pc" / "configs" / "tuned_weights.json"
+    tuned_w = WeightsConfig.load_json(tuned_path)
+    default_hdr_path = repo_root / "core" / "default_weights.h"
+    assert default_hdr_path.read_text(encoding="utf-8") == tuned_w.to_c_header()
+    assert bridge.get_default_weights() == tuned_w
+
+    # 3. 266 ROM card bit-unpack parity & 30 NPC deck/style parity
+    assert len(cards) == 266
+    for i, entry in enumerate(cards):
+        c_card = bridge.get_rom_card(i)
+        assert c_card is not None
+        assert c_card.norm_mask == entry.norm_mask
+        assert c_card.sp_pos == entry.sp_pos
+        assert c_card.sp_cost == entry.sp_cost
+        assert c_card.cell_count == entry.cell_count
+        assert c_card.reach == entry.reach
+        assert c_card.card_number == entry.card_number
+    assert bridge.get_rom_card(266) is None
+
+    assert len(npcs) == 30
+    for i, npc in enumerate(npcs):
+        c_npc = bridge.get_rom_npc(i)
+        assert c_npc is not None
+        assert c_npc.card_indices == npc.card_indices
+        assert c_npc.npc_order == npc.npc_order
+        assert int(c_npc.lv3_ai_style) == int(npc.lv3_ai_style)
+    assert bridge.get_rom_npc(30) is None
+
+
+def test_v33_match_context_abi_ex_and_fsm(bridge: TableturfCoreBridge) -> None:
+    import ctypes
+    from py_bridge import (
+        AIEnemyMode,
+        AINpcStyle,
+        CtrlState,
+        EnemyDeckBelief,
+        MatchContext,
+        OwnDeckContext,
+        SearchBudget,
+        TT_FEAT_NONE_EXPLICIT,
+        TT_FEAT_PHASE1_DEFAULT,
+        TT_ROM_MIRROR_NPC_IDX,
+        TableturfCoreFSM,
+        _CMatchContext,
+    )
+
+    assert ctypes.sizeof(_CMatchContext) == bridge.match_context_size()
+
+    pkt = TableturfStatePacket(
+        seq_num=11,
+        game_phase=GamePhase.TURN_HAND,
+        turn_left=8,
+        my_sp=3,
+    )
+    pkt.board[4:16, 4:16] = int(BoardCell.EMPTY)
+    pkt.board[13, 10] = int(BoardCell.MY_SPECIAL)
+    pkt.board[12, 10] = int(BoardCell.MY_NORMAL)
+    pkt.board[6, 10] = int(BoardCell.ENEMY_SPECIAL)
+    pkt.board[7, 10] = int(BoardCell.ENEMY_NORMAL)
+    c0 = HandCardInfo(valid=1, sp_cost=2, cell_count=4)
+    c0.grid[3:5, 3:5] = int(CardCell.NORMAL)
+    pkt.hand[0] = c0
+
+    npc0 = bridge.get_rom_npc(0)
+    assert npc0 is not None
+    ctx_npc = MatchContext(
+        own_deck=OwnDeckContext(valid=True, card_indices=list(npc0.card_indices)),
+        enemy_belief=EnemyDeckBelief(
+            mode=AIEnemyMode.OFFICIAL_NPC,
+            official_npc_idx=0,
+            ai_style_prior=int(npc0.lv3_ai_style),
+        ),
+        budget=SearchBudget(feature_flags=TT_FEAT_PHASE1_DEFAULT),
+    )
+    dec_npc = bridge.compute_best_move(pkt, match_ctx=ctx_npc)
+    assert dec_npc.action_type == AIActionType.PLACE
+
+    ctx_mir = MatchContext(
+        own_deck=OwnDeckContext(valid=True, card_indices=list(npc0.card_indices)),
+        enemy_belief=EnemyDeckBelief(
+            mode=AIEnemyMode.MIRROR,
+            official_npc_idx=TT_ROM_MIRROR_NPC_IDX,
+            ai_style_prior=int(AINpcStyle.BALANCE),
+        ),
+    )
+    top_mir = bridge.compute_top_moves(pkt, max_moves=3, match_ctx=ctx_mir)
+    assert len(top_mir) >= 1 and top_mir[0].action_type == AIActionType.PLACE
+
+    ctx_none = MatchContext(budget=SearchBudget(feature_flags=TT_FEAT_NONE_EXPLICIT))
+    dec_none = bridge.compute_best_move(pkt, match_ctx=ctx_none)
+    assert dec_none.action_type == AIActionType.PLACE
+
+    # FSM set_match_context wiring & step parity
+    fsm = TableturfCoreFSM(
+        bridge,
+        push_btn=lambda *_args: True,
+        is_queue_empty=lambda: True,
+        clear_queue=lambda: None,
+        get_tick_ms=lambda: 1000,
+        match_ctx=ctx_npc,
+    )
+    assert bool(fsm._c_fsm.match_ctx)
+    assert fsm.step(pkt) in (CtrlState.EXEC_MACRO, CtrlState.WAIT_SPECIAL_ACK)
+    assert fsm.active_decision.action_type == dec_npc.action_type
+    assert fsm.active_decision.card_slot == dec_npc.card_slot
+    assert fsm.active_decision.anchor_row == dec_npc.anchor_row
+    assert fsm.active_decision.anchor_col == dec_npc.anchor_col
+    fsm.set_match_context(None)
+    assert not bool(fsm._c_fsm.match_ctx)

@@ -11,7 +11,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from vision.stage_catalog import StageCatalog, get_default_stage_catalog
 
@@ -28,6 +28,42 @@ def _validate_slot(slot: int, *, context: str = "deck slot") -> int:
     if not (0 <= val <= 32):
         raise ValueError(f"{context} must be within 0..32, got {val}")
     return val
+
+
+def normalize_deck_cards_map(raw_cards_map: Any) -> Dict[int, List[int]]:
+    """Validate optional mapping of slot (1..32) -> 15 unique official card numbers (1..266)."""
+    if not raw_cards_map:
+        return {}
+    if not isinstance(raw_cards_map, dict):
+        raise ValueError("deck_cards must be an object mapping slot -> 15 card numbers")
+    out: Dict[int, List[int]] = {}
+    for k, v in raw_cards_map.items():
+        if str(k).startswith("_"):
+            continue
+        slot = _validate_slot(int(k), context="deck_cards key")
+        if not (1 <= slot <= 32):
+            raise ValueError(f"deck_cards slot must be within 1..32, got {slot}")
+        if not isinstance(v, (list, tuple)):
+            raise ValueError(f"deck_cards[{slot}] must be a list of 15 integers")
+        if len(v) != 15:
+            raise ValueError(f"deck_cards[{slot}] must contain 15 cards, got {len(v)}")
+        nums: List[int] = []
+        seen: set[int] = set()
+        for idx, cid in enumerate(v):
+            if isinstance(cid, bool):
+                raise ValueError(f"deck_cards[{slot}][{idx}] invalid card number: {cid!r}")
+            try:
+                num = int(cid)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"deck_cards[{slot}][{idx}] invalid card number: {cid!r}") from exc
+            if not (1 <= num <= 266):
+                raise ValueError(f"deck_cards[{slot}][{idx}] out of range 1..266: {num}")
+            if num in seen:
+                raise ValueError(f"deck_cards[{slot}] contains duplicate card number {num}")
+            seen.add(num)
+            nums.append(num)
+        out[slot] = nums
+    return out
 
 
 def _normalize_map_key(raw_key: str, catalog: StageCatalog) -> str:
@@ -80,11 +116,12 @@ def parse_map_decks_spec(
 
 @dataclass
 class DeckMapConfig:
-    """Per-map deck slot assignments and slot friendly names."""
+    """Per-map deck slot assignments, slot friendly names, and optional 15-card ID rosters."""
 
     default_deck: int = 0
     map_decks: Dict[str, int] = field(default_factory=dict)
     deck_names: Dict[int, str] = field(default_factory=dict)
+    deck_cards: Dict[int, List[int]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.default_deck = _validate_slot(self.default_deck, context="default_deck")
@@ -100,6 +137,7 @@ class DeckMapConfig:
             if slot > 0 and name:
                 cleaned_names[slot] = name
         self.deck_names = cleaned_names
+        self.deck_cards = normalize_deck_cards_map(self.deck_cards)
 
     @classmethod
     def load(
@@ -146,10 +184,13 @@ class DeckMapConfig:
                 slot = _validate_slot(raw_v, context=f"slot for '{raw_k}'")
             map_decks[key] = slot
 
+        deck_cards = normalize_deck_cards_map(raw.get("deck_cards", {}) or {})
+
         return cls(
             default_deck=default_deck,
             map_decks=map_decks,
             deck_names=deck_names,
+            deck_cards=deck_cards,
         )
 
     def save(self, path: str | Path) -> Path:
@@ -160,6 +201,10 @@ class DeckMapConfig:
             "deck_names": {str(k): self.deck_names[k] for k in sorted(self.deck_names)},
             "map_decks": {k: int(self.map_decks[k]) for k in sorted(self.map_decks)},
         }
+        if self.deck_cards:
+            payload["deck_cards"] = {
+                str(k): list(self.deck_cards[k]) for k in sorted(self.deck_cards)
+            }
         p.write_text(
             json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
@@ -170,6 +215,15 @@ class DeckMapConfig:
         if not slot:
             return ""
         return self.deck_names.get(int(slot), "")
+
+    def get_deck_card_numbers(self, slot: int) -> Optional[List[int]]:
+        """Return a copy of the configured 15 official card numbers (1..266) for slot, if any."""
+        if not slot:
+            return None
+        cards = self.deck_cards.get(int(slot))
+        if cards is None or len(cards) != 15:
+            return None
+        return list(cards)
 
     def resolve_deck(
         self,
@@ -230,6 +284,7 @@ class DeckMapConfig:
             default_deck=new_default,
             map_decks=merged_maps,
             deck_names=dict(self.deck_names),
+            deck_cards={k: list(v) for k, v in self.deck_cards.items()},
         )
 
     def describe(self, catalog: Optional[StageCatalog] = None) -> str:

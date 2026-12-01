@@ -212,12 +212,12 @@ static AI_Decision_t tt_select_decision_with_blacklist(
         fsm->rejected_turn = state->turn_left;
     }
 
-    best = Tableturf_AI_ComputeBestMove(state, fsm->weights);
+    best = Tableturf_AI_ComputeBestMoveEx(state, fsm->weights, fsm->match_ctx);
     if (fsm->rejected_count == 0u || !tt_is_move_rejected(fsm, &best)) {
         return best;
     }
 
-    n = Tableturf_AI_ComputeTopMoves(state, fsm->weights, top, 16);
+    n = Tableturf_AI_ComputeTopMovesEx(state, fsm->weights, fsm->match_ctx, top, 16);
     for (i = 0; i < n; ++i) {
         if (!tt_is_move_rejected(fsm, &top[i])) {
             tt_fsm_log(fsm, "FSM: skipping rejected move -> fallback candidate");
@@ -608,6 +608,16 @@ TT_API void Tableturf_FSM_GetDefaultTiming(FSM_TimingConfig_t *timing) {
     timing->max_relocate_retries   = 3u;
 }
 
+TT_API void Tableturf_FSM_SetMatchContext(
+    Tableturf_FSM_t *fsm,
+    const AI_MatchContext_t *ctx
+) {
+    if (fsm == NULL) {
+        return;
+    }
+    fsm->match_ctx = ctx;
+}
+
 TT_API void Tableturf_FSM_Init(
     Tableturf_FSM_t *fsm,
     const Tableturf_HAL_t *hal,
@@ -719,7 +729,7 @@ TT_API void Tableturf_FSM_Step(
         }
         if (fsm->hal.is_queue_empty() &&
             (uint32_t)(now_ms - fsm->last_modal_action_ms) >= fsm->timing.modal_cooldown_ms) {
-            AI_Decision_t mdec = Tableturf_AI_ComputeBestMove(state, fsm->weights);
+            AI_Decision_t mdec = Tableturf_AI_ComputeBestMoveEx(state, fsm->weights, fsm->match_ctx);
             if (mdec.action_type == (uint8_t)AI_ACTION_MULLIGAN_REDRAW) {
                 /* Default cursor is on left ('Keep'); move RIGHT to 'Redraw' then press A */
                 fsm->hal.push_btn(TT_BTN_NONE, TT_HAT_RIGHT, hold, rel);
