@@ -373,6 +373,14 @@
                   <span>预览稳定 (ms)</span>
                   <input id="advSettleMs" class="input input-sm" type="number" min="50" max="3000" />
                 </label>
+                <label class="field-sm">
+                  <span>Rollout 预算 (0=关)</span>
+                  <input id="advRolloutBudget" class="input input-sm" type="number" min="0" max="4000" step="100" />
+                </label>
+                <label class="field-sm">
+                  <span>Rollout 线程 (0=自动)</span>
+                  <input id="advRolloutThreads" class="input input-sm" type="number" min="0" max="32" step="1" />
+                </label>
               </div>
               <div class="adv-weights-row">
                 <select id="advWeightsSelect" class="input input-sm">

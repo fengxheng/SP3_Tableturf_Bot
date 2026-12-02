@@ -196,7 +196,9 @@ static void tt_record_rejected_move(
 
 static AI_Decision_t tt_select_decision_with_blacklist(
     Tableturf_FSM_t *fsm,
-    const TableturfStatePacket_t *state
+    const TableturfStatePacket_t *state,
+    const AI_Decision_t *precomputed_moves,
+    int32_t precomputed_count
 ) {
     AI_Decision_t best;
     AI_Decision_t top[16];
@@ -210,6 +212,18 @@ static AI_Decision_t tt_select_decision_with_blacklist(
     if (fsm->rejected_turn != state->turn_left) {
         tt_clear_rejected_moves(fsm);
         fsm->rejected_turn = state->turn_left;
+    }
+
+    if (precomputed_moves != NULL && precomputed_count > 0) {
+        for (i = 0; i < precomputed_count; ++i) {
+            if (precomputed_moves[i].action_type != (uint8_t)AI_ACTION_NONE &&
+                !tt_is_move_rejected(fsm, &precomputed_moves[i])) {
+                if (i > 0) {
+                    tt_fsm_log(fsm, "FSM: skipping rejected precomputed move -> fallback candidate");
+                }
+                return precomputed_moves[i];
+            }
+        }
     }
 
     best = Tableturf_AI_ComputeBestMoveEx(state, fsm->weights, fsm->match_ctx);
@@ -684,9 +698,11 @@ TT_API int32_t Tableturf_FSM_PushNav2D(
     return ((dr < 0) ? -dr : dr) + ((dc < 0) ? -dc : dc);
 }
 
-TT_API void Tableturf_FSM_Step(
+TT_API void Tableturf_FSM_StepWithCandidates(
     Tableturf_FSM_t *fsm,
-    const TableturfStatePacket_t *state
+    const TableturfStatePacket_t *state,
+    const AI_Decision_t *precomputed_moves,
+    int32_t precomputed_count
 ) {
     uint32_t now_ms;
     uint16_t hold;
@@ -729,7 +745,14 @@ TT_API void Tableturf_FSM_Step(
         }
         if (fsm->hal.is_queue_empty() &&
             (uint32_t)(now_ms - fsm->last_modal_action_ms) >= fsm->timing.modal_cooldown_ms) {
-            AI_Decision_t mdec = Tableturf_AI_ComputeBestMoveEx(state, fsm->weights, fsm->match_ctx);
+            AI_Decision_t mdec;
+            if (precomputed_moves != NULL && precomputed_count > 0 &&
+                (precomputed_moves[0].action_type == (uint8_t)AI_ACTION_MULLIGAN_KEEP ||
+                 precomputed_moves[0].action_type == (uint8_t)AI_ACTION_MULLIGAN_REDRAW)) {
+                mdec = precomputed_moves[0];
+            } else {
+                mdec = Tableturf_AI_ComputeBestMoveEx(state, fsm->weights, fsm->match_ctx);
+            }
             if (mdec.action_type == (uint8_t)AI_ACTION_MULLIGAN_REDRAW) {
                 /* Default cursor is on left ('Keep'); move RIGHT to 'Redraw' then press A */
                 fsm->hal.push_btn(TT_BTN_NONE, TT_HAT_RIGHT, hold, rel);
@@ -754,7 +777,9 @@ TT_API void Tableturf_FSM_Step(
                 break;
             }
 
-            fsm->active_decision = tt_select_decision_with_blacklist(fsm, state);
+            fsm->active_decision = tt_select_decision_with_blacklist(
+                fsm, state, precomputed_moves, precomputed_count
+            );
             fsm->active_turn = state->turn_left;
             fsm->verify_retries = 0u;
             fsm->preview_none_tracking = false;
@@ -999,6 +1024,13 @@ TT_API void Tableturf_FSM_Step(
             fsm->state = CTRL_IDLE;
             break;
     }
+}
+
+TT_API void Tableturf_FSM_Step(
+    Tableturf_FSM_t *fsm,
+    const TableturfStatePacket_t *state
+) {
+    Tableturf_FSM_StepWithCandidates(fsm, state, NULL, 0);
 }
 
 TT_API void Tableturf_FSM_NotifyMoveRejected(Tableturf_FSM_t *fsm) {

@@ -566,6 +566,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ai", action="store_true", help="Run C99 core engine live and overlay Top-4 moves")
     parser.add_argument("--weights", default="", help="Optional JSON weights file for --ai (press 'r' to hot-reload)")
     parser.add_argument(
+        "--rollout-budget",
+        type=int,
+        default=1600,
+        help="V3.4 rollout budget per turn (0=off, default 1600, max 4000)",
+    )
+    parser.add_argument(
+        "--rollout-threads",
+        type=int,
+        default=0,
+        help="V3.4 rollout worker threads (0=auto, default 0, max 32)",
+    )
+    parser.add_argument(
         "--hid-port",
         default="",
         help="STM32 HORI Pokken HID serial port (e.g. COM6) to drive Switch via C99 closed-loop FSM",
@@ -731,6 +743,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         deck_config = resolve_deck_config(args, catalog=stage_catalog)
     except Exception as exc:
         print(f"卡组配置加载失败: {exc}", file=sys.stderr)
+        if ai_bridge is not None:
+            ai_bridge.close()
         return 1
 
     npc_tmpl_path = (
@@ -847,18 +861,40 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     _sync_tracker_context()
 
+    rollout_budget = max(0, min(4000, int(getattr(args, "rollout_budget", 1600))))
+    rollout_threads = max(0, min(32, int(getattr(args, "rollout_threads", 0))))
+    last_ai_compute_ms = 0.0
+
     def _compute_ai_moves(pkt: TableturfStatePacket):
+        nonlocal last_ai_compute_ms
         if ai_bridge is None:
             return None
-        match_ctx = extractor.deck_tracker.build_match_context()
+        t_ai0 = time.perf_counter()
+        match_ctx = extractor.deck_tracker.build_match_context(
+            rollout_budget=rollout_budget
+        )
+        moves = None
         if pkt.game_phase == GamePhase.MULLIGAN:
-            return [ai_bridge.compute_best_move(pkt, ai_weights, match_ctx=match_ctx)]
-        if pkt.game_phase == GamePhase.TURN_HAND:
-            top = ai_bridge.compute_top_moves(pkt, ai_weights, max_moves=4, match_ctx=match_ctx)
+            moves = [ai_bridge.compute_best_move(pkt, ai_weights, match_ctx=match_ctx)]
+        elif pkt.game_phase == GamePhase.TURN_HAND:
+            if rollout_budget > 0 and getattr(ai_bridge, "has_rollout_api", False):
+                top = ai_bridge.compute_top_moves_rollout(
+                    pkt,
+                    ai_weights,
+                    max_moves=4,
+                    match_ctx=match_ctx,
+                    num_threads=(rollout_threads if rollout_threads > 0 else None),
+                )
+            else:
+                top = ai_bridge.compute_top_moves(
+                    pkt, ai_weights, max_moves=4, match_ctx=match_ctx
+                )
             if not top:
-                return [ai_bridge.compute_best_move(pkt, ai_weights, match_ctx=match_ctx)]
-            return top
-        return None
+                moves = [ai_bridge.compute_best_move(pkt, ai_weights, match_ctx=match_ctx)]
+            else:
+                moves = top
+        last_ai_compute_ms = (time.perf_counter() - t_ai0) * 1000.0
+        return moves
 
     default_maps_dir = _PC_DIR / "configs"
     if args.config:
@@ -946,13 +982,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                     _sync_tracker_context(npc_hint=img_npc)
                     ai_moves = _compute_ai_moves(res.packet)
                     vis = render_debug_overlay(
-                        frame, config, res.packet, res.preview_result, fps=0.0, ai_moves=ai_moves
+                        frame,
+                        config,
+                        res.packet,
+                        res.preview_result,
+                        fps=0.0,
+                        ai_moves=ai_moves,
+                        ai_meta={"rollout_budget": rollout_budget, "compute_ms": last_ai_compute_ms},
                     )
                     cv2.imshow("Tableturf Vision", vis)
                     cv2.waitKey(0)
                     cv2.destroyAllWindows()
                 if hid_gamepad is not None:
                     hid_gamepad.close()
+                if ai_bridge is not None:
+                    ai_bridge.close()
                 return 0
 
             if isinstance(cap_src, int) and sys.platform == "win32":
@@ -963,10 +1007,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"Failed to open video source: {cap_src}", file=sys.stderr)
                 if hid_gamepad is not None:
                     hid_gamepad.close()
+                if ai_bridge is not None:
+                    ai_bridge.close()
                 return 1
         except Exception:
             if hid_gamepad is not None:
                 hid_gamepad.close()
+            if ai_bridge is not None:
+                ai_bridge.close()
             raise
 
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, config.resolution[0])
@@ -1275,9 +1323,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                                     can_step = mulligan_settle_frames >= 5
                             if can_step:
                                 auto_fsm.set_match_context(
-                                    extractor.deck_tracker.build_match_context()
+                                    extractor.deck_tracker.build_match_context(rollout_budget=0)
                                 )
-                                auto_fsm.step(res.packet)
+                                auto_fsm.step(
+                                    res.packet,
+                                    precomputed_moves=(
+                                        cached_ai_moves
+                                        if cur_phase == GamePhase.TURN_HAND and cached_ai_moves
+                                        else None
+                                    ),
+                                )
                         else:
                             # Outside active card play (RESULT_SKIP / confirmed menu / post-battle wait):
                             # let SessionAutomator handle result, continue/cancel, level, NPC, deck menus.
@@ -1415,6 +1470,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         fsm_status=fsm_hud,
                         rec_status=rec_hud,
                         session_status=session_hud,
+                        ai_meta={"rollout_budget": rollout_budget, "compute_ms": last_ai_compute_ms},
                     )
 
                 if match_recorder is not None:
@@ -1621,6 +1677,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                                 fsm_status=fsm_hud,
                                 rec_status=rec_hud,
                                 session_status=session_hud,
+                                ai_meta={"rollout_budget": rollout_budget, "compute_ms": last_ai_compute_ms},
                             )
                         )
                         cv2.imwrite(str(snap_dir / f"snap_{ts}_overlay.png"), snap_vis)
@@ -1684,6 +1741,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 auto_fsm.reset()
             if hid_gamepad is not None:
                 hid_gamepad.close()
+            if ai_bridge is not None:
+                ai_bridge.close()
             cap.release()
             if show_window:
                 cv2.destroyAllWindows()

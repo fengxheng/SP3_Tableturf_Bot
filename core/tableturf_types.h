@@ -300,6 +300,45 @@ typedef struct {
 } AI_MatchContext_t;
 
 /* -------------------------------------------------------------------------- */
+/* V3.4 (Phase 2) Reentrant Rollout Types & Statistics (V2-07 §4.2)           */
+/* -------------------------------------------------------------------------- */
+
+#define TT_ROLLOUT_MAX_CANDS 16
+#define TT_ROLLOUT_WORST_CAP 96
+
+typedef enum {
+    TT_ROLLOUT_MODE_DEFAULT       = 0, /* Locked winner after Phase 2 ablation */
+    TT_ROLLOUT_MODE_FULL_T1       = 1, /* Full fast-1ply playout to Turn 1 on turns 12..1 */
+    TT_ROLLOUT_MODE_EARLY_NNUE_D4 = 2, /* Turns 12..9 truncated depth 4 + NNUE; Turns 8..1 full T1 */
+    TT_ROLLOUT_MODE_EARLY_NNUE_D3 = 3, /* Turns 12..9 truncated depth 3 + NNUE; Turns 8..1 full T1 */
+    TT_ROLLOUT_MODE_MID_LATE_ONLY = 4, /* Turns 12..9 skip rollout (V3.3); Turns 8..1 full T1 */
+    TT_ROLLOUT_MODE_ALL_NNUE_D4   = 5, /* Turns 12..5 depth 4 + NNUE leaf; Turns 4..1 full T1 */
+    TT_ROLLOUT_MODE_ALL_NNUE_D3   = 6  /* Turns 12..4 depth 3 + NNUE leaf; Turns 3..1 full T1 */
+} TT_RolloutMode_e;
+
+typedef struct TT_RolloutScratch TT_RolloutScratch_t;
+
+typedef struct {
+    uint32_t games_run;
+    uint32_t wins;
+    uint32_t draws;
+    int64_t  diff_sum;
+    int64_t  value_sum; /* 0..1000 per game: 1000*W + 500*D on T1, sigmoid_permille(NNUE) on leaf */
+    int16_t  worst_diffs[TT_ROLLOUT_WORST_CAP]; /* Ascending smallest diffs for CVaR_20 */
+} TT_RolloutStats_t;
+
+typedef struct {
+    uint64_t worlds_run;
+    uint64_t games_run;
+    uint64_t turns_simulated;
+    uint64_t normal_anchors_tested;
+    uint64_t normal_legal_moves;
+    uint64_t sp_anchors_tested;
+    uint64_t sp_legal_moves;
+    uint64_t nnue_leaf_evals;
+} TT_RolloutProfileCounters_t;
+
+/* -------------------------------------------------------------------------- */
 /* HORI Pokken Switch HID Button & HAT Constants (V2-04 §4.1)                 */
 /* -------------------------------------------------------------------------- */
 

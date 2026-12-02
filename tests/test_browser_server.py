@@ -529,3 +529,107 @@ def test_web_runtime_hot_toggle_recorder_and_auto_map(tmp_path: Path) -> None:
         server.shutdown()
         server.server_close()
         srv_thread.join(timeout=2.0)
+
+
+def test_web_config_and_runtime_rollout_hot_update(tmp_path: Path) -> None:
+    import pytest
+
+    default_cfg = WebRuntimeConfig()
+    assert default_cfg.rollout_budget == 1600
+    assert default_cfg.rollout_threads == 0
+
+    legacy_cfg = WebRuntimeConfig.from_dict({"source": "0"})
+    assert legacy_cfg.rollout_budget == 1600
+    assert legacy_cfg.rollout_threads == 0
+
+    off_cfg = WebRuntimeConfig(rollout_budget=0, rollout_threads=0)
+    off_cfg.normalize_and_validate()
+    assert off_cfg.rollout_budget == 0
+    assert off_cfg.rollout_threads == 0
+
+    for bad_kwargs in (
+        {"rollout_budget": -1},
+        {"rollout_budget": 4001},
+        {"rollout_threads": -1},
+        {"rollout_threads": 33},
+    ):
+        with pytest.raises(ValueError):
+            WebRuntimeConfig(**bad_kwargs).normalize_and_validate()
+
+    sample_png = _make_sample_png(tmp_path / "sample_frame.png")
+    settings_path = tmp_path / "user_settings.json"
+    WebRuntimeConfig(
+        source=str(sample_png),
+        no_auto_map=True,
+        rollout_budget=2000,
+        rollout_threads=8,
+    ).save(settings_path)
+    reloaded = WebRuntimeConfig.load(settings_path)
+    assert reloaded.rollout_budget == 2000
+    assert reloaded.rollout_threads == 8
+
+    rt = TableturfWebRuntime(
+        settings_path=settings_path,
+        stats_dir=tmp_path / "stats",
+        match_dir=tmp_path / "matches",
+        snapshot_dir=tmp_path / "snaps",
+        map_decks_path=tmp_path / "map_decks.json",
+    )
+    server = create_server(host="127.0.0.1", port=0, runtime=rt)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    srv_thread.start()
+
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+        conn.request("GET", "/")
+        r_idx = conn.getresponse()
+        html = r_idx.read().decode("utf-8")
+        conn.close()
+        assert r_idx.status == 200
+        assert "advRolloutBudget" in html
+        assert "advRolloutThreads" in html
+
+        st_idle, idle_res = _http_json(port, "GET", "/api/state")
+        assert st_idle == 200
+        assert idle_res["ai"]["rollout_budget"] == 2000
+        assert idle_res["ai"]["rollout_threads"] == 8
+        assert idle_res["ai"]["compute_ms"] == 0.0
+
+        st_start, start_res = _http_json(port, "POST", "/api/runtime/start", {"source": str(sample_png)})
+        assert st_start == 200 and start_res["state"]["status"] == "RUNNING"
+
+        st1, res1 = _http_json(
+            port,
+            "POST",
+            "/api/config/runtime",
+            {"rollout_budget": 0, "rollout_threads": 4},
+        )
+        assert st1 == 200 and res1["hot_applied"] is True
+        assert res1["state"]["config"]["rollout_budget"] == 0
+        assert res1["state"]["config"]["rollout_threads"] == 4
+        assert res1["state"]["ai"]["rollout_budget"] == 0
+        assert res1["state"]["ai"]["rollout_threads"] == 4
+
+        st2, res2 = _http_json(
+            port,
+            "POST",
+            "/api/config/runtime",
+            {"rollout_budget": 1600, "rollout_threads": 0},
+        )
+        assert st2 == 200 and res2["hot_applied"] is True
+        assert res2["state"]["config"]["rollout_budget"] == 1600
+        assert res2["state"]["config"]["rollout_threads"] == 0
+        assert res2["state"]["ai"]["rollout_budget"] == 1600
+        assert res2["state"]["ai"]["rollout_threads"] == 0
+
+        persisted = WebRuntimeConfig.load(settings_path)
+        assert persisted.rollout_budget == 1600
+        assert persisted.rollout_threads == 0
+    finally:
+        server.stop_event.set()
+        rt.wake_streams()
+        rt.stop()
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=2.0)

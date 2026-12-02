@@ -116,6 +116,18 @@ TT_API void Tableturf_FSM_Step(
 );
 
 /**
+ * Advance the closed-loop FSM using externally precomputed ranked candidate moves
+ * (e.g., PC multi-threaded Rollout) when starting a turn, falling back to
+ * single-threaded C99 AI if all precomputed candidates are blacklisted.
+ */
+TT_API void Tableturf_FSM_StepWithCandidates(
+    Tableturf_FSM_t              *fsm,
+    const TableturfStatePacket_t *state,
+    const AI_Decision_t          *precomputed_moves,
+    int32_t                       precomputed_count
+);
+
+/**
  * Notify the FSM that an external visual check (e.g. bottom-right red rejection banner)
  * detected placement rejection while awaiting next turn after pressing A.
  * Blacklists active_decision for the current turn, presses B, and returns to CTRL_IDLE.

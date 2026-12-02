@@ -1970,6 +1970,399 @@ static void test_v33_phase1_context_rom_bilateral_and_fsm(void) {
     ASSERT_TRUE(fsm.match_ctx == NULL);
 }
 
+static void test_v34_phase2_rollout_reentrancy_rules_and_cvar(void) {
+    AI_MatchContext_t ctx;
+    AI_WeightsConfig_t w = *Tableturf_AI_GetDefaultWeights();
+    void *scratch = NULL;
+    size_t sc_size;
+    AI_Decision_t cands[TT_ROLLOUT_MAX_CANDS];
+    AI_Decision_t pre[2];
+    AI_Decision_t dec_v33, dec_ro, dec_ml, top_ro[4];
+    TT_RolloutStats_t st_full[4], st_shards[4][4], st_fwd[4], st_rev[4];
+    TT_RolloutStats_t st_safe, st_trap;
+    TT_RolloutProfileCounters_t prof;
+    Tableturf_HAL_t hal = make_mock_hal();
+    Tableturf_FSM_t fsm;
+    uint32_t s1 = 0u, s2 = 0u, seed1, seed2;
+    int32_t keep_k = 0;
+    int32_t cand_cnt, i, k, r, c;
+    uint16_t idx_1sp = TT_ROM_CARD_COUNT;
+    uint16_t idx_nosp = TT_ROM_CARD_COUNT;
+    const TT_RomCard_t *rc_nosp = NULL;
+    int32_t sc_safe_npc, sc_trap_npc, sc_safe_pb, sc_trap_pb;
+    TableturfStatePacket_t pkt_v33;
+
+    /* 1. Protocol, stats & mode resolution locks */
+    ASSERT_EQ(sizeof(TableturfStatePacket_t), TT_PACKET_SIZE);
+    ASSERT_EQ(Tableturf_AI_RolloutStatsSize(), sizeof(TT_RolloutStats_t));
+    sc_size = Tableturf_AI_RolloutScratchSize();
+    ASSERT_TRUE(sc_size > 0u);
+    scratch = malloc(sc_size);
+    ASSERT_TRUE(scratch != NULL);
+
+    ASSERT_TRUE(Tableturf_AI_ResolveRolloutMode((uint8_t)TT_ROLLOUT_MODE_DEFAULT) ==
+                (uint8_t)TT_ROLLOUT_MODE_ALL_NNUE_D4);
+    ASSERT_EQ(Tableturf_AI_ResolveRolloutMode((uint8_t)TT_ROLLOUT_MODE_EARLY_NNUE_D4),
+              (uint8_t)TT_ROLLOUT_MODE_EARLY_NNUE_D4);
+    ASSERT_EQ(Tableturf_AI_ResolveRolloutMode(99u), (uint8_t)TT_ROLLOUT_MODE_ALL_NNUE_D4);
+
+    /* 2. Seed derivation & Successive Halving math */
+    init_empty_packet(&g_pkt);
+    fill_playable_rect(&g_pkt, 3, 17, 3, 17);
+    g_pkt.turn_left = 10u;
+    g_pkt.my_sp = 2u;
+    g_pkt.board[14][10] = (uint8_t)CELL_MY_SPECIAL;
+    g_pkt.board[13][10] = (uint8_t)CELL_MY_NORMAL;
+    g_pkt.board[6][10] = (uint8_t)CELL_ENEMY_SPECIAL;
+    g_pkt.board[7][10] = (uint8_t)CELL_ENEMY_NORMAL;
+    set_card_rect(&g_pkt.hand[0], 0, 0, 2, 3, 2u);
+    set_card_rect(&g_pkt.hand[1], 0, 0, 3, 2, 3u);
+    set_card_1x1(&g_pkt.hand[2], 0, 0, 1u, true);
+    set_card_rect(&g_pkt.hand[3], 0, 0, 2, 2, 2u);
+
+    Tableturf_AI_InitMatchContext(&ctx);
+    seed1 = Tableturf_AI_DeriveRolloutSeed(&g_pkt, &ctx);
+    seed2 = Tableturf_AI_DeriveRolloutSeed(&g_pkt, &ctx);
+    ASSERT_EQ(seed1, seed2);
+    ctx.budget.rng_seed = 0x12345678u;
+    ASSERT_TRUE(Tableturf_AI_DeriveRolloutSeed(&g_pkt, &ctx) != seed1);
+    ctx.budget.rng_seed = 0u;
+
+    Tableturf_AI_PlanRolloutHalving(1600u, 12, 4u, &s1, &keep_k, &s2);
+    ASSERT_EQ(s1, 33u);
+    ASSERT_EQ(keep_k, 4);
+    ASSERT_EQ(s2, 301u);
+    Tableturf_AI_PlanRolloutHalving(0u, 12, 4u, &s1, &keep_k, &s2);
+    ASSERT_EQ(s1, 0u);
+    ASSERT_EQ(s2, 0u);
+    Tableturf_AI_PlanRolloutHalving(400u, 1, 4u, &s1, &keep_k, &s2);
+    ASSERT_EQ(s1, 0u);
+    ASSERT_EQ(keep_k, 1);
+    ASSERT_EQ(s2, 0u);
+
+    /* 3. Bit-exact shard merge commutativity (1x40 == 4x10 forward == 4x10 reverse):
+     *    Test BOTH own_deck.valid=1 (OFFICIAL_NPC) AND own_deck.valid=0 (UNKNOWN_PASSERBY),
+     *    plus EARLY_NNUE_D4 leaf evaluation on Turn 10. */
+    cand_cnt = Tableturf_AI_PrepareRolloutCandidates(&g_pkt, &w, &ctx, cands, 4);
+    ASSERT_TRUE(cand_cnt >= 2);
+    if (cand_cnt > 4) cand_cnt = 4;
+
+    /* Case A: own_deck.valid=0, UNKNOWN_PASSERBY, FULL_T1 */
+    ctx.own_deck.valid = 0u;
+    ctx.enemy_belief.mode = (uint8_t)AI_ENEMY_MODE_UNKNOWN_PASSERBY;
+    ctx.budget.reserved_mode = (uint8_t)TT_ROLLOUT_MODE_FULL_T1;
+    memset(st_full, 0, sizeof(st_full));
+    Tableturf_AI_RunRolloutBatchProfiled(
+        &g_pkt, &w, &ctx, cands, cand_cnt, scratch, 0xCAFE0001u, 40u, st_full, &prof
+    );
+    ASSERT_EQ(prof.worlds_run, 40u);
+    ASSERT_EQ(prof.games_run, (uint64_t)cand_cnt * 40u);
+    ASSERT_TRUE(prof.turns_simulated > 0u);
+    ASSERT_EQ(prof.nnue_leaf_evals, 0u);
+
+    for (k = 0; k < 4; ++k) {
+        memset(st_shards[k], 0, sizeof(st_shards[k]));
+        Tableturf_AI_RunRolloutBatch(
+            &g_pkt, &w, &ctx, cands, cand_cnt, scratch,
+            0xCAFE0001u + (uint32_t)(k * 10), 10u, st_shards[k]
+        );
+    }
+    memset(st_fwd, 0, sizeof(st_fwd));
+    memset(st_rev, 0, sizeof(st_rev));
+    for (i = 0; i < cand_cnt; ++i) {
+        for (k = 0; k < 4; ++k) {
+            Tableturf_AI_MergeRolloutStats(&st_fwd[i], &st_shards[k][i]);
+            Tableturf_AI_MergeRolloutStats(&st_rev[i], &st_shards[3 - k][i]);
+        }
+        ASSERT_EQ(st_fwd[i].games_run, st_full[i].games_run);
+        ASSERT_EQ(st_fwd[i].wins, st_full[i].wins);
+        ASSERT_EQ(st_fwd[i].draws, st_full[i].draws);
+        ASSERT_EQ(st_fwd[i].diff_sum, st_full[i].diff_sum);
+        ASSERT_EQ(st_fwd[i].value_sum, st_full[i].value_sum);
+        ASSERT_EQ(st_rev[i].games_run, st_full[i].games_run);
+        ASSERT_EQ(st_rev[i].diff_sum, st_full[i].diff_sum);
+        ASSERT_EQ(st_rev[i].value_sum, st_full[i].value_sum);
+        for (r = 0; r < 40; ++r) {
+            ASSERT_EQ(st_fwd[i].worst_diffs[r], st_full[i].worst_diffs[r]);
+            ASSERT_EQ(st_rev[i].worst_diffs[r], st_full[i].worst_diffs[r]);
+        }
+    }
+
+    /* Case B: own_deck.valid=1, OFFICIAL_NPC, EARLY_NNUE_D4 (verifies NNUE leaf eval parity) */
+    {
+        const TT_RomNpc_t *npc0 = Tableturf_AI_GetRomNpc(0u);
+        ASSERT_TRUE(npc0 != NULL);
+        ctx.own_deck.valid = 1u;
+        memcpy(ctx.own_deck.card_indices, npc0->card_indices, sizeof(ctx.own_deck.card_indices));
+        ctx.enemy_belief.mode = (uint8_t)AI_ENEMY_MODE_OFFICIAL_NPC;
+        ctx.enemy_belief.official_npc_idx = 0u;
+        ctx.budget.reserved_mode = (uint8_t)TT_ROLLOUT_MODE_EARLY_NNUE_D4;
+        memset(st_full, 0, sizeof(st_full));
+        Tableturf_AI_RunRolloutBatchProfiled(
+            &g_pkt, &w, &ctx, cands, cand_cnt, scratch, 0xBEEF0010u, 20u, st_full, &prof
+        );
+        ASSERT_EQ(prof.nnue_leaf_evals, (uint64_t)cand_cnt * 20u);
+        memset(st_shards[0], 0, sizeof(st_shards[0]));
+        memset(st_shards[1], 0, sizeof(st_shards[1]));
+        Tableturf_AI_RunRolloutBatch(
+            &g_pkt, &w, &ctx, cands, cand_cnt, scratch, 0xBEEF0010u, 10u, st_shards[0]
+        );
+        Tableturf_AI_RunRolloutBatch(
+            &g_pkt, &w, &ctx, cands, cand_cnt, scratch, 0xBEEF0010u + 10u, 10u, st_shards[1]
+        );
+        for (i = 0; i < cand_cnt; ++i) {
+            Tableturf_AI_MergeRolloutStats(&st_shards[0][i], &st_shards[1][i]);
+            ASSERT_EQ(st_shards[0][i].diff_sum, st_full[i].diff_sum);
+            ASSERT_EQ(st_shards[0][i].value_sum, st_full[i].value_sum);
+            for (r = 0; r < 20; ++r) {
+                ASSERT_EQ(st_shards[0][i].worst_diffs[r], st_full[i].worst_diffs[r]);
+            }
+        }
+    }
+
+    /* 4. Simultaneous Collision & SP Non-Double-Trigger Rules inside Rollout Playout */
+    for (i = 0; i < (int32_t)TT_ROM_CARD_COUNT; ++i) {
+        const TT_RomCard_t *rc = Tableturf_AI_GetRomCard((uint16_t)i);
+        if (rc != NULL) {
+            if (idx_1sp == TT_ROM_CARD_COUNT && rc->cell_count == 1u && rc->sp_pos != TT_ROM_NO_SP_POS) {
+                idx_1sp = (uint16_t)i;
+            }
+            if (idx_nosp == TT_ROM_CARD_COUNT && rc->sp_pos == TT_ROM_NO_SP_POS &&
+                rc->cell_count >= 4u && rc->cell_count <= 14u) {
+                idx_nosp = (uint16_t)i;
+                rc_nosp = rc;
+            }
+        }
+    }
+    ASSERT_TRUE(idx_1sp < TT_ROM_CARD_COUNT);
+    ASSERT_TRUE(idx_nosp < TT_ROM_CARD_COUNT && rc_nosp != NULL);
+
+    /* 4a. SP + SP -> CELL_WALL, and Enemy SP tile > MY NORMAL */
+    init_empty_packet(&g_pkt);
+    g_pkt.turn_left = 1u;
+    g_pkt.my_sp = 0u;
+    g_pkt.deck_info.enemy_sp = 0u;
+    g_pkt.board[6][5] = (uint8_t)CELL_ENEMY_NORMAL;
+    g_pkt.board[6][6] = (uint8_t)CELL_EMPTY;
+    g_pkt.board[6][7] = (uint8_t)CELL_MY_SPECIAL;
+    set_card_1x1(&g_pkt.hand[0], 0, 0, 1u, true);  /* MY SP at (0,0) */
+    set_card_1x1(&g_pkt.hand[1], 0, 0, 1u, false); /* MY NORMAL at (0,0) */
+
+    Tableturf_AI_InitMatchContext(&ctx);
+    ctx.own_deck.valid = 1u;
+    ctx.own_deck.card_indices[0] = idx_1sp; /* Unique unplayed enemy card */
+    ctx.enemy_belief.mode = (uint8_t)AI_ENEMY_MODE_MIRROR;
+    ctx.enemy_belief.official_npc_idx = TT_ROM_MIRROR_NPC_IDX;
+    ctx.enemy_belief.played_mask = 0x7FFEu; /* Only slot 0 unplayed */
+
+    memset(cands, 0, sizeof(cands[0]) * 2u);
+    cands[0].action_type = (uint8_t)AI_ACTION_PLACE;
+    cands[0].card_slot = 0u; /* MY SP collides with ENEMY SP -> CELL_WALL */
+    cands[0].anchor_row = 6;
+    cands[0].anchor_col = 6;
+    cands[1].action_type = (uint8_t)AI_ACTION_PLACE;
+    cands[1].card_slot = 1u; /* MY NORMAL collides with ENEMY SP -> ENEMY SP wins */
+    cands[1].anchor_row = 6;
+    cands[1].anchor_col = 6;
+    Tableturf_AI_RunRolloutBatch(
+        &g_pkt, &w, &ctx, cands, 2, scratch, 777u, 8u, st_full
+    );
+    ASSERT_EQ(st_full[0].draws, 8u);
+    ASSERT_EQ(st_full[0].diff_sum, 0);   /* 1 vs 1 because (6,6) became WALL */
+    ASSERT_EQ(st_full[1].wins, 0u);
+    ASSERT_EQ(st_full[1].diff_sum, -8);  /* 1 vs 2 across 8 games -> -1 each */
+
+    /* 4b. Normal vs Normal tie -> WALL, SP-attack Normal > Non-SP Normal, Smaller > Larger */
+    {
+        int32_t first_r = -1, first_c = -1;
+        init_empty_packet(&g_pkt);
+        g_pkt.turn_left = 1u;
+        g_pkt.my_sp = 2u;
+        g_pkt.deck_info.enemy_sp = 0u;
+        g_pkt.hand[0].valid = 1u;
+        g_pkt.hand[0].sp_cost = 1u;
+        g_pkt.hand[0].cell_count = rc_nosp->cell_count;
+        for (r = 0; r < TT_CARD_GRID_SIZE; ++r) {
+            for (c = 0; c < TT_CARD_GRID_SIZE; ++c) {
+                uint8_t bit = (uint8_t)(r * TT_CARD_GRID_SIZE + c);
+                if (((rc_nosp->norm_mask >> bit) & UINT64_C(1)) != 0u) {
+                    g_pkt.board[6 + r][6 + c] = (uint8_t)CELL_EMPTY;
+                    g_pkt.hand[0].grid[r][c] = (uint8_t)CARD_CELL_NORMAL;
+                    if (first_r < 0) {
+                        first_r = r;
+                        first_c = c;
+                    }
+                }
+            }
+        }
+        ASSERT_TRUE(first_r >= 0);
+        g_pkt.board[6 + first_r - 1][6 + first_c] = (uint8_t)CELL_ENEMY_NORMAL;
+        g_pkt.board[6 + first_r][6 + first_c - 1] = (uint8_t)CELL_MY_SPECIAL;
+        set_card_1x1(&g_pkt.hand[1], 0, 0, 1u, false); /* 1c smaller normal */
+
+        ctx.own_deck.card_indices[0] = idx_nosp;
+        memset(cands, 0, sizeof(cands[0]) * 3u);
+        /* cand 0: Equal size K vs K, use_sp=0 -> all K cells WALL (my=1, en=1 -> diff=0) */
+        cands[0].action_type = (uint8_t)AI_ACTION_PLACE;
+        cands[0].card_slot = 0u;
+        cands[0].use_sp = 0u;
+        cands[0].anchor_row = 6;
+        cands[0].anchor_col = 6;
+        /* cand 1: Equal size K vs K, use_sp=1 -> SP attack wins all K cells (my=1+K, en=1 -> diff=+K) */
+        cands[1] = cands[0];
+        cands[1].use_sp = 1u;
+        /* cand 2: Smaller 1c vs larger Kc, use_sp=0 -> MY wins 1 cell, EN gets K-1 (diff = 2 - K) */
+        cands[2].action_type = (uint8_t)AI_ACTION_PLACE;
+        cands[2].card_slot = 1u;
+        cands[2].use_sp = 0u;
+        cands[2].anchor_row = (int8_t)(6 + first_r);
+        cands[2].anchor_col = (int8_t)(6 + first_c);
+
+        Tableturf_AI_RunRolloutBatch(
+            &g_pkt, &w, &ctx, cands, 3, scratch, 888u, 4u, st_full
+        );
+        ASSERT_EQ(st_full[0].diff_sum, 0);
+        ASSERT_EQ(st_full[1].diff_sum, 4 * (int64_t)rc_nosp->cell_count);
+        ASSERT_EQ(st_full[2].diff_sum, 4 * (int64_t)(2 - (int32_t)rc_nosp->cell_count));
+    }
+
+    /* 4c. SP activation non-double-trigger across Turn 2 -> Turn 1:
+     * Already-8/8-surrounded MY_SPECIAL at (5,5) must NOT grant another +1 SP during Turn 2,
+     * keeping my_sp == 2 (< 3 needed by hand[1] SP finisher at Turn 1). */
+    init_empty_packet(&g_pkt);
+    g_pkt.turn_left = 2u;
+    g_pkt.my_sp = 2u;
+    g_pkt.deck_info.enemy_sp = 0u;
+    for (r = 4; r <= 6; ++r) {
+        for (c = 4; c <= 6; ++c) {
+            g_pkt.board[r][c] = (uint8_t)CELL_MY_NORMAL;
+        }
+    }
+    g_pkt.board[5][5] = (uint8_t)CELL_MY_SPECIAL;
+    g_pkt.board[5][7] = (uint8_t)CELL_EMPTY; /* legal Turn 2 1x1 spot */
+    g_pkt.board[14][14] = (uint8_t)CELL_MY_SPECIAL;
+    for (r = 14; r <= 15; ++r) {
+        for (c = 15; c <= 16; ++c) {
+            g_pkt.board[r][c] = (uint8_t)CELL_ENEMY_NORMAL; /* 2x2 target for 3-SP nuke if my_sp==3 */
+        }
+    }
+    set_card_1x1(&g_pkt.hand[0], 0, 0, 1u, false);
+    set_card_rect(&g_pkt.hand[1], 0, 0, 2, 2, 3u); /* 4c/3sp SP nuke */
+    ctx.own_deck.played_mask = 0x7FFFu; /* No extra draw cards in MY deck */
+    ctx.own_deck.card_indices[0] = idx_1sp;
+    ctx.enemy_belief.played_mask = 0x7FFEu;
+    /* Note: (5,7) is only empty cell; enemy can't reach it because no enemy adjacent */
+    memset(&cands[0], 0, sizeof(cands[0]));
+    cands[0].action_type = (uint8_t)AI_ACTION_PLACE;
+    cands[0].card_slot = 0u;
+    cands[0].anchor_row = 5;
+    cands[0].anchor_col = 7;
+    Tableturf_AI_RunRolloutBatch(&g_pkt, &w, &ctx, cands, 1, scratch, 999u, 4u, &st_full[0]);
+    /* my_sp stayed 2, so hand[1] could only PASS on Turn 1 -> my_tiles stays 10 + 1 = 11, en_tiles = 4 -> diff = +7 */
+    ASSERT_EQ(st_full[0].diff_sum, 4 * 7);
+
+    /* Now leave (5,6) empty at root so Turn 2 1x1 fills (5,6) and triggers (5,5) 7/8 -> 8/8 -> my_sp=3! */
+    g_pkt.board[5][6] = (uint8_t)CELL_EMPTY;
+    g_pkt.board[5][7] = (uint8_t)CELL_WALL;
+    cands[0].anchor_row = 5;
+    cands[0].anchor_col = 6;
+    Tableturf_AI_RunRolloutBatch(&g_pkt, &w, &ctx, cands, 1, scratch, 999u, 4u, &st_full[1]);
+    /* Triggering (5,5) grants my_sp=3, unlocking 4c/3sp SP attack overwriting all 4 enemy cells -> diff > 28 */
+    ASSERT_TRUE(st_full[1].diff_sum > st_full[0].diff_sum);
+
+    /* 5. CVaR_20 anti-cheese tail discrimination */
+    memset(&st_safe, 0, sizeof(st_safe));
+    memset(&st_trap, 0, sizeof(st_trap));
+    st_safe.games_run = 20u;
+    st_safe.wins = 10u;
+    st_safe.diff_sum = 0;
+    st_safe.value_sum = 10000;
+    st_trap = st_safe;
+    for (i = 0; i < 4; ++i) {
+        st_safe.worst_diffs[i] = -1;
+        st_trap.worst_diffs[i] = -40;
+    }
+    sc_safe_npc = Tableturf_AI_ScoreRolloutStats(&st_safe, 1000, 1000, (uint8_t)AI_ENEMY_MODE_OFFICIAL_NPC);
+    sc_trap_npc = Tableturf_AI_ScoreRolloutStats(&st_trap, 1000, 1000, (uint8_t)AI_ENEMY_MODE_OFFICIAL_NPC);
+    sc_safe_pb = Tableturf_AI_ScoreRolloutStats(&st_safe, 1000, 1000, (uint8_t)AI_ENEMY_MODE_UNKNOWN_PASSERBY);
+    sc_trap_pb = Tableturf_AI_ScoreRolloutStats(&st_trap, 1000, 1000, (uint8_t)AI_ENEMY_MODE_UNKNOWN_PASSERBY);
+    ASSERT_TRUE(sc_safe_npc > sc_trap_npc);
+    ASSERT_TRUE(sc_safe_pb > sc_trap_pb);
+    ASSERT_TRUE((sc_safe_pb - sc_trap_pb) > (sc_safe_npc - sc_trap_npc));
+
+    /* 6. End-to-end ComputeBestMoveEx / ComputeTopMovesEx across enemy & rollout modes */
+    init_empty_packet(&pkt_v33);
+    fill_playable_rect(&pkt_v33, 3, 17, 3, 17);
+    pkt_v33.turn_left = 11u;
+    pkt_v33.my_sp = 1u;
+    pkt_v33.board[14][10] = (uint8_t)CELL_MY_SPECIAL;
+    pkt_v33.board[13][10] = (uint8_t)CELL_MY_NORMAL;
+    pkt_v33.board[6][10] = (uint8_t)CELL_ENEMY_SPECIAL;
+    pkt_v33.board[7][10] = (uint8_t)CELL_ENEMY_NORMAL;
+    set_card_rect(&pkt_v33.hand[0], 0, 0, 2, 3, 2u);
+    set_card_rect(&pkt_v33.hand[1], 0, 0, 3, 2, 3u);
+    set_card_1x1(&pkt_v33.hand[2], 0, 0, 1u, false);
+
+    Tableturf_AI_InitMatchContext(&ctx);
+    dec_v33 = Tableturf_AI_ComputeBestMoveEx(&pkt_v33, &w, &ctx);
+    ctx.budget.rollout_budget = 64u;
+    ctx.budget.reserved_mode = (uint8_t)TT_ROLLOUT_MODE_MID_LATE_ONLY;
+    dec_ml = Tableturf_AI_ComputeBestMoveEx(&pkt_v33, &w, &ctx);
+    ASSERT_EQ(dec_ml.action_type, dec_v33.action_type);
+    ASSERT_EQ(dec_ml.card_slot, dec_v33.card_slot);
+    ASSERT_EQ(dec_ml.anchor_row, dec_v33.anchor_row);
+    ASSERT_EQ(dec_ml.anchor_col, dec_v33.anchor_col);
+    ASSERT_EQ(dec_ml.total_score, dec_v33.total_score);
+
+    ctx.budget.reserved_mode = (uint8_t)TT_ROLLOUT_MODE_FULL_T1;
+    dec_ro = Tableturf_AI_ComputeBestMoveEx(&pkt_v33, &w, &ctx);
+    ASSERT_EQ(dec_ro.action_type, (uint8_t)AI_ACTION_PLACE);
+    ctx.enemy_belief.mode = (uint8_t)AI_ENEMY_MODE_OFFICIAL_NPC;
+    ctx.enemy_belief.official_npc_idx = 0u;
+    ASSERT_TRUE(Tableturf_AI_ComputeTopMovesEx(&pkt_v33, &w, &ctx, top_ro, 4) >= 1);
+
+    /* 7. Tableturf_FSM_StepWithCandidates precomputed selection & reject fallback */
+    ASSERT_TRUE(Tableturf_AI_PrepareRolloutCandidates(&pkt_v33, &w, &ctx, pre, 2) >= 2);
+    Tableturf_FSM_Init(&fsm, &hal, &w, NULL);
+    Tableturf_FSM_SetMatchContext(&fsm, &ctx);
+    g_mock_tick = 1000u;
+    g_mock_q_len = 0;
+    Tableturf_FSM_StepWithCandidates(&fsm, &pkt_v33, pre, 2);
+    ASSERT_EQ(fsm.state, CTRL_EXEC_MACRO);
+    ASSERT_EQ(fsm.active_decision.card_slot, pre[0].card_slot);
+    ASSERT_EQ(fsm.active_decision.anchor_row, pre[0].anchor_row);
+    ASSERT_EQ(fsm.active_decision.anchor_col, pre[0].anchor_col);
+    ASSERT_EQ(fsm.active_decision.total_score, pre[0].total_score);
+
+    /* Drive to CTRL_WAIT_NEXT_TURN, wait >=350ms, notify reject -> next step picks pre[1]! */
+    g_mock_q_len = 0;
+    Tableturf_FSM_Step(&fsm, &pkt_v33); /* -> WAIT_SETTLE */
+    g_mock_tick += 150u;
+    Tableturf_FSM_Step(&fsm, &pkt_v33); /* -> VISUAL_VERIFY */
+    pkt_v33.game_phase = (uint8_t)PHASE_TURN_BOARD;
+    pkt_v33.seq_num++;
+    pkt_v33.preview_row = pre[0].anchor_row;
+    pkt_v33.preview_col = pre[0].anchor_col;
+    g_mock_q_len = 0;
+    Tableturf_FSM_Step(&fsm, &pkt_v33); /* -> CTRL_WAIT_NEXT_TURN */
+    ASSERT_EQ(fsm.state, CTRL_WAIT_NEXT_TURN);
+    g_mock_q_len = 0;
+    g_mock_tick += 400u;
+    Tableturf_FSM_NotifyMoveRejected(&fsm);
+    ASSERT_EQ(fsm.state, CTRL_IDLE);
+    pkt_v33.game_phase = (uint8_t)PHASE_TURN_HAND;
+    pkt_v33.preview_row = TT_PREVIEW_NONE;
+    pkt_v33.preview_col = TT_PREVIEW_NONE;
+    pkt_v33.seq_num++;
+    g_mock_q_len = 0;
+    Tableturf_FSM_StepWithCandidates(&fsm, &pkt_v33, pre, 2);
+    ASSERT_EQ(fsm.active_decision.card_slot, pre[1].card_slot);
+    ASSERT_EQ(fsm.active_decision.anchor_row, pre[1].anchor_row);
+    ASSERT_EQ(fsm.active_decision.anchor_col, pre[1].anchor_col);
+
+    free(scratch);
+}
+
 int main(void) {
     printf("Running Tableturf C99 Core Unit Tests...\n");
     RUN_TEST(test_protocol_layout_and_crc16);
@@ -1992,6 +2385,7 @@ int main(void) {
     RUN_TEST(test_v31_dehoard_micro_sp_guard_and_threat0_pass_symmetry);
     RUN_TEST(test_v32_compact_smallsquare_discard_endgame_and_sp_discipline);
     RUN_TEST(test_v33_phase1_context_rom_bilateral_and_fsm);
+    RUN_TEST(test_v34_phase2_rollout_reentrancy_rules_and_cvar);
 
     printf("\nSummary: %d/%d tests passed.\n", g_tests_run - g_tests_failed, g_tests_run);
     return (g_tests_failed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;

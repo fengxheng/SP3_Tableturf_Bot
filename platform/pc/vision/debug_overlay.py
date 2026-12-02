@@ -46,6 +46,7 @@ def render_debug_overlay(
     fsm_status: Optional[dict[str, Any]] = None,
     rec_status: Optional[dict[str, Any]] = None,
     session_status: Optional[dict[str, Any]] = None,
+    ai_meta: Optional[dict[str, Any]] = None,
 ) -> np.ndarray:
     """Return a copy of frame_bgr annotated with board, hand, cursor, preview, optional AI Top-4, and HUD."""
     vis = frame_bgr.copy()
@@ -153,9 +154,15 @@ def render_debug_overlay(
         pw, ph = 540, 34 + len(ai_moves[:4]) * 44
         cv2.rectangle(vis, (px0, py0), (px0 + pw, py0 + ph), (18, 18, 24), -1)
         cv2.rectangle(vis, (px0, py0), (px0 + pw, py0 + ph), (90, 90, 110), 1)
+        header_txt = "C99 AI Top Candidates (r=reload weights)"
+        if ai_meta is not None:
+            r_budget = int(ai_meta.get("rollout_budget", 0) or 0)
+            if r_budget > 0:
+                r_ms = float(ai_meta.get("compute_ms", 0.0) or 0.0)
+                header_txt = f"{header_txt} | R:{r_budget} ({r_ms:.0f}ms)"
         cv2.putText(
             vis,
-            "C99 AI Top Candidates (r=reload weights)",
+            header_txt,
             (px0 + 10, py0 + 22),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.55,

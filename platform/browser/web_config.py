@@ -119,6 +119,10 @@ class WebRuntimeConfig:
     settle_ms: int = 220
     preview_timeout_ms: int = 600
 
+    # AI Rollout (V3.4)
+    rollout_budget: int = 1600
+    rollout_threads: int = 0
+
     def __post_init__(self) -> None:
         self.normalize_and_validate()
 
@@ -207,6 +211,12 @@ class WebRuntimeConfig:
         self.preview_timeout_ms = _coerce_int(
             self.preview_timeout_ms, "preview_timeout_ms", min_val=100, max_val=5000
         )
+        self.rollout_budget = _coerce_int(
+            self.rollout_budget, "rollout_budget", min_val=0, max_val=4000
+        )
+        self.rollout_threads = _coerce_int(
+            self.rollout_threads, "rollout_threads", min_val=0, max_val=32
+        )
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -243,6 +253,8 @@ class WebRuntimeConfig:
             "release_ms": int(self.release_ms),
             "settle_ms": int(self.settle_ms),
             "preview_timeout_ms": int(self.preview_timeout_ms),
+            "rollout_budget": int(self.rollout_budget),
+            "rollout_threads": int(self.rollout_threads),
         }
 
     @classmethod
@@ -292,6 +304,8 @@ class WebRuntimeConfig:
             release_ms=data["release_ms"],
             settle_ms=data["settle_ms"],
             preview_timeout_ms=data["preview_timeout_ms"],
+            rollout_budget=data["rollout_budget"],
+            rollout_threads=data["rollout_threads"],
         )
         cfg.normalize_and_validate(catalog=catalog)
         return cfg

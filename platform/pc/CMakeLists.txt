@@ -13,6 +13,7 @@ set(CORE_SOURCES
     "${CORE_DIR}/tableturf_ai.c"
     "${CORE_DIR}/tableturf_fsm.c"
     "${CORE_DIR}/tableturf_nnue.c"
+    "${CORE_DIR}/tableturf_rollout.c"
 )
 
 # Shared library for Python ctypes bridge (libtableturf_core.dll / .so / .dylib)

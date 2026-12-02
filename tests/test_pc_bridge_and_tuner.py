@@ -411,3 +411,166 @@ def test_v33_match_context_abi_ex_and_fsm(bridge: TableturfCoreBridge) -> None:
     assert fsm.active_decision.anchor_col == dec_npc.anchor_col
     fsm.set_match_context(None)
     assert not bool(fsm._c_fsm.match_ctx)
+
+
+def test_frozen_v33_backward_compatibility() -> None:
+    from py_bridge import SearchBudget, MatchContext
+
+    frozen_v33 = Path(__file__).resolve().parent.parent / "build" / "frozen_v33_core.dll"
+    assert frozen_v33.is_file(), f"Missing frozen V3.3 DLL at {frozen_v33}"
+    v33_bridge = TableturfCoreBridge(frozen_v33)
+    try:
+        assert not v33_bridge.has_rollout_api
+        assert not v33_bridge.has_fsm_precomputed_api
+        pkt = TableturfStatePacket(seq_num=1, game_phase=GamePhase.TURN_HAND, turn_left=9, my_sp=2)
+        pkt.board[4:16, 4:16] = int(BoardCell.EMPTY)
+        pkt.board[13, 10] = int(BoardCell.MY_SPECIAL)
+        pkt.board[6, 10] = int(BoardCell.ENEMY_SPECIAL)
+        c0 = HandCardInfo(valid=1, sp_cost=2, cell_count=4)
+        c0.grid[2:4, 2:4] = int(CardCell.NORMAL)
+        pkt.hand[0] = c0
+        dec = v33_bridge.compute_best_move(pkt)
+        dec_ro = v33_bridge.compute_best_move_rollout(
+            pkt, match_ctx=MatchContext(budget=SearchBudget(rollout_budget=128))
+        )
+        assert dec.action_type == AIActionType.PLACE
+        assert dec_ro == dec
+    finally:
+        v33_bridge.close()
+
+
+def test_v34_rollout_mt_parity_stress_and_fsm_precomputed(bridge: TableturfCoreBridge) -> None:
+    import ctypes
+    from concurrent.futures import ThreadPoolExecutor
+    from py_bridge import (
+        AIEnemyMode,
+        AINpcStyle,
+        CtrlState,
+        EnemyDeckBelief,
+        MatchContext,
+        OwnDeckContext,
+        RolloutMode,
+        RolloutStats,
+        SearchBudget,
+        TableturfCoreFSM,
+        _CRolloutStats,
+    )
+
+    assert bridge.has_rollout_api
+    assert bridge.has_fsm_precomputed_api
+    assert bridge._lib.Tableturf_AI_RolloutStatsSize() == ctypes.sizeof(_CRolloutStats)
+
+    npc0 = bridge.get_rom_npc(0)
+    assert npc0 is not None
+
+    pkt = TableturfStatePacket(seq_num=22, game_phase=GamePhase.TURN_HAND, turn_left=10, my_sp=2)
+    pkt.board[3:18, 3:18] = int(BoardCell.EMPTY)
+    pkt.board[14, 10] = int(BoardCell.MY_SPECIAL)
+    pkt.board[13, 10] = int(BoardCell.MY_NORMAL)
+    pkt.board[6, 10] = int(BoardCell.ENEMY_SPECIAL)
+    pkt.board[7, 10] = int(BoardCell.ENEMY_NORMAL)
+    for slot, (h, w, sp) in enumerate(((2, 3, 2), (3, 2, 3), (1, 1, 1), (2, 2, 2))):
+        hc = HandCardInfo(valid=1, sp_cost=sp, cell_count=h * w)
+        hc.grid[1 : 1 + h, 1 : 1 + w] = int(CardCell.NORMAL)
+        pkt.hand[slot] = hc
+
+    regimes = [
+        MatchContext(
+            own_deck=OwnDeckContext(valid=True, card_indices=list(npc0.card_indices)),
+            enemy_belief=EnemyDeckBelief(
+                mode=AIEnemyMode.OFFICIAL_NPC,
+                official_npc_idx=0,
+                ai_style_prior=int(npc0.lv3_ai_style),
+            ),
+            budget=SearchBudget(
+                rollout_budget=96, top_k=8, halving_keep_k=3, reserved_mode=RolloutMode.FULL_T1
+            ),
+        ),
+        MatchContext(
+            own_deck=OwnDeckContext(valid=False),
+            enemy_belief=EnemyDeckBelief(mode=AIEnemyMode.UNKNOWN_PASSERBY),
+            budget=SearchBudget(
+                rollout_budget=96, top_k=8, halving_keep_k=3, reserved_mode=RolloutMode.FULL_T1
+            ),
+        ),
+        MatchContext(
+            own_deck=OwnDeckContext(valid=True, card_indices=list(npc0.card_indices)),
+            enemy_belief=EnemyDeckBelief(mode=AIEnemyMode.UNKNOWN_PASSERBY),
+            budget=SearchBudget(
+                rollout_budget=96, top_k=8, halving_keep_k=3, reserved_mode=RolloutMode.EARLY_NNUE_D4
+            ),
+        ),
+    ]
+
+    for ctx in regimes:
+        dec_c = bridge.compute_best_move(pkt, match_ctx=ctx)
+        dec_1t = bridge.compute_best_move_rollout(pkt, match_ctx=ctx, num_threads=1)
+        dec_4t = bridge.compute_best_move_rollout(pkt, match_ctx=ctx, num_threads=4)
+        dec_8t = bridge.compute_best_move_rollout(pkt, match_ctx=ctx, num_threads=8)
+        assert dec_1t == dec_c
+        assert dec_4t == dec_c
+        assert dec_8t == dec_c
+
+    ranked, info = bridge.compute_ranked_moves_rollout(
+        pkt, match_ctx=regimes[2], max_moves=4, num_threads=4, collect_profile=True
+    )
+    assert len(ranked) >= 2
+    assert not info["skipped"]
+    assert info["profile"].worlds_run > 0
+    assert info["profile"].nnue_leaf_evals > 0
+
+    # Concurrent multi-thread stress test on run_rollout_batch
+    cands = bridge.prepare_rollout_candidates(pkt, match_ctx=regimes[1], max_cands=4)
+    assert len(cands) >= 2
+
+    def _worker_call(_i: int) -> list[RolloutStats]:
+        res = bridge.run_rollout_batch(
+            pkt, cands, seed_start=54321, rollouts_per_cand=24, match_ctx=regimes[1], num_threads=2
+        )
+        return [RolloutStats.from_c(s) for s in res]
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        all_runs = list(ex.map(_worker_call, range(8)))
+    for run_res in all_runs[1:]:
+        assert run_res == all_runs[0]
+
+    # TableturfCoreFSM.step(precomputed_moves=...) selection & reject fallback
+    now_ms = [1000]
+    q_len = [0]
+    fsm = TableturfCoreFSM(
+        bridge,
+        push_btn=lambda *_args: True,
+        is_queue_empty=lambda: q_len[0] == 0,
+        clear_queue=lambda: None,
+        get_tick_ms=lambda: now_ms[0],
+        match_ctx=regimes[0],
+    )
+    assert fsm.step(pkt, precomputed_moves=ranked[:2]) in (CtrlState.EXEC_MACRO, CtrlState.WAIT_SPECIAL_ACK)
+    assert fsm.active_decision.card_slot == ranked[0].card_slot
+    assert fsm.active_decision.anchor_row == ranked[0].anchor_row
+    assert fsm.active_decision.anchor_col == ranked[0].anchor_col
+
+    fsm.step(pkt)  # -> WAIT_SETTLE
+    now_ms[0] += 150
+    fsm.step(pkt)  # -> VISUAL_VERIFY
+    pkt_b = TableturfStatePacket(
+        seq_num=pkt.seq_num + 1,
+        game_phase=GamePhase.TURN_BOARD,
+        turn_left=pkt.turn_left,
+        my_sp=pkt.my_sp,
+        preview_row=ranked[0].anchor_row,
+        preview_col=ranked[0].anchor_col,
+        deck_info=pkt.deck_info,
+        hand=pkt.hand,
+        board=pkt.board,
+    )
+    fsm.step(pkt_b)  # -> WAIT_NEXT_TURN
+    assert fsm.state == CtrlState.WAIT_NEXT_TURN
+    now_ms[0] += 400
+    fsm.notify_move_rejected()
+    assert fsm.state == CtrlState.IDLE
+    pkt.seq_num += 2
+    fsm.step(pkt, precomputed_moves=ranked[:2])
+    assert fsm.active_decision.card_slot == ranked[1].card_slot
+    assert fsm.active_decision.anchor_row == ranked[1].anchor_row
+    assert fsm.active_decision.anchor_col == ranked[1].anchor_col

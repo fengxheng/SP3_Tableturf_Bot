@@ -67,6 +67,72 @@ TT_API int32_t Tableturf_AI_ComputeTopMovesEx(
 );
 
 /**
+ * V3.4 (Phase 2) Reentrant Determinized Rollout Batch API (zero mutable globals).
+ */
+TT_API size_t Tableturf_AI_RolloutScratchSize(void);
+TT_API size_t Tableturf_AI_RolloutStatsSize(void);
+TT_API uint8_t Tableturf_AI_ResolveRolloutMode(uint8_t requested_mode);
+
+TT_API uint32_t Tableturf_AI_DeriveRolloutSeed(
+    const TableturfStatePacket_t *state,
+    const AI_MatchContext_t     *ctx
+);
+
+TT_API void Tableturf_AI_PlanRolloutHalving(
+    uint16_t  rollout_budget,
+    int32_t   cand_count,
+    uint8_t   halving_keep_k,
+    uint32_t *out_stage1_per_cand,
+    int32_t  *out_keep_k,
+    uint32_t *out_stage2_per_cand
+);
+
+TT_API int32_t Tableturf_AI_PrepareRolloutCandidates(
+    const TableturfStatePacket_t *state,
+    const AI_WeightsConfig_t     *weights,
+    const AI_MatchContext_t      *ctx,
+    AI_Decision_t                *out_cands,
+    int32_t                       max_cands
+);
+
+TT_API void Tableturf_AI_RunRolloutBatch(
+    const TableturfStatePacket_t *state,
+    const AI_WeightsConfig_t     *weights,
+    const AI_MatchContext_t      *ctx,
+    const AI_Decision_t          *cands,
+    int32_t                       cand_count,
+    void                         *scratch,
+    uint32_t                      seed_start,
+    uint32_t                      rollouts_per_cand,
+    TT_RolloutStats_t            *out_stats
+);
+
+TT_API void Tableturf_AI_RunRolloutBatchProfiled(
+    const TableturfStatePacket_t *state,
+    const AI_WeightsConfig_t     *weights,
+    const AI_MatchContext_t      *ctx,
+    const AI_Decision_t          *cands,
+    int32_t                       cand_count,
+    void                         *scratch,
+    uint32_t                      seed_start,
+    uint32_t                      rollouts_per_cand,
+    TT_RolloutStats_t            *out_stats,
+    TT_RolloutProfileCounters_t  *out_profile
+);
+
+TT_API void Tableturf_AI_MergeRolloutStats(
+    TT_RolloutStats_t       *dst,
+    const TT_RolloutStats_t *src
+);
+
+TT_API int32_t Tableturf_AI_ScoreRolloutStats(
+    const TT_RolloutStats_t *stats,
+    int32_t                  prior_score,
+    int32_t                  best_prior_score,
+    uint8_t                  enemy_mode
+);
+
+/**
  * Check whether placing card (slot, rotation, use_sp) at (anchor_row, anchor_col)
  * is legal on the given state packet. Exposed for unit tests & simulator reuse.
  */

@@ -370,7 +370,12 @@ class TableturfWebRuntime:
                 "hand_latched": False,
                 "cards": [],
             },
-            "ai": {"top_moves": []},
+            "ai": {
+                "top_moves": [],
+                "rollout_budget": int(cfg.rollout_budget),
+                "rollout_threads": int(cfg.rollout_threads),
+                "compute_ms": 0.0,
+            },
             "fsm": {
                 "state": "IDLE",
                 "usb_state": "DISCONNECTED",
@@ -671,6 +676,7 @@ class TableturfWebRuntime:
     def _worker_loop(self, ready_ev: threading.Event) -> None:
         cfg = self.config
         cap = None
+        ai_bridge = None
         hid_gamepad = None
         auto_fsm = None
         match_recorder: Optional[MatchAutoRecorder] = None
@@ -833,6 +839,7 @@ class TableturfWebRuntime:
                 "winrate_tracker": winrate_tracker,
                 "auto_enabled": auto_enabled,
                 "cached_ai_moves": None,
+                "last_ai_compute_ms": 0.0,
                 "last_ai_turn": -1,
                 "last_ai_phase": None,
                 "last_ai_sp": -1,
@@ -885,16 +892,36 @@ class TableturfWebRuntime:
                 bridge = ctx["ai_bridge"]
                 if bridge is None:
                     return None
+                cur_cfg = self.config
+                r_budget = int(cur_cfg.rollout_budget)
+                r_threads = int(cur_cfg.rollout_threads)
                 w = ctx["ai_weights"]
-                match_ctx = ctx["extractor"].deck_tracker.build_match_context()
+                t_ai0 = time.perf_counter()
+                match_ctx = ctx["extractor"].deck_tracker.build_match_context(
+                    rollout_budget=r_budget
+                )
+                moves = None
                 if pkt.game_phase == GamePhase.MULLIGAN:
-                    return [bridge.compute_best_move(pkt, w, match_ctx=match_ctx)]
-                if pkt.game_phase == GamePhase.TURN_HAND:
-                    top = bridge.compute_top_moves(pkt, w, max_moves=4, match_ctx=match_ctx)
+                    moves = [bridge.compute_best_move(pkt, w, match_ctx=match_ctx)]
+                elif pkt.game_phase == GamePhase.TURN_HAND:
+                    if r_budget > 0 and getattr(bridge, "has_rollout_api", False):
+                        top = bridge.compute_top_moves_rollout(
+                            pkt,
+                            w,
+                            max_moves=4,
+                            match_ctx=match_ctx,
+                            num_threads=(r_threads if r_threads > 0 else None),
+                        )
+                    else:
+                        top = bridge.compute_top_moves(
+                            pkt, w, max_moves=4, match_ctx=match_ctx
+                        )
                     if not top:
-                        return [bridge.compute_best_move(pkt, w, match_ctx=match_ctx)]
-                    return top
-                return None
+                        moves = [bridge.compute_best_move(pkt, w, match_ctx=match_ctx)]
+                    else:
+                        moves = top
+                ctx["last_ai_compute_ms"] = (time.perf_counter() - t_ai0) * 1000.0
+                return moves
 
             ctx["compute_ai_moves"] = _compute_ai_moves
             ctx["sync_tracker_context"] = _sync_tracker_context
@@ -1152,9 +1179,17 @@ class TableturfWebRuntime:
                                     can_step = ctx["mulligan_settle_frames"] >= 5
                             if can_step:
                                 auto_fsm.set_match_context(
-                                    extractor.deck_tracker.build_match_context()
+                                    extractor.deck_tracker.build_match_context(rollout_budget=0)
                                 )
-                                auto_fsm.step(res.packet)
+                                cached_moves = ctx["cached_ai_moves"]
+                                auto_fsm.step(
+                                    res.packet,
+                                    precomputed_moves=(
+                                        cached_moves
+                                        if cur_phase == GamePhase.TURN_HAND and cached_moves
+                                        else None
+                                    ),
+                                )
                         else:
                             ctx["reject_banner_frames"] = 0
                             if auto_fsm.state != CtrlState.IDLE:
@@ -1281,6 +1316,10 @@ class TableturfWebRuntime:
                         fsm_status=fsm_hud,
                         rec_status=rec_hud,
                         session_status=session_hud,
+                        ai_meta={
+                            "rollout_budget": int(self.config.rollout_budget),
+                            "compute_ms": float(ctx.get("last_ai_compute_ms", 0.0)),
+                        },
                     )
 
                 if match_recorder is not None:
@@ -1474,6 +1513,12 @@ class TableturfWebRuntime:
                     hid_gamepad.close()
                 except Exception:
                     pass
+            final_bridge = ctx["ai_bridge"] if ctx is not None else ai_bridge
+            if final_bridge is not None:
+                try:
+                    final_bridge.close()
+                except Exception:
+                    pass
             if cap is not None:
                 try:
                     cap.release()
@@ -1603,7 +1648,12 @@ class TableturfWebRuntime:
                 "hand_latched": bool(res.hand_result.latched) if res is not None else False,
                 "cards": cards_info,
             },
-            "ai": {"top_moves": top_moves_info},
+            "ai": {
+                "top_moves": top_moves_info,
+                "rollout_budget": int(cfg.rollout_budget),
+                "rollout_threads": int(cfg.rollout_threads),
+                "compute_ms": round(float(ctx.get("last_ai_compute_ms", 0.0)), 1),
+            },
             "fsm": fsm_hud,
             "session": sess_info,
             "recorder": match_recorder.get_hud_status() if match_recorder is not None else None,
@@ -1689,8 +1739,15 @@ class TableturfWebRuntime:
 
         def _apply(ctx: Dict[str, Any]) -> None:
             with self._state_lock:
+                old_cfg = self.config
                 self.config = new_cfg
                 self.config.save(self.settings_path)
+            if (
+                int(old_cfg.rollout_budget) != int(new_cfg.rollout_budget)
+                or int(old_cfg.rollout_threads) != int(new_cfg.rollout_threads)
+            ):
+                ctx["cached_ai_moves"] = None
+                ctx["last_ai_compute_ms"] = 0.0
             want_recorder = bool(new_cfg.auto_record or new_cfg.save_losses or new_cfg.save_wins)
             mr: Optional[MatchAutoRecorder] = ctx["match_recorder"]
             if want_recorder:
@@ -1745,7 +1802,9 @@ class TableturfWebRuntime:
                 ft.settle_wait_ms = int(new_cfg.settle_ms)
                 ft.preview_timeout_ms = int(new_cfg.preview_timeout_ms)
                 auto_fsm.set_timing(ft)
-                auto_fsm.set_match_context(ext.deck_tracker.build_match_context())
+                auto_fsm.set_match_context(
+                    ext.deck_tracker.build_match_context(rollout_budget=0)
+                )
             self._publish_state(self._build_running_state(ctx), broadcast=True)
 
         self._run_on_worker(_apply)
@@ -1868,6 +1927,10 @@ class TableturfWebRuntime:
                     fsm_status=ctx["last_fsm_hud"],
                     rec_status=ctx["last_rec_hud"],
                     session_status=ctx["last_session_hud"],
+                    ai_meta={
+                        "rollout_budget": int(self.config.rollout_budget),
+                        "compute_ms": float(ctx.get("last_ai_compute_ms", 0.0)),
+                    },
                 )
             self.snapshot_dir.mkdir(parents=True, exist_ok=True)
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")

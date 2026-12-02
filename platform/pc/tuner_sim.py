@@ -631,6 +631,20 @@ class TableturfMatchSim:
         tracker_b = None
         flags_a = 0
         flags_b = 0
+        ro_budget_a = 0
+        ro_topk_a = 0
+        ro_keep_a = 0
+        ro_mode_a = 0
+        ro_tlim_a = 0
+        ro_seed_a = 0
+        ro_threads_a = 1
+        ro_budget_b = 0
+        ro_topk_b = 0
+        ro_keep_b = 0
+        ro_mode_b = 0
+        ro_tlim_b = 0
+        ro_seed_b = 0
+        ro_threads_b = 1
         if ctx_cfg_a is not None or ctx_cfg_b is not None:
             from vision.deck_tracker import MatchDeckTracker
 
@@ -642,6 +656,13 @@ class TableturfMatchSim:
                     int(ctx_cfg_a.get("ai_style", 0)),
                 )
                 flags_a = int(ctx_cfg_a.get("feature_flags", 0))
+                ro_budget_a = int(ctx_cfg_a.get("rollout_budget", 0))
+                ro_topk_a = int(ctx_cfg_a.get("top_k", 0))
+                ro_keep_a = int(ctx_cfg_a.get("halving_keep_k", 0))
+                ro_mode_a = int(ctx_cfg_a.get("rollout_mode", 0))
+                ro_tlim_a = int(ctx_cfg_a.get("time_limit_ms", 0))
+                ro_seed_a = int(ctx_cfg_a.get("rng_seed", 0))
+                ro_threads_a = max(1, int(ctx_cfg_a.get("rollout_threads", 1)))
             if ctx_cfg_b is not None and ctx_cfg_b.get("use_tracker", True):
                 tracker_b = MatchDeckTracker(known_deck=src_b, turn_debounce_frames=1)
                 tracker_b.set_enemy_identity(
@@ -650,6 +671,13 @@ class TableturfMatchSim:
                     int(ctx_cfg_b.get("ai_style", 0)),
                 )
                 flags_b = int(ctx_cfg_b.get("feature_flags", 0))
+                ro_budget_b = int(ctx_cfg_b.get("rollout_budget", 0))
+                ro_topk_b = int(ctx_cfg_b.get("top_k", 0))
+                ro_keep_b = int(ctx_cfg_b.get("halving_keep_k", 0))
+                ro_mode_b = int(ctx_cfg_b.get("rollout_mode", 0))
+                ro_tlim_b = int(ctx_cfg_b.get("time_limit_ms", 0))
+                ro_seed_b = int(ctx_cfg_b.get("rng_seed", 0))
+                ro_threads_b = max(1, int(ctx_cfg_b.get("rollout_threads", 1)))
 
         sp_a, sp_b = 0, 0
         passes_a, passes_b = 0, 0
@@ -698,7 +726,15 @@ class TableturfMatchSim:
                     turn_left=turn_left,
                     observed_enemy_sp=sp_b,
                 )
-                m_ctx_a = tracker_a.build_match_context(feature_flags=flags_a)
+                m_ctx_a = tracker_a.build_match_context(
+                    feature_flags=flags_a,
+                    rollout_budget=ro_budget_a,
+                    top_k=ro_topk_a,
+                    halving_keep_k=ro_keep_a,
+                    rollout_mode=ro_mode_a,
+                    time_limit_ms=ro_tlim_a,
+                    rng_seed=ro_seed_a,
+                )
             if tracker_b is not None:
                 tracker_b.update(
                     board=view_b,
@@ -707,7 +743,15 @@ class TableturfMatchSim:
                     turn_left=turn_left,
                     observed_enemy_sp=sp_a,
                 )
-                m_ctx_b = tracker_b.build_match_context(feature_flags=flags_b)
+                m_ctx_b = tracker_b.build_match_context(
+                    feature_flags=flags_b,
+                    rollout_budget=ro_budget_b,
+                    top_k=ro_topk_b,
+                    halving_keep_k=ro_keep_b,
+                    rollout_mode=ro_mode_b,
+                    time_limit_ms=ro_tlim_b,
+                    rng_seed=ro_seed_b,
+                )
 
             pkt_a = TableturfStatePacket(
                 seq_num=13 - turn_left,
@@ -734,13 +778,41 @@ class TableturfMatchSim:
                 board=view_b,
             )
 
+            use_mt_a = (
+                ro_threads_a > 1
+                and ro_budget_a > 0
+                and getattr(self.bridge, "has_rollout_api", False)
+            )
+            use_mt_b = (
+                ro_threads_b > 1
+                and ro_budget_b > 0
+                and getattr(b_engine, "has_rollout_api", False)
+            )
             if latencies_a_ms is not None:
                 t_st = time.perf_counter()
-                dec_a = self.bridge.compute_best_move(pkt_a, weights_a, match_ctx=m_ctx_a)
+                dec_a = (
+                    self.bridge.compute_best_move_rollout(
+                        pkt_a, weights_a, match_ctx=m_ctx_a, num_threads=ro_threads_a
+                    )
+                    if use_mt_a
+                    else self.bridge.compute_best_move(pkt_a, weights_a, match_ctx=m_ctx_a)
+                )
                 latencies_a_ms.append((time.perf_counter() - t_st) * 1000.0)
             else:
-                dec_a = self.bridge.compute_best_move(pkt_a, weights_a, match_ctx=m_ctx_a)
-            dec_b = b_engine.compute_best_move(pkt_b, weights_b, match_ctx=m_ctx_b)
+                dec_a = (
+                    self.bridge.compute_best_move_rollout(
+                        pkt_a, weights_a, match_ctx=m_ctx_a, num_threads=ro_threads_a
+                    )
+                    if use_mt_a
+                    else self.bridge.compute_best_move(pkt_a, weights_a, match_ctx=m_ctx_a)
+                )
+            dec_b = (
+                b_engine.compute_best_move_rollout(
+                    pkt_b, weights_b, match_ctx=m_ctx_b, num_threads=ro_threads_b
+                )
+                if use_mt_b
+                else b_engine.compute_best_move(pkt_b, weights_b, match_ctx=m_ctx_b)
+            )
 
             # Collect cell intentions in canonical (Player A) board coordinates
             cells_a: Dict[Tuple[int, int], bool] = {}
@@ -2012,13 +2084,998 @@ def run_phase1_gates(
     return 0 if all_ok else 2
 
 
+# ---------------------------------------------------------------------------
+# Phase 2 (V3.4) Rollout Profiling, Ablation & Unseen-Deck Benchmarks
+# ---------------------------------------------------------------------------
+
+@lru_cache(maxsize=4)
+def _get_unseen_player_deck_numbers(seed: int = 20261202) -> Tuple[Tuple[int, ...], ...]:
+    import tableturf_db as tdb
+
+    db = tdb.load_official_db()
+    preset = db.get("preset_decks", {})
+    npc_sigs = {
+        tuple(sorted(int(x) for x in preset[str(npc["lv3_deck"])]))
+        for npc in db["npcs"]
+        if str(npc["lv3_deck"]) in preset
+    }
+
+    by_tier: Dict[str, List[Tuple[int, int]]] = {"micro": [], "mid": [], "heavy": [], "nosp": []}
+    for c in db["cards"]:
+        num = int(c["number"])
+        cc = int(c["cell_count"])
+        has_sp = any("S" in row for row in c["pattern"])
+        if not has_sp:
+            by_tier["nosp"].append((num, cc))
+        elif cc <= 5:
+            by_tier["micro"].append((num, cc))
+        elif cc <= 10:
+            by_tier["mid"].append((num, cc))
+        else:
+            by_tier["heavy"].append((num, cc))
+
+    rng = random.Random(int(seed))
+    seen_sigs = set(npc_sigs)
+    out_decks: List[Tuple[int, ...]] = []
+
+    def _sample_archetype(n_micro: int, n_mid: int, n_heavy: int, n_nosp: int, min_c: int, max_c: int) -> None:
+        for _ in range(1000):
+            picked = (
+                rng.sample(by_tier["micro"], n_micro)
+                + rng.sample(by_tier["mid"], n_mid)
+                + rng.sample(by_tier["heavy"], n_heavy)
+                + (rng.sample(by_tier["nosp"], n_nosp) if n_nosp > 0 else [])
+            )
+            tot_cells = sum(item[1] for item in picked)
+            if not (min_c <= tot_cells <= max_c):
+                continue
+            nums = [item[0] for item in picked]
+            sig = tuple(sorted(nums))
+            if sig in seen_sigs or len(set(nums)) != 15:
+                continue
+            seen_sigs.add(sig)
+            rng.shuffle(nums)
+            out_decks.append(tuple(nums))
+            return
+        raise RuntimeError(f"Failed to sample unseen player deck ({min_c}..{max_c} cells)")
+
+    # 12 high-scoring 135c..165c power decks
+    for i in range(12):
+        if i % 2 == 0:
+            _sample_archetype(2, 7, 6, 0, 135, 165)
+        else:
+            _sample_archetype(3, 6, 6, 0, 135, 165)
+
+    # 10 compact agile decks (100c..130c)
+    for i in range(10):
+        if i % 2 == 0:
+            _sample_archetype(5, 7, 3, 0, 100, 130)
+        else:
+            _sample_archetype(4, 8, 3, 0, 100, 130)
+
+    # 8 nuke-equipped high-scoring decks (135c..160c, 1..2 12c/3sp no-SP nukes)
+    for i in range(8):
+        if i % 2 == 0:
+            _sample_archetype(2, 7, 5, 1, 135, 160)
+        else:
+            _sample_archetype(2, 6, 5, 2, 135, 160)
+
+    return tuple(out_decks)
+
+
+def build_unseen_player_decks(seed: int = 20261202) -> List[List[HandCardInfo]]:
+    """Build 30 diverse unseen high-scoring player decks disjoint from official NPC decks."""
+    import tableturf_db as tdb
+
+    db = tdb.load_official_db()
+    deck_nums = _get_unseen_player_deck_numbers(seed)
+    return [tdb.deck_ids_to_hand_list(db, list(nums)) for nums in deck_nums]
+
+
+def _make_phase2_ctx_cfg(
+    kind: str,
+    opp_npc_idx: int,
+    npc_styles: Sequence[int],
+    flags: Optional[int],
+    rollout_cfg: Optional[dict],
+) -> Optional[dict]:
+    cfg = _make_phase1_ctx_pair(kind, opp_npc_idx, npc_styles, flags)
+    if cfg is None:
+        return None
+    if rollout_cfg:
+        for k in (
+            "rollout_budget",
+            "top_k",
+            "halving_keep_k",
+            "rollout_mode",
+            "time_limit_ms",
+            "rng_seed",
+            "rollout_threads",
+        ):
+            if k in rollout_cfg:
+                cfg[k] = int(rollout_cfg[k])
+    return cfg
+
+
+def _eval_phase2_single_pair(
+    sim_chal: TableturfMatchSim,
+    bridge_opp: Union[TableturfCoreBridge, _LegacyFixedAbiBridge],
+    sim_opp: TableturfMatchSim,
+    w_chal: Optional[WeightsConfig],
+    w_opp: Optional[WeightsConfig],
+    flags_chal: int,
+    flags_opp: Optional[int],
+    ro_chal: Optional[dict],
+    ro_opp: Optional[dict],
+    assets: dict,
+    item: Tuple[str, str, int, int, int, int, int],
+    decks_a_override: Optional[List[List[HandCardInfo]]] = None,
+    decks_b_override: Optional[List[List[HandCardInfo]]] = None,
+) -> Tuple[str, int, int, int, int, float, int]:
+    map_code, kind, dx, dy, nx, ny, seed = item
+    mspec = assets["maps"][map_code]
+    deck_x = (decks_a_override[dx] if decks_a_override is not None else assets["decks"][dx])
+    deck_y = (decks_b_override[dy] if decks_b_override is not None else assets["decks"][dy])
+    npc_styles = assets["npc_styles"]
+
+    ctx_c1 = _make_phase2_ctx_cfg(kind, ny, npc_styles, flags_chal, ro_chal)
+    ctx_o1 = _make_phase2_ctx_cfg(kind, nx, npc_styles, flags_opp, ro_opp)
+    lats_a: List[float] = []
+    r1 = sim_chal.play_match(
+        w_chal,
+        w_opp,
+        seed=seed,
+        map_spec=mspec,
+        deck_a_cards=deck_x,
+        deck_b_cards=deck_y,
+        bridge_b=bridge_opp,
+        ctx_cfg_a=ctx_c1,
+        ctx_cfg_b=ctx_o1,
+        latencies_a_ms=lats_a,
+    )
+
+    ctx_c2 = _make_phase2_ctx_cfg(kind, nx, npc_styles, flags_chal, ro_chal)
+    ctx_o2 = _make_phase2_ctx_cfg(kind, ny, npc_styles, flags_opp, ro_opp)
+    r2 = sim_opp.play_match(
+        w_opp,
+        w_chal,
+        seed=seed,
+        map_spec=mspec,
+        deck_a_cards=deck_x,
+        deck_b_cards=deck_y,
+        bridge_b=sim_chal.bridge,
+        ctx_cfg_a=ctx_o2,
+        ctx_cfg_b=ctx_c2,
+    )
+
+    d1 = r1.diff
+    d2 = -r2.diff
+    w_cnt = (1 if d1 > 0 else 0) + (1 if d2 > 0 else 0)
+    l_cnt = (1 if d1 < 0 else 0) + (1 if d2 < 0 else 0)
+    d_cnt = (1 if d1 == 0 else 0) + (1 if d2 == 0 else 0)
+    return map_code, w_cnt, l_cnt, d_cnt, d1 + d2, sum(lats_a), len(lats_a)
+
+
+def _worker_eval_phase2_batch(
+    payload: Tuple[
+        str,
+        str,
+        Optional[dict],
+        Optional[dict],
+        int,
+        Optional[int],
+        Optional[dict],
+        Optional[dict],
+        int,
+        bool,
+        List[Tuple[str, str, int, int, int, int, int]],
+    ]
+) -> List[Tuple[str, int, int, int, int, float, int]]:
+    assert _WORKER_SIM is not None
+    (
+        opp_dll,
+        opp_abi,
+        w_chal_d,
+        w_opp_d,
+        flags_chal,
+        flags_opp,
+        ro_chal,
+        ro_opp,
+        unseen_seed,
+        use_unseen_decks,
+        chunk,
+    ) = payload
+    assets = _get_official_phase1_assets()
+    unseen_decks = build_unseen_player_decks(unseen_seed) if use_unseen_decks else None
+    w_chal = _weights_from_dict(w_chal_d) if w_chal_d is not None else None
+    w_opp = _weights_from_dict(w_opp_d) if w_opp_d is not None else None
+
+    if opp_dll:
+        key = (opp_dll, opp_abi)
+        if key not in _WORKER_LEGACY_CACHE:
+            b_opp: Union[TableturfCoreBridge, _LegacyFixedAbiBridge] = (
+                TableturfCoreBridge(opp_dll)
+                if opp_abi == "v33"
+                else _LegacyFixedAbiBridge(opp_dll, abi=opp_abi)
+            )
+            _WORKER_LEGACY_CACHE[key] = (b_opp, TableturfMatchSim(b_opp))
+        b_opp, sim_opp = _WORKER_LEGACY_CACHE[key]
+    else:
+        b_opp = _WORKER_SIM.bridge
+        sim_opp = _WORKER_SIM
+
+    out: List[Tuple[str, int, int, int, int, float, int]] = []
+    for item in chunk:
+        out.append(
+            _eval_phase2_single_pair(
+                _WORKER_SIM,
+                b_opp,
+                sim_opp,
+                w_chal,
+                w_opp,
+                flags_chal,
+                flags_opp,
+                ro_chal,
+                ro_opp,
+                assets,
+                item,
+                decks_a_override=unseen_decks,
+                decks_b_override=unseen_decks,
+            )
+        )
+    return out
+
+
+def evaluate_phase2_schedule(
+    *,
+    challenger_weights: Optional[WeightsConfig],
+    opponent_dll: str,
+    opp_abi: str = "v33",
+    opponent_weights: Optional[WeightsConfig],
+    flags_chal: int,
+    flags_opp: Optional[int],
+    ro_chal: Optional[dict],
+    ro_opp: Optional[dict],
+    schedule: Sequence[Tuple[str, str, int, int, int, int, int]],
+    sim_chal: TableturfMatchSim,
+    pool: Optional[ProcessPoolExecutor],
+    workers: int,
+    use_unseen_decks: bool = False,
+    unseen_seed: int = 20261202,
+) -> dict:
+    """Run paired evaluation for Phase 2 and return full global + per-map + latency metrics."""
+    results: List[Tuple[str, int, int, int, int, float, int]] = []
+    w_chal_d = asdict(challenger_weights) if challenger_weights is not None else None
+    w_opp_d = asdict(opponent_weights) if opponent_weights is not None else None
+
+    if pool is not None and workers > 1 and len(schedule) >= 2:
+        n_chunks = min(len(schedule), workers * 3)
+        chunks: List[List[Tuple[str, str, int, int, int, int, int]]] = [[] for _ in range(n_chunks)]
+        for idx, item in enumerate(schedule):
+            chunks[idx % n_chunks].append(item)
+        payloads = [
+            (
+                opponent_dll,
+                opp_abi,
+                w_chal_d,
+                w_opp_d,
+                flags_chal,
+                flags_opp,
+                ro_chal,
+                ro_opp,
+                unseen_seed,
+                use_unseen_decks,
+                ch,
+            )
+            for ch in chunks
+            if ch
+        ]
+        for batch in pool.map(_worker_eval_phase2_batch, payloads):
+            results.extend(batch)
+    else:
+        assets = _get_official_phase1_assets()
+        unseen_decks = build_unseen_player_decks(unseen_seed) if use_unseen_decks else None
+        if opponent_dll:
+            b_opp: Union[TableturfCoreBridge, _LegacyFixedAbiBridge] = (
+                TableturfCoreBridge(opponent_dll)
+                if opp_abi == "v33"
+                else _LegacyFixedAbiBridge(opponent_dll, abi=opp_abi)
+            )
+            sim_opp = TableturfMatchSim(b_opp)
+        else:
+            b_opp = sim_chal.bridge
+            sim_opp = sim_chal
+        try:
+            for item in schedule:
+                results.append(
+                    _eval_phase2_single_pair(
+                        sim_chal,
+                        b_opp,
+                        sim_opp,
+                        challenger_weights,
+                        opponent_weights,
+                        flags_chal,
+                        flags_opp,
+                        ro_chal,
+                        ro_opp,
+                        assets,
+                        item,
+                        decks_a_override=unseen_decks,
+                        decks_b_override=unseen_decks,
+                    )
+                )
+        finally:
+            if opponent_dll and hasattr(b_opp, "close"):
+                b_opp.close()
+
+    wins_i = sum(r[1] for r in results)
+    losses_i = sum(r[2] for r in results)
+    draws_i = sum(r[3] for r in results)
+    tot_games = wins_i + losses_i + draws_i
+    score_pts = wins_i + 0.5 * draws_i
+    wr = score_pts / max(1, tot_games)
+    avg_diff = sum(r[4] for r in results) / max(1, tot_games)
+    ci_lo, ci_hi = wilson_ci_95(score_pts, tot_games)
+    llr, sprt_state = sprt_llr(wins_i, losses_i, draws_i)
+    lat_sum = sum(r[5] for r in results)
+    lat_cnt = sum(r[6] for r in results)
+    mean_lat_ms = lat_sum / max(1, lat_cnt)
+
+    map_acc: Dict[str, List[float]] = {}
+    for m_code, wi, li, di, diff_sum, _, _ in results:
+        if m_code not in map_acc:
+            map_acc[m_code] = [0.0, 0.0, 0]
+        map_acc[m_code][0] += wi + 0.5 * di
+        map_acc[m_code][1] += float(diff_sum)
+        map_acc[m_code][2] += wi + li + di
+
+    per_map = {}
+    for m_code, vals in sorted(map_acc.items()):
+        m_n = int(vals[2])
+        m_wr = vals[0] / max(1, m_n)
+        m_ci_lo, m_ci_hi = wilson_ci_95(vals[0], m_n)
+        per_map[m_code] = {
+            "wr": m_wr,
+            "diff": vals[1] / max(1, m_n),
+            "games": m_n,
+            "ci_lo": m_ci_lo,
+            "ci_hi": m_ci_hi,
+        }
+
+    return {
+        "wins": wins_i,
+        "losses": losses_i,
+        "draws": draws_i,
+        "games": tot_games,
+        "wr": wr,
+        "avg_diff": avg_diff,
+        "ci_lo": ci_lo,
+        "ci_hi": ci_hi,
+        "llr": llr,
+        "sprt": sprt_state,
+        "mean_lat_ms": mean_lat_ms,
+        "per_map": per_map,
+    }
+
+
+def _collect_profile_snapshots(
+    bridge: TableturfCoreBridge,
+    base_weights: WeightsConfig,
+    seed_base: int = 20261202,
+) -> List[Tuple[str, int, TableturfStatePacket, object]]:
+    from py_bridge import TT_FEAT_PHASE1_DEFAULT
+    from vision.deck_tracker import MatchDeckTracker
+
+    assets = _get_official_phase1_assets()
+    map_names: List[str] = assets["map_names"]
+    n_npc = len(assets["npc_deck_ids"])
+    snapshots: List[Tuple[str, int, TableturfStatePacket, object]] = []
+    target_turns = {11, 7, 3}
+
+    for idx_m, m_code in enumerate(map_names):
+        mspec = assets["maps"][m_code]
+        dx = assets["npc_deck_ids"][idx_m % n_npc]
+        dy = assets["npc_deck_ids"][(idx_m + 5) % n_npc]
+        src_a = assets["decks"][dx]
+        src_b = assets["decks"][dy]
+        rng = random.Random(seed_base + idx_m * 97)
+        deck_a = [copy.deepcopy(c) for c in src_a]
+        deck_b = [copy.deepcopy(c) for c in src_b]
+        rng.shuffle(deck_a)
+        rng.shuffle(deck_b)
+        hand_a = [deck_a.pop() for _ in range(4)]
+        hand_b = [deck_b.pop() for _ in range(4)]
+
+        tracker_a = MatchDeckTracker(known_deck=src_a, turn_debounce_frames=1)
+        tracker_b = MatchDeckTracker(known_deck=src_b, turn_debounce_frames=1)
+        if idx_m % 2 == 0:
+            tracker_a.set_enemy_identity(0, 0xFF, 0)  # UNKNOWN_PASSERBY
+        else:
+            opp_npc = (idx_m + 5) % n_npc
+            tracker_a.set_enemy_identity(1, opp_npc, int(assets["npc_styles"][opp_npc]))
+        tracker_b.set_enemy_identity(1, idx_m % n_npc, int(assets["npc_styles"][idx_m % n_npc]))
+
+        board = mspec.create_initial_board()
+        r_sum, c_sum = mspec.r_sum, mspec.c_sum
+        center_r, center_c = mspec.center_row, mspec.center_col
+        sp_a, sp_b = 0, 0
+        activated_sp: set[Tuple[int, int]] = set()
+
+        for turn_left in range(12, 0, -1):
+            view_a = board
+            view_b = _swap_board_perspective_bbox(board, r_sum, c_sum)
+            tracker_a.update(
+                board=view_a, hand=hand_a, phase=GamePhase.TURN_HAND, turn_left=turn_left, observed_enemy_sp=sp_b
+            )
+            tracker_b.update(
+                board=view_b, hand=hand_b, phase=GamePhase.TURN_HAND, turn_left=turn_left, observed_enemy_sp=sp_a
+            )
+            m_ctx_a = tracker_a.build_match_context(feature_flags=TT_FEAT_PHASE1_DEFAULT)
+            m_ctx_b = tracker_b.build_match_context(feature_flags=TT_FEAT_PHASE1_DEFAULT)
+            pkt_a = TableturfStatePacket(
+                seq_num=13 - turn_left,
+                game_phase=GamePhase.TURN_HAND,
+                turn_left=turn_left,
+                my_sp=sp_a,
+                cursor_slot=0,
+                board_center_row=center_r,
+                board_center_col=center_c,
+                deck_info=_make_deck_summary(deck_a, enemy_sp=sp_b),
+                hand=hand_a,
+                board=view_a,
+            )
+            pkt_b = TableturfStatePacket(
+                seq_num=13 - turn_left,
+                game_phase=GamePhase.TURN_HAND,
+                turn_left=turn_left,
+                my_sp=sp_b,
+                cursor_slot=0,
+                board_center_row=center_r,
+                board_center_col=center_c,
+                deck_info=_make_deck_summary(deck_b, enemy_sp=sp_a),
+                hand=hand_b,
+                board=view_b,
+            )
+            if turn_left in target_turns:
+                snapshots.append((m_code, turn_left, copy.deepcopy(pkt_a), copy.deepcopy(m_ctx_a)))
+
+            dec_a = bridge.compute_best_move(pkt_a, base_weights, match_ctx=m_ctx_a)
+            dec_b = bridge.compute_best_move(pkt_b, base_weights, match_ctx=m_ctx_b)
+
+            cells_a: Dict[Tuple[int, int], bool] = {}
+            cells_b: Dict[Tuple[int, int], bool] = {}
+            size_a, size_b = 99, 99
+            if dec_a.action_type == AIActionType.PLACE:
+                card_a = hand_a[dec_a.card_slot]
+                size_a = int(card_a.cell_count)
+                if dec_a.use_sp and sp_a >= card_a.sp_cost:
+                    sp_a -= int(card_a.sp_cost)
+                for br, bc, is_sp in _extract_placed_cells(card_a, dec_a.rotation, dec_a.anchor_row, dec_a.anchor_col):
+                    if 0 <= br < BOARD_MAX_SIZE and 0 <= bc < BOARD_MAX_SIZE:
+                        cells_a[(br, bc)] = is_sp
+            else:
+                sp_a = min(30, sp_a + 1)
+
+            if dec_b.action_type == AIActionType.PLACE:
+                card_b = hand_b[dec_b.card_slot]
+                size_b = int(card_b.cell_count)
+                if dec_b.use_sp and sp_b >= card_b.sp_cost:
+                    sp_b -= int(card_b.sp_cost)
+                for br_f, bc_f, is_sp in _extract_placed_cells(card_b, dec_b.rotation, dec_b.anchor_row, dec_b.anchor_col):
+                    br, bc = _unflip_coord_bbox(br_f, bc_f, r_sum, c_sum)
+                    if 0 <= br < BOARD_MAX_SIZE and 0 <= bc < BOARD_MAX_SIZE:
+                        cells_b[(br, bc)] = is_sp
+            else:
+                sp_b = min(30, sp_b + 1)
+
+            for coord in set(cells_a.keys()) | set(cells_b.keys()):
+                r, c = coord
+                in_a, in_b = coord in cells_a, coord in cells_b
+                if in_a and not in_b:
+                    board[r, c] = int(BoardCell.MY_SPECIAL if cells_a[coord] else BoardCell.MY_NORMAL)
+                elif in_b and not in_a:
+                    board[r, c] = int(BoardCell.ENEMY_SPECIAL if cells_b[coord] else BoardCell.ENEMY_NORMAL)
+                else:
+                    spa, spb = cells_a[coord], cells_b[coord]
+                    at_a = bool(dec_a.action_type == AIActionType.PLACE and dec_a.use_sp)
+                    at_b = bool(dec_b.action_type == AIActionType.PLACE and dec_b.use_sp)
+                    if spa and spb:
+                        board[r, c] = int(BoardCell.WALL)
+                    elif spa:
+                        board[r, c] = int(BoardCell.MY_SPECIAL)
+                    elif spb:
+                        board[r, c] = int(BoardCell.ENEMY_SPECIAL)
+                    elif at_a and not at_b:
+                        board[r, c] = int(BoardCell.MY_NORMAL)
+                    elif at_b and not at_a:
+                        board[r, c] = int(BoardCell.ENEMY_NORMAL)
+                    elif size_a < size_b:
+                        board[r, c] = int(BoardCell.MY_NORMAL)
+                    elif size_b < size_a:
+                        board[r, c] = int(BoardCell.ENEMY_NORMAL)
+                    else:
+                        board[r, c] = int(BoardCell.WALL)
+
+            for r in range(BOARD_MAX_SIZE):
+                for c in range(BOARD_MAX_SIZE):
+                    cell = int(board[r, c])
+                    if cell in (int(BoardCell.MY_SPECIAL), int(BoardCell.ENEMY_SPECIAL)):
+                        if (r, c) not in activated_sp and _is_8nb_filled(board, r, c):
+                            activated_sp.add((r, c))
+                            if cell == int(BoardCell.MY_SPECIAL):
+                                sp_a = min(30, sp_a + 1)
+                            else:
+                                sp_b = min(30, sp_b + 1)
+            if 0 <= dec_a.card_slot < 4:
+                hand_a[dec_a.card_slot] = deck_a.pop() if deck_a else HandCardInfo()
+            if 0 <= dec_b.card_slot < 4:
+                hand_b[dec_b.card_slot] = deck_b.pop() if deck_b else HandCardInfo()
+
+    return snapshots
+
+
+def run_phase2_profile(
+    *,
+    bridge: TableturfCoreBridge,
+    base_weights: WeightsConfig,
+    seed: int = 20261202,
+    mode_filter: Optional[Sequence[int]] = None,
+) -> int:
+    """Profile 1-thread C99 hotspot breakdown and PC multi-thread scaling across all 15 official maps."""
+    from py_bridge import RolloutMode, RolloutProfileCounters
+
+    snapshots = _collect_profile_snapshots(bridge, base_weights, seed_base=seed)
+    print(
+        f"\n=== Phase 2 (V3.4) Rollout Profiling ({len(snapshots)} snapshots across 15 official maps: T11/T7/T3) ===",
+        flush=True,
+    )
+
+    def _lat_stats(xs: List[float]) -> Tuple[float, float, float, float]:
+        if not xs:
+            return 0.0, 0.0, 0.0, 0.0
+        s = sorted(xs)
+        return (
+            sum(s) / len(s),
+            s[len(s) // 2],
+            s[min(len(s) - 1, int(0.95 * len(s)))],
+            s[-1],
+        )
+
+    # Part A: 1-Thread Hotspot Breakdown at budget=1600
+    print("\n[Part A] 1-Thread C99 Hotspot Breakdown (budget=1600, top_k=12, keep_k=4):", flush=True)
+    all_modes = (
+        (RolloutMode.FULL_T1, "FULL_T1"),
+        (RolloutMode.EARLY_NNUE_D4, "EARLY_NNUE_D4"),
+        (RolloutMode.EARLY_NNUE_D3, "EARLY_NNUE_D3"),
+        (RolloutMode.MID_LATE_ONLY, "MID_LATE_ONLY"),
+        (RolloutMode.ALL_NNUE_D4, "ALL_NNUE_D4"),
+        (RolloutMode.ALL_NNUE_D3, "ALL_NNUE_D3"),
+    )
+    allowed_set = set(int(x) for x in mode_filter) if mode_filter else None
+    modes = tuple((m, n) for (m, n) in all_modes if allowed_set is None or int(m) in allowed_set)
+    for mode_enum, mode_name in modes:
+        by_turn: Dict[int, List[float]] = {11: [], 7: [], 3: []}
+        all_tot: List[float] = []
+        prep_l: List[float] = []
+        s1_l: List[float] = []
+        s2_l: List[float] = []
+        prof = RolloutProfileCounters()
+        rollout_ms_sum = 0.0
+
+        for _, t_left, pkt, base_ctx in snapshots:
+            ctx_m = copy.deepcopy(base_ctx)
+            ctx_m.budget.rollout_budget = 1600
+            ctx_m.budget.top_k = 12
+            ctx_m.budget.halving_keep_k = 4
+            ctx_m.budget.reserved_mode = int(mode_enum)
+            _, info = bridge.compute_ranked_moves_rollout(
+                pkt, base_weights, match_ctx=ctx_m, max_moves=1, num_threads=1, collect_profile=True
+            )
+            by_turn[t_left].append(float(info["total_ms"]))
+            all_tot.append(float(info["total_ms"]))
+            prep_l.append(float(info["prep_ms"]))
+            s1_l.append(float(info["stage1_ms"]))
+            s2_l.append(float(info["stage2_ms"]))
+            rollout_ms_sum += float(info["stage1_ms"]) + float(info["stage2_ms"])
+            prof.add_inplace(info["profile"])
+
+        om, op50, op95, omax = _lat_stats(all_tot)
+        t11_m = _lat_stats(by_turn[11])[0]
+        t7_m = _lat_stats(by_turn[7])[0]
+        t3_m = _lat_stats(by_turn[3])[0]
+        pm = sum(prep_l) / max(1, len(prep_l))
+        s1m = sum(s1_l) / max(1, len(s1_l))
+        s2m = sum(s2_l) / max(1, len(s2_l))
+        us_game = (rollout_ms_sum * 1000.0) / max(1, prof.games_run)
+        us_turn = (rollout_ms_sum * 1000.0) / max(1, prof.turns_simulated)
+        tot_anc = prof.normal_anchors_tested + prof.sp_anchors_tested
+        tot_leg = prof.normal_legal_moves + prof.sp_legal_moves
+        ns_anc = (rollout_ms_sum * 1e6) / max(1, tot_anc)
+        print(
+            f"  {mode_name:14s} | mean={om:6.1f}ms (p50={op50:5.1f} p95={op95:6.1f} max={omax:6.1f}) | "
+            f"T11={t11_m:6.1f} T7={t7_m:6.1f} T3={t3_m:5.1f} | "
+            f"prep={pm:4.1f} s1={s1m:5.1f} s2={s2m:5.1f}\n"
+            f"                 counters: games={prof.games_run} turns={prof.turns_simulated} "
+            f"anc={tot_anc} (legal={tot_leg}) nnue={prof.nnue_leaf_evals} | "
+            f"{us_game:5.1f} us/game, {us_turn:5.1f} us/sim_turn, {ns_anc:4.1f} ns/anc",
+            flush=True,
+        )
+
+    # Warm up worker pool once before measuring MT scaling
+    _, warm_t, warm_pkt, warm_ctx = snapshots[0]
+    ctx_warm = copy.deepcopy(warm_ctx)
+    ctx_warm.budget.rollout_budget = 64
+    ctx_warm.budget.reserved_mode = int(RolloutMode.FULL_T1)
+    bridge.compute_best_move_rollout(warm_pkt, base_weights, match_ctx=ctx_warm, num_threads=16)
+
+    # Part B: PC Multi-Thread Scaling & Bit-Exact Parity
+    print("\n[Part B] PC Multi-Thread Scaling & 1T-vs-NT Bit-Exact Parity:", flush=True)
+    mt_candidates = (
+        (RolloutMode.FULL_T1, "FULL_T1"),
+        (RolloutMode.EARLY_NNUE_D4, "EARLY_NNUE_D4"),
+        (RolloutMode.ALL_NNUE_D4, "ALL_NNUE_D4"),
+        (RolloutMode.ALL_NNUE_D3, "ALL_NNUE_D3"),
+    )
+    mt_modes = tuple((m, n) for (m, n) in mt_candidates if allowed_set is None or int(m) in allowed_set)
+    for budget in (1600, 2000):
+        for mode_enum, mode_name in mt_modes:
+            ref_decs: List[AIDecision] = []
+            t1_mean = 0.0
+            for nt in (1, 4, 8, 12, 16):
+                lats: List[float] = []
+                mismatches = 0
+                for idx_s, (_, _, pkt, base_ctx) in enumerate(snapshots):
+                    ctx_m = copy.deepcopy(base_ctx)
+                    ctx_m.budget.rollout_budget = budget
+                    ctx_m.budget.top_k = 12
+                    ctx_m.budget.halving_keep_k = 4
+                    ctx_m.budget.reserved_mode = int(mode_enum)
+                    t0 = time.perf_counter()
+                    dec = bridge.compute_best_move_rollout(
+                        pkt, base_weights, match_ctx=ctx_m, num_threads=nt
+                    )
+                    lats.append((time.perf_counter() - t0) * 1000.0)
+                    if nt == 1:
+                        ref_decs.append(dec)
+                    elif dec != ref_decs[idx_s]:
+                        mismatches += 1
+                mean_ms, p50_ms, p95_ms, max_ms = _lat_stats(lats)
+                if nt == 1:
+                    t1_mean = mean_ms
+                speedup = t1_mean / max(1e-6, mean_ms)
+                print(
+                    f"  B={budget:4d} {mode_name:14s} {nt:2d}T | "
+                    f"mean={mean_ms:6.1f}ms p50={p50_ms:5.1f} p95={p95_ms:6.1f} max={max_ms:6.1f} | "
+                    f"speedup={speedup:4.2f}x | parity={len(snapshots)-mismatches}/{len(snapshots)}",
+                    flush=True,
+                )
+                if mismatches > 0:
+                    print(f"[ERROR] 1T vs {nt}T bit-exact parity failed ({mismatches} mismatches)!", file=sys.stderr)
+                    return 1
+    return 0
+
+
+def run_phase2_ablation(
+    *,
+    pairs: int,
+    workers: int,
+    base_seed: int,
+    budget: int,
+    mode_ids: Sequence[int],
+    base_weights: WeightsConfig,
+    sim: TableturfMatchSim,
+    pool: Optional[ProcessPoolExecutor],
+) -> int:
+    """Run paired V3.4 (rollout mode) vs V3.3 (budget=0) horizon ablation across 15 official maps."""
+    from py_bridge import RolloutMode, TT_FEAT_PHASE1_DEFAULT
+
+    mode_names = {
+        int(RolloutMode.DEFAULT): "DEFAULT",
+        int(RolloutMode.FULL_T1): "FULL_T1",
+        int(RolloutMode.EARLY_NNUE_D4): "EARLY_NNUE_D4",
+        int(RolloutMode.EARLY_NNUE_D3): "EARLY_NNUE_D3",
+        int(RolloutMode.MID_LATE_ONLY): "MID_LATE_ONLY",
+        int(RolloutMode.ALL_NNUE_D4): "ALL_NNUE_D4",
+        int(RolloutMode.ALL_NNUE_D3): "ALL_NNUE_D3",
+    }
+    sched = build_phase1_schedule(pairs, "mixed", base_seed)
+    print(
+        f"\n=== Phase 2 (V3.4) Horizon Ablation vs V3.3 (budget=0) ===\n"
+        f"rollout_budget={budget}, pairs={pairs} (N={pairs*2} games/mode, 15 official maps mixed), workers={workers}\n",
+        flush=True,
+    )
+
+    for mid in mode_ids:
+        t0 = time.perf_counter()
+        ro_chal = {
+            "rollout_budget": int(budget),
+            "top_k": 12,
+            "halving_keep_k": 4,
+            "rollout_mode": int(mid),
+            "rollout_threads": 1,
+        }
+        res = evaluate_phase2_schedule(
+            challenger_weights=base_weights,
+            opponent_dll="",
+            opp_abi="v33",
+            opponent_weights=base_weights,
+            flags_chal=TT_FEAT_PHASE1_DEFAULT,
+            flags_opp=TT_FEAT_PHASE1_DEFAULT,
+            ro_chal=ro_chal,
+            ro_opp=None,
+            schedule=sched,
+            sim_chal=sim,
+            pool=pool,
+            workers=workers,
+        )
+        dt = time.perf_counter() - t0
+        mname = mode_names.get(int(mid), f"MODE_{mid}")
+        print(
+            f"  [{mname:14s}] N={res['games']:4d} (W={res['wins']} L={res['losses']} D={res['draws']}) | "
+            f"WR={res['wr']*100:5.2f}% [{res['ci_lo']*100:5.2f}%, {res['ci_hi']*100:5.2f}%] | "
+            f"diff={res['avg_diff']:+6.2f} | LLR={res['llr']:+5.2f} ({res['sprt']}) | "
+            f"1T={res['mean_lat_ms']:5.1f}ms/turn | wall={dt:5.1f}s",
+            flush=True,
+        )
+        per_map_items = []
+        regressed = []
+        for m_code, mp in res["per_map"].items():
+            tag = "!" if mp["ci_hi"] < 0.50 else ""
+            per_map_items.append(f"{m_code}:{mp['wr']*100:4.1f}%({mp['diff']:+4.1f}){tag}")
+            if mp["ci_hi"] < 0.50:
+                regressed.append(m_code)
+        print("    maps: " + " | ".join(per_map_items), flush=True)
+        if regressed:
+            print(f"    WARNING: per-map 95% CI upper < 50% on: {', '.join(regressed)}", flush=True)
+
+    return 0
+
+
+def build_unseen_passerby_schedule(
+    num_pairs: int,
+    base_seed: int,
+    num_decks: int = 30,
+) -> List[Tuple[str, str, int, int, int, int, int]]:
+    """Build unbiased 15-map UNKNOWN_PASSERBY schedule over unseen player deck pool."""
+    assets = _get_official_phase1_assets()
+    map_names: List[str] = assets["map_names"]
+    rng = random.Random(int(base_seed))
+    sched: List[Tuple[str, str, int, int, int, int, int]] = []
+    for p_idx in range(num_pairs):
+        map_code = map_names[p_idx % len(map_names)]
+        seed = int(base_seed) + p_idx * 37 + 11
+        dx = rng.randrange(num_decks)
+        dy = rng.randrange(num_decks)
+        if dy == dx:
+            dy = (dx + 7) % num_decks
+        sched.append((map_code, "passerby", dx, dy, 0xFF, 0xFF, seed))
+    return sched
+
+
+def run_phase2_gates(
+    *,
+    v33_dll: str,
+    v32_dll: str,
+    pairs: int,
+    workers: int,
+    base_seed: int,
+    budget: int,
+    gate_ids: Sequence[int],
+    base_weights: WeightsConfig,
+    sim: TableturfMatchSim,
+    pool: Optional[ProcessPoolExecutor],
+) -> int:
+    """Execute all Milestone 6 Phase 2 (V3.4) hard Go/No-Go gates across 15 official maps."""
+    from py_bridge import RolloutMode, TT_FEAT_PHASE1_DEFAULT
+
+    v33_path = Path(v33_dll)
+    v32_path = Path(v32_dll)
+    if 1 in gate_ids or 3 in gate_ids:
+        if not v33_path.is_file():
+            print(f"[ERROR] Frozen V3.3 DLL not found: {v33_path}", file=sys.stderr)
+            return 1
+    if 2 in gate_ids:
+        if not v32_path.is_file():
+            print(f"[ERROR] Frozen V3.2 DLL not found: {v32_path}", file=sys.stderr)
+            return 1
+
+    ro_default = {
+        "rollout_budget": int(budget),
+        "top_k": 12,
+        "halving_keep_k": 4,
+        "rollout_mode": int(RolloutMode.DEFAULT),
+        "rollout_threads": 1,
+    }
+    resolved_mode = sim.bridge.resolve_rollout_mode(int(RolloutMode.DEFAULT))
+    print(
+        f"\n=== Milestone 6 Phase 2 (V3.4) Hard Go/No-Go Gates ===\n"
+        f"rollout_budget={budget} | resolved_default_mode={resolved_mode} | "
+        f"pairs/gate={pairs} (N={pairs * 2} games) | workers={workers} | seed={base_seed}\n",
+        flush=True,
+    )
+
+    all_ok = True
+
+    def _check_and_print_gate(label: str, res: dict, wall_s: float) -> bool:
+        ci_ok = (res["ci_lo"] > 0.50) or (res["sprt"] == "H1" and res["avg_diff"] > 0.0)
+        diff_ok = res["avg_diff"] > 0.0
+        regressed = [m for m, mp in res["per_map"].items() if mp["ci_hi"] < 0.50]
+        map_ok = len(regressed) == 0
+        passed = ci_ok and diff_ok and map_ok
+        print(
+            f"  [{'PASS' if passed else 'FAIL'}] {label:42s} | N={res['games']:4d} "
+            f"(W={res['wins']} L={res['losses']} D={res['draws']}) | "
+            f"WR={res['wr']*100:5.2f}% [{res['ci_lo']*100:5.2f}%, {res['ci_hi']*100:5.2f}%] | "
+            f"diff={res['avg_diff']:+6.2f} | LLR={res['llr']:+5.2f} ({res['sprt']}) | "
+            f"1T={res['mean_lat_ms']:5.1f}ms | wall={wall_s:5.1f}s",
+            flush=True,
+        )
+        map_parts = []
+        for m_code, mp in res["per_map"].items():
+            tag = "!" if mp["ci_hi"] < 0.50 else ""
+            map_parts.append(
+                f"{m_code}:{mp['wr']*100:4.1f}%[{mp['ci_lo']*100:4.1f}..{mp['ci_hi']*100:4.1f}]({mp['diff']:+4.1f}){tag}"
+            )
+        print("    maps: " + " | ".join(map_parts), flush=True)
+        if regressed:
+            print(f"    FAIL single-map regression (95% CI upper < 50%): {', '.join(regressed)}", flush=True)
+        return passed
+
+    # Gate 1: V3.4 vs Frozen V3.3 (15-Map Mixed)
+    if 1 in gate_ids:
+        t0 = time.perf_counter()
+        s_g1 = build_phase1_schedule(pairs, "mixed", base_seed)
+        g1 = evaluate_phase2_schedule(
+            challenger_weights=base_weights,
+            opponent_dll=str(v33_path),
+            opp_abi="v33",
+            opponent_weights=None,
+            flags_chal=TT_FEAT_PHASE1_DEFAULT,
+            flags_opp=TT_FEAT_PHASE1_DEFAULT,
+            ro_chal=ro_default,
+            ro_opp=None,
+            schedule=s_g1,
+            sim_chal=sim,
+            pool=pool,
+            workers=workers,
+        )
+        all_ok = _check_and_print_gate("Gate 1: V3.4 vs Frozen V3.3 (Mixed)", g1, time.perf_counter() - t0) and all_ok
+
+    # Gate 2: V3.4 vs Frozen V3.2 (15-Map Mixed)
+    if 2 in gate_ids:
+        t0 = time.perf_counter()
+        s_g2 = build_phase1_schedule(pairs, "mixed", base_seed + 100000)
+        g2 = evaluate_phase2_schedule(
+            challenger_weights=base_weights,
+            opponent_dll=str(v32_path),
+            opp_abi="v30",
+            opponent_weights=None,
+            flags_chal=TT_FEAT_PHASE1_DEFAULT,
+            flags_opp=None,
+            ro_chal=ro_default,
+            ro_opp=None,
+            schedule=s_g2,
+            sim_chal=sim,
+            pool=pool,
+            workers=workers,
+        )
+        all_ok = _check_and_print_gate("Gate 2: V3.4 vs Frozen V3.2 (Mixed)", g2, time.perf_counter() - t0) and all_ok
+
+    # Gate 3: V3.4 UNKNOWN_PASSERBY vs Frozen V3.3 UNKNOWN_PASSERBY on Unseen Decks
+    if 3 in gate_ids:
+        t0 = time.perf_counter()
+        unseen_decks = build_unseen_player_decks(20261202)
+        s_g3 = build_unseen_passerby_schedule(pairs, base_seed + 200000, num_decks=len(unseen_decks))
+        g3 = evaluate_phase2_schedule(
+            challenger_weights=base_weights,
+            opponent_dll=str(v33_path),
+            opp_abi="v33",
+            opponent_weights=None,
+            flags_chal=TT_FEAT_PHASE1_DEFAULT,
+            flags_opp=TT_FEAT_PHASE1_DEFAULT,
+            ro_chal=ro_default,
+            ro_opp=None,
+            schedule=s_g3,
+            sim_chal=sim,
+            pool=pool,
+            workers=workers,
+            use_unseen_decks=True,
+            unseen_seed=20261202,
+        )
+        all_ok = _check_and_print_gate("Gate 3: V3.4 vs V3.3 (Unseen Passerby)", g3, time.perf_counter() - t0) and all_ok
+
+    # Gate 4: 48-Game Mirror Symmetry + 1T-vs-12T Bit-Exact Parity & PC Latency
+    if 4 in gate_ids:
+        t0 = time.perf_counter()
+        s_mir = build_phase1_schedule(24, "mirror", base_seed + 400000)
+        g4_mir = evaluate_phase2_schedule(
+            challenger_weights=base_weights,
+            opponent_dll="",
+            opp_abi="v33",
+            opponent_weights=base_weights,
+            flags_chal=TT_FEAT_PHASE1_DEFAULT,
+            flags_opp=TT_FEAT_PHASE1_DEFAULT,
+            ro_chal=ro_default,
+            ro_opp=ro_default,
+            schedule=s_mir,
+            sim_chal=sim,
+            pool=pool,
+            workers=workers,
+        )
+        mir_ok = (abs(g4_mir["wr"] - 0.5) < 1e-9) and (abs(g4_mir["avg_diff"]) < 1e-9)
+        print(
+            f"  [{'PASS' if mir_ok else 'FAIL'}] {'Gate 4A: 48g V3.4 Mirror Symmetry':42s} | "
+            f"WR={g4_mir['wr']*100:5.2f}% | diff={g4_mir['avg_diff']:+6.2f} | "
+            f"wall={time.perf_counter() - t0:5.1f}s",
+            flush=True,
+        )
+        all_ok = mir_ok and all_ok
+
+        snapshots = _collect_profile_snapshots(sim.bridge, base_weights, seed_base=base_seed)
+        _, _, w_pkt, w_ctx = snapshots[0]
+        ctx_w = copy.deepcopy(w_ctx)
+        ctx_w.budget.rollout_budget = 64
+        ctx_w.budget.reserved_mode = int(RolloutMode.DEFAULT)
+        sim.bridge.compute_best_move_rollout(w_pkt, base_weights, match_ctx=ctx_w, num_threads=12)
+
+        for b_chk in (1600, 2000):
+            decs_1t: List[AIDecision] = []
+            lats_12t: List[float] = []
+            mismatches = 0
+            for idx_s, (_, _, pkt, b_ctx) in enumerate(snapshots):
+                ctx_c = copy.deepcopy(b_ctx)
+                ctx_c.budget.rollout_budget = b_chk
+                ctx_c.budget.top_k = 12
+                ctx_c.budget.halving_keep_k = 4
+                ctx_c.budget.reserved_mode = int(RolloutMode.DEFAULT)
+                decs_1t.append(
+                    sim.bridge.compute_best_move_rollout(pkt, base_weights, match_ctx=ctx_c, num_threads=1)
+                )
+                t_st = time.perf_counter()
+                d12 = sim.bridge.compute_best_move_rollout(pkt, base_weights, match_ctx=ctx_c, num_threads=12)
+                lats_12t.append((time.perf_counter() - t_st) * 1000.0)
+                if d12 != decs_1t[idx_s]:
+                    mismatches += 1
+            mean_ms = sum(lats_12t) / max(1, len(lats_12t))
+            p95_ms = sorted(lats_12t)[min(len(lats_12t) - 1, int(0.95 * len(lats_12t)))]
+            lat_ok = (mismatches == 0) and (mean_ms <= 500.0)
+            print(
+                f"  [{'PASS' if lat_ok else 'FAIL'}] "
+                f"{f'Gate 4B: DEFAULT B={b_chk} 1T==12T & Lat':42s} | "
+                f"parity={len(snapshots)-mismatches}/{len(snapshots)} | "
+                f"12T mean={mean_ms:5.1f}ms p95={p95_ms:5.1f}ms",
+                flush=True,
+            )
+            all_ok = lat_ok and all_ok
+
+    print(f"\nOverall Phase 2 Go/No-Go Gates Status: {'ALL PASSED' if all_ok else 'FAILED'}\n", flush=True)
+    return 0 if all_ok else 2
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     default_workers = max(1, min(8, os.cpu_count() or 4))
     parser = argparse.ArgumentParser(description="Tableturf C99 Multi-Map League Simulator & Weight Tuner (V2.1)")
-    parser.add_argument("--mode", choices=("bench", "bench-suite", "tune", "replay", "phase1-gate"), default="bench")
+    parser.add_argument(
+        "--mode",
+        choices=(
+            "bench",
+            "bench-suite",
+            "tune",
+            "replay",
+            "phase1-gate",
+            "phase2-profile",
+            "phase2-ablation",
+            "phase2-gate",
+        ),
+        default="bench",
+    )
     parser.add_argument("--games", type=int, default=12, help="Number of paired matches per opponent (games = 2 * value)")
-    parser.add_argument("--pairs", type=int, default=540, help="Paired matches per gate in --mode phase1-gate (games = 2 * value)")
+    parser.add_argument("--pairs", type=int, default=540, help="Paired matches per gate/ablation (games = 2 * value)")
     parser.add_argument("--opp-dll", default="build/frozen_v32_core.dll", help="Path to frozen V3.2 DLL for --mode phase1-gate")
+    parser.add_argument("--v33-dll", default="build/frozen_v33_core.dll", help="Path to frozen V3.3 DLL for Phase 2")
+    parser.add_argument("--rollout-budget", type=int, default=0, help="Rollout budget override (e.g. 400 or 1600)")
+    parser.add_argument("--rollout-modes", default="1,2,3,4", help="Comma-separated TT_RolloutMode_e IDs for phase2-ablation")
+    parser.add_argument("--gates", default="1,2,3,4", help="Comma-separated gate IDs (1..4) for --mode phase2-gate")
     parser.add_argument("--generations", type=int, default=12, help="League evolution generations for --mode tune")
     parser.add_argument("--population", type=int, default=8, help="Challengers per generation")
     parser.add_argument("--workers", type=int, default=default_workers, help="Parallel worker processes")
@@ -2057,6 +3114,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 0
 
+    if args.mode == "phase2-profile":
+        prof_seed = 20261202 if args.seed == 42 else int(args.seed)
+        prof_filter = [int(tok.strip()) for tok in str(args.rollout_modes).split(",") if tok.strip()] if "--rollout-modes" in (argv or sys.argv[1:]) else None
+        try:
+            return run_phase2_profile(
+                bridge=bridge,
+                base_weights=base_weights,
+                seed=prof_seed,
+                mode_filter=prof_filter,
+            )
+        finally:
+            bridge.close()
+
     workers = max(1, int(args.workers))
     pool: Optional[ProcessPoolExecutor] = (
         ProcessPoolExecutor(max_workers=workers, initializer=_worker_init) if workers > 1 else None
@@ -2070,6 +3140,38 @@ def main(argv: Optional[List[str]] = None) -> int:
                 pairs=max(1, int(args.pairs)),
                 workers=workers,
                 base_seed=gate_seed,
+                base_weights=base_weights,
+                sim=sim,
+                pool=pool,
+            )
+
+        if args.mode == "phase2-ablation":
+            abl_seed = 20261202 if args.seed == 42 else int(args.seed)
+            abl_budget = int(args.rollout_budget) if int(args.rollout_budget) > 0 else 400
+            mode_ids = [int(tok.strip()) for tok in str(args.rollout_modes).split(",") if tok.strip()]
+            return run_phase2_ablation(
+                pairs=max(1, int(args.pairs)),
+                workers=workers,
+                base_seed=abl_seed,
+                budget=abl_budget,
+                mode_ids=mode_ids,
+                base_weights=base_weights,
+                sim=sim,
+                pool=pool,
+            )
+
+        if args.mode == "phase2-gate":
+            g2_seed = 20261202 if args.seed == 42 else int(args.seed)
+            g2_budget = int(args.rollout_budget) if int(args.rollout_budget) > 0 else 1600
+            gate_ids = [int(tok.strip()) for tok in str(args.gates).split(",") if tok.strip()]
+            return run_phase2_gates(
+                v33_dll=args.v33_dll,
+                v32_dll=args.opp_dll,
+                pairs=max(1, int(args.pairs)),
+                workers=workers,
+                base_seed=g2_seed,
+                budget=g2_budget,
+                gate_ids=gate_ids,
                 base_weights=base_weights,
                 sim=sim,
                 pool=pool,

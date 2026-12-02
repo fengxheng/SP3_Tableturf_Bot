@@ -657,7 +657,17 @@ class MatchDeckTracker:
             enemy_sp=esp,
         )
 
-    def build_match_context(self, feature_flags: int = 0) -> MatchContext:
+    def build_match_context(
+        self,
+        feature_flags: int = 0,
+        *,
+        rollout_budget: int = 0,
+        top_k: int = 0,
+        halving_keep_k: int = 0,
+        rollout_mode: int = 0,
+        time_limit_ms: int = 0,
+        rng_seed: int = 0,
+    ) -> MatchContext:
         """Build an immutable AI_MatchContext_t snapshot reflecting current match beliefs."""
         if self._own_rom_deck is not None:
             own_ctx = OwnDeckContext(
@@ -691,7 +701,15 @@ class MatchDeckTracker:
         return MatchContext(
             own_deck=own_ctx,
             enemy_belief=enemy_ctx,
-            budget=SearchBudget(feature_flags=int(feature_flags) & 0xFFFFFFFF),
+            budget=SearchBudget(
+                rollout_budget=max(0, min(0xFFFF, int(rollout_budget))),
+                time_limit_ms=max(0, min(0xFFFF, int(time_limit_ms))),
+                top_k=max(0, min(0xFF, int(top_k))),
+                halving_keep_k=max(0, min(0xFF, int(halving_keep_k))),
+                reserved_mode=max(0, min(0xFF, int(rollout_mode))),
+                feature_flags=int(feature_flags) & 0xFFFFFFFF,
+                rng_seed=int(rng_seed) & 0xFFFFFFFF,
+            ),
         )
 
     def update(

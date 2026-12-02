@@ -111,6 +111,8 @@
       hold_ms: Number(c.hold_ms ?? 48),
       release_ms: Number(c.release_ms ?? 56),
       settle_ms: Number(c.settle_ms ?? 220),
+      rollout_budget: Number(c.rollout_budget ?? 1600),
+      rollout_threads: Number(c.rollout_threads ?? 0),
     };
   }
 
@@ -455,6 +457,12 @@
     if (document.activeElement !== $("advHoldMs")) $("advHoldMs").value = String(r.hold_ms ?? 48);
     if (document.activeElement !== $("advReleaseMs")) $("advReleaseMs").value = String(r.release_ms ?? 56);
     if (document.activeElement !== $("advSettleMs")) $("advSettleMs").value = String(r.settle_ms ?? 220);
+    if (document.activeElement !== $("advRolloutBudget")) {
+      $("advRolloutBudget").value = String(r.rollout_budget ?? 1600);
+    }
+    if (document.activeElement !== $("advRolloutThreads")) {
+      $("advRolloutThreads").value = String(r.rollout_threads ?? 0);
+    }
     updateRuntimeDirtyBadge();
   }
 
@@ -617,7 +625,10 @@
       $("tileAiList").innerHTML = "";
     } else {
       const m0 = topMoves[0];
-      $("tileAiScore").textContent = `TOT ${m0.total_score}`;
+      const rb = Number((st.ai && st.ai.rollout_budget) || 0);
+      const cms = Math.round(Number((st.ai && st.ai.compute_ms) || 0));
+      $("tileAiScore").textContent =
+        rb > 0 ? `TOT ${m0.total_score} · R${rb} (${cms}ms)` : `TOT ${m0.total_score}`;
       $("tileAiPrimary").textContent = m0.action === "PASS"
         ? `PASS · 丢弃 S${m0.card_slot}`
         : `S${m0.card_slot} R${m0.rotation} ${m0.use_sp ? "SP" : "NM"} @(${m0.anchor[0]},${m0.anchor[1]})`;
@@ -1057,6 +1068,8 @@
     bindRuntimeNumber("advHoldMs", "hold_ms");
     bindRuntimeNumber("advReleaseMs", "release_ms");
     bindRuntimeNumber("advSettleMs", "settle_ms");
+    bindRuntimeNumber("advRolloutBudget", "rollout_budget");
+    bindRuntimeNumber("advRolloutThreads", "rollout_threads");
 
     $("advWeightsSelect").addEventListener("change", () => {
       const liveW = (state.liveConfig && state.liveConfig.weights_path) || "";
@@ -1075,6 +1088,10 @@
           hold_ms: Number($("advHoldMs").value) || 48,
           release_ms: Number($("advReleaseMs").value) || 56,
           settle_ms: Number($("advSettleMs").value) || 220,
+          rollout_budget:
+            $("advRolloutBudget").value === "" ? 1600 : Math.max(0, Number($("advRolloutBudget").value)),
+          rollout_threads:
+            $("advRolloutThreads").value === "" ? 0 : Math.max(0, Number($("advRolloutThreads").value)),
         },
         null,
         { clearRuntimeDirty: true }
