@@ -1396,3 +1396,61 @@ def test_v33_rom_lookup_noise_guard_elimination_and_passerby_profiling() -> None
     assert m_unk == AIEnemyMode.UNKNOWN_PASSERBY and i_unk == TT_ROM_NPC_UNKNOWN
     m_ov, i_ov, _ = resolve_live_enemy_identity("竹荚雄", enemy_mode_override="passerby", catalog=cat)
     assert m_ov == AIEnemyMode.UNKNOWN_PASSERBY and i_ov == TT_ROM_NPC_UNKNOWN
+
+
+def test_winloss_report_legality_and_archive_parse(tmp_path: Path) -> None:
+    import winloss_report as wl
+    from protocol import BoardCell, CardCell, DeckSummary, HandCardInfo
+
+    def card(cells: List[Tuple[int, int]], sp: Optional[Tuple[int, int]] = None, cost: int = 2) -> HandCardInfo:
+        g = np.zeros((8, 8), dtype=np.uint8)
+        for r, c in cells:
+            g[r, c] = int(CardCell.NORMAL)
+        if sp is not None:
+            g[sp] = int(CardCell.SPECIAL)
+        return HandCardInfo(valid=1, sp_cost=cost, cell_count=len(cells) + (sp is not None), grid=g)
+
+    board = np.full((27, 27), int(BoardCell.WALL), dtype=np.uint8)
+    board[5:10, 5:10] = int(BoardCell.EMPTY)
+    board[7, 7] = int(BoardCell.MY_SPECIAL)
+    hand = [card([(0, 0)], (0, 1)), card([(0, c) for c in range(5)], (0, 5)), card([(0, 0)], cost=0), card([(0, 0)], cost=0)]
+    # 1x6 bar cannot fit a 5x5 region; tiny cards can.
+    n_norm, n_sp = wl.playable_card_counts(board, hand, my_sp=0)
+    assert n_norm == 3 and n_sp == 0
+
+    board_sealed = board.copy()
+    board_sealed[5:10, 5:10] = int(BoardCell.ENEMY_NORMAL)
+    board_sealed[7, 7] = int(BoardCell.MY_SPECIAL)
+    board_sealed[5, 5] = int(BoardCell.EMPTY)
+    n_norm2, n_sp2 = wl.playable_card_counts(board_sealed, hand, my_sp=5)
+    assert n_norm2 == 0
+    assert n_sp2 == 1  # only the 2-cell card fits over enemy ink next to our special cell
+
+    d = tmp_path / "match_20261202_120000_box_seats_LOSE"
+    d.mkdir()
+    (d / "meta.json").write_text(json.dumps({"npc_name": "员工", "npc_level": 3, "map_name": "box_seats"}), encoding="utf-8")
+    pkts = bytearray()
+    for t in range(12, 0, -1):
+        b = board.copy()
+        b[5, 5:5 + (12 - t)] = int(BoardCell.ENEMY_NORMAL)
+        pkts += TableturfStatePacket(
+            game_phase=GamePhase.TURN_HAND, turn_left=t, my_sp=1, hand=hand, board=b,
+            deck_info=DeckSummary(enemy_sp=2),
+        ).pack()
+    (d / "packets.bin").write_bytes(bytes(pkts))
+    (d / "events.log").write_text(
+        "[0] STATE seq=1 phase=MULLIGAN turn=0 | AI#MULLIGAN_REDRAW\n"
+        "[1] STATE seq=2 phase=TURN_HAND turn=3 sp=1\n[2] FSM FSM: TURN_HAND -> PASS macro\n",
+        encoding="utf-8",
+    )
+    ms = wl.parse_match(d)
+    assert ms is not None and ms.outcome == "LOSE" and ms.npc == "员工"
+    assert ms.my_pass_turns == [3] and ms.mulligan_redraw
+    assert ms.diff(12) == 1 and ms.diff(1) == 1 - 11
+    assert ms.turns[3].enemy_sp == 2
+
+    out_md = tmp_path / "report.md"
+    out_md.write_text("hand-written\n" + wl._AUTO_MARKER + "\nstale\n", encoding="utf-8")
+    assert wl.main(["--matches-dir", str(tmp_path), "--since", "20261201_0000", "--out-md", str(out_md)]) == 0
+    text = out_md.read_text(encoding="utf-8")
+    assert text.startswith("hand-written\n") and "stale" not in text and "## 7." in text
