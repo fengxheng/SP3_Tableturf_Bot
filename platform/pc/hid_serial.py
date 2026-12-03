@@ -288,16 +288,22 @@ class SerialHidGamepad:
             seq,
         )
 
-    def push_btn(
+    def _push_action_with_retry(
         self,
-        btns: int = Btn.NONE,
-        hat: int = Hat.NEUTRAL,
-        hold_ms: int = DEFAULT_HOLD_MS,
-        release_ms: int = DEFAULT_RELEASE_MS,
+        *,
+        btns: int,
+        hat: int,
+        hold_ms: int,
+        release_ms: int,
+        lx: int = STICK_CENTER,
+        ly: int = STICK_CENTER,
+        rx: int = STICK_CENTER,
+        ry: int = STICK_CENTER,
+        use_sticks: bool = False,
         wait_if_full: bool = True,
         max_wait_s: float = 2.0,
+        label: str = "PUSH_BTN",
     ) -> SerialAck:
-        """Enqueue a button/D-Pad press on the STM32. Retries briefly if queue is full."""
         deadline = time.monotonic() + max_wait_s
         while True:
             seq = self._next_seq()
@@ -308,6 +314,11 @@ class SerialHidGamepad:
                 hat=hat,
                 hold_ms=hold_ms,
                 release_ms=release_ms,
+                lx=lx,
+                ly=ly,
+                rx=rx,
+                ry=ry,
+                use_sticks=use_sticks,
             )
             ack = self._transact(frame, seq)
             if ack.status == SerialAckStatus.OK:
@@ -315,7 +326,28 @@ class SerialHidGamepad:
             if ack.status == SerialAckStatus.QUEUE_FULL and wait_if_full and time.monotonic() < deadline:
                 time.sleep(0.016)
                 continue
-            raise RuntimeError(f"STM32 rejected PUSH_BTN: status={ack.status.name}, queue={ack.queue_count}")
+            raise RuntimeError(f"STM32 rejected {label}: status={ack.status.name}, queue={ack.queue_count}")
+
+    def push_btn(
+        self,
+        btns: int = Btn.NONE,
+        hat: int = Hat.NEUTRAL,
+        hold_ms: int = DEFAULT_HOLD_MS,
+        release_ms: int = DEFAULT_RELEASE_MS,
+        wait_if_full: bool = True,
+        max_wait_s: float = 2.0,
+    ) -> SerialAck:
+        """Enqueue a button/D-Pad press on the STM32. Retries briefly if queue is full."""
+        return self._push_action_with_retry(
+            btns=btns,
+            hat=hat,
+            hold_ms=hold_ms,
+            release_ms=release_ms,
+            use_sticks=False,
+            wait_if_full=wait_if_full,
+            max_wait_s=max_wait_s,
+            label="PUSH_BTN",
+        )
 
     def push_raw(
         self,
@@ -327,11 +359,11 @@ class SerialHidGamepad:
         ry: int = STICK_CENTER,
         hold_ms: int = DEFAULT_HOLD_MS,
         release_ms: int = DEFAULT_RELEASE_MS,
+        wait_if_full: bool = True,
+        max_wait_s: float = 2.0,
     ) -> SerialAck:
-        seq = self._next_seq()
-        frame = pack_cmd_frame(
-            SerialCmdType.PUSH_BTN,
-            seq=seq,
+        """Enqueue a raw button + analog stick action on the STM32. Retries briefly if queue is full."""
+        return self._push_action_with_retry(
             btns=btns,
             hat=hat,
             hold_ms=hold_ms,
@@ -341,11 +373,10 @@ class SerialHidGamepad:
             rx=rx,
             ry=ry,
             use_sticks=True,
+            wait_if_full=wait_if_full,
+            max_wait_s=max_wait_s,
+            label="PUSH_RAW",
         )
-        ack = self._transact(frame, seq)
-        if ack.status != SerialAckStatus.OK:
-            raise RuntimeError(f"STM32 rejected PUSH_RAW: status={ack.status.name}")
-        return ack
 
     def wait_until_idle(self, timeout_s: float = 15.0, poll_interval_s: float = 0.02) -> SerialAck:
         """Block until STM32 reports queue_count == 0."""
@@ -400,16 +431,9 @@ class SerialHidFsmAdapter:
     def get_tick_ms(self) -> int:
         return int(time.monotonic_ns() // 1_000_000) & 0xFFFFFFFF
 
-    def push_btn(self, btns: int, hat: int, hold_ms: int, release_ms: int) -> bool:
+    def _run_push(self, label: str, fn) -> bool:
         try:
-            ack = self.gamepad.push_btn(
-                btns=btns,
-                hat=hat,
-                hold_ms=hold_ms,
-                release_ms=release_ms,
-                wait_if_full=True,
-                max_wait_s=1.0,
-            )
+            ack = fn()
             self.last_usb_state = ack.usb_state
             self.last_queue_count = max(1, ack.queue_count)
             self.total_pushed += 1
@@ -417,8 +441,48 @@ class SerialHidFsmAdapter:
             return True
         except Exception as exc:
             if self._on_error is not None:
-                self._on_error(f"HID push_btn error: {exc}")
+                self._on_error(f"HID {label} error: {exc}")
             return False
+
+    def push_btn(self, btns: int, hat: int, hold_ms: int, release_ms: int) -> bool:
+        return self._run_push(
+            "push_btn",
+            lambda: self.gamepad.push_btn(
+                btns=btns,
+                hat=hat,
+                hold_ms=hold_ms,
+                release_ms=release_ms,
+                wait_if_full=True,
+                max_wait_s=1.0,
+            ),
+        )
+
+    def push_raw(
+        self,
+        btns: int = Btn.NONE,
+        hat: int = Hat.NEUTRAL,
+        lx: int = STICK_CENTER,
+        ly: int = STICK_CENTER,
+        rx: int = STICK_CENTER,
+        ry: int = STICK_CENTER,
+        hold_ms: int = DEFAULT_HOLD_MS,
+        release_ms: int = DEFAULT_RELEASE_MS,
+    ) -> bool:
+        return self._run_push(
+            "push_raw",
+            lambda: self.gamepad.push_raw(
+                btns=btns,
+                hat=hat,
+                lx=lx,
+                ly=ly,
+                rx=rx,
+                ry=ry,
+                hold_ms=hold_ms,
+                release_ms=release_ms,
+                wait_if_full=True,
+                max_wait_s=1.0,
+            ),
+        )
 
     def is_queue_empty(self) -> bool:
         if self.last_queue_count == 0:
@@ -476,21 +540,92 @@ _NAME_TO_ACTION: dict[str, tuple[int, int]] = {
     "ZL": (Btn.ZL, Hat.NEUTRAL),
     "ZR": (Btn.ZR, Hat.NEUTRAL),
     "MINUS": (Btn.MINUS, Hat.NEUTRAL),
+    "-": (Btn.MINUS, Hat.NEUTRAL),
     "PLUS": (Btn.PLUS, Hat.NEUTRAL),
+    "+": (Btn.PLUS, Hat.NEUTRAL),
     "LCLICK": (Btn.LCLICK, Hat.NEUTRAL),
+    "L3": (Btn.LCLICK, Hat.NEUTRAL),
+    "LS": (Btn.LCLICK, Hat.NEUTRAL),
     "RCLICK": (Btn.RCLICK, Hat.NEUTRAL),
+    "R3": (Btn.RCLICK, Hat.NEUTRAL),
+    "RS": (Btn.RCLICK, Hat.NEUTRAL),
     "HOME": (Btn.HOME, Hat.NEUTRAL),
     "CAP": (Btn.CAPTURE, Hat.NEUTRAL),
+    "CAPTURE": (Btn.CAPTURE, Hat.NEUTRAL),
     "LR": (Btn.L | Btn.R, Hat.NEUTRAL),
+    "L+R": (Btn.L | Btn.R, Hat.NEUTRAL),
+    "R+L": (Btn.L | Btn.R, Hat.NEUTRAL),
+    "ZLZR": (Btn.ZL | Btn.ZR, Hat.NEUTRAL),
+    "ZRZL": (Btn.ZL | Btn.ZR, Hat.NEUTRAL),
+    "ZL+ZR": (Btn.ZL | Btn.ZR, Hat.NEUTRAL),
+    "ZR+ZL": (Btn.ZL | Btn.ZR, Hat.NEUTRAL),
     "UP": (Btn.NONE, Hat.UP),
     "U": (Btn.NONE, Hat.UP),
+    "UP_RIGHT": (Btn.NONE, Hat.UP_RIGHT),
+    "UR": (Btn.NONE, Hat.UP_RIGHT),
     "RIGHT": (Btn.NONE, Hat.RIGHT),
     "RT": (Btn.NONE, Hat.RIGHT),
+    "DOWN_RIGHT": (Btn.NONE, Hat.DOWN_RIGHT),
+    "DR": (Btn.NONE, Hat.DOWN_RIGHT),
     "DOWN": (Btn.NONE, Hat.DOWN),
     "D": (Btn.NONE, Hat.DOWN),
+    "DOWN_LEFT": (Btn.NONE, Hat.DOWN_LEFT),
+    "DL": (Btn.NONE, Hat.DOWN_LEFT),
     "LEFT": (Btn.NONE, Hat.LEFT),
     "LT": (Btn.NONE, Hat.LEFT),
+    "UP_LEFT": (Btn.NONE, Hat.UP_LEFT),
+    "UL": (Btn.NONE, Hat.UP_LEFT),
 }
+
+_HAT_PAIR_COMBINE: dict[frozenset[int], int] = {
+    frozenset((int(Hat.UP), int(Hat.RIGHT))): int(Hat.UP_RIGHT),
+    frozenset((int(Hat.DOWN), int(Hat.RIGHT))): int(Hat.DOWN_RIGHT),
+    frozenset((int(Hat.DOWN), int(Hat.LEFT))): int(Hat.DOWN_LEFT),
+    frozenset((int(Hat.UP), int(Hat.LEFT))): int(Hat.UP_LEFT),
+}
+
+
+def resolve_button_action(spec: str) -> tuple[str, int, int]:
+    """Resolve a button, D-pad, alias, or '+'-joined combo string into (key, btns, hat)."""
+    raw = str(spec or "").strip().upper()
+    if not raw:
+        raise ValueError("按键名称不能为空")
+    if raw == "+":
+        return "PLUS", int(Btn.PLUS), int(Hat.NEUTRAL)
+    if raw == "-":
+        return "MINUS", int(Btn.MINUS), int(Hat.NEUTRAL)
+
+    if "+" in raw:
+        parts = [p.strip() for p in raw.split("+")]
+        if any(not p for p in parts):
+            raise ValueError(f"不支持的按键组合: {spec}")
+        normalized = "+".join(parts)
+        if normalized in _NAME_TO_ACTION:
+            btns, hat = _NAME_TO_ACTION[normalized]
+            return normalized, int(btns), int(hat)
+
+        comb_btns = 0
+        comb_hat = int(Hat.NEUTRAL)
+        for tok in parts:
+            if tok not in _NAME_TO_ACTION:
+                raise ValueError(f"不支持的按键名称: {tok}")
+            b, h = _NAME_TO_ACTION[tok]
+            comb_btns |= int(b)
+            h_int = int(h)
+            if h_int != int(Hat.NEUTRAL):
+                if comb_hat == int(Hat.NEUTRAL) or comb_hat == h_int:
+                    comb_hat = h_int
+                else:
+                    merged = _HAT_PAIR_COMBINE.get(frozenset((comb_hat, h_int)))
+                    if merged is None:
+                        raise ValueError(f"冲突的方向键组合: {spec}")
+                    comb_hat = merged
+        return normalized, comb_btns, comb_hat
+
+    if raw not in _NAME_TO_ACTION:
+        raise ValueError(f"不支持的按键名称: {spec}")
+    btns, hat = _NAME_TO_ACTION[raw]
+    return raw, int(btns), int(hat)
 
 
 def list_serial_ports() -> None:
@@ -536,7 +671,7 @@ def run_stress_test(pad: SerialHidGamepad, steps: int, hold_ms: int, release_ms:
 
 
 def run_interactive(pad: SerialHidGamepad, hold_ms: int, release_ms: int) -> None:
-    print("Interactive Switch HID shell. Commands: A/B/X/Y/L/R/ZL/ZR/PLUS/MINUS/HOME/CAP/UP/DOWN/LEFT/RIGHT [count], PAIR, STATUS, CLEAR, TEST [n], QUIT")
+    print("Interactive Switch HID shell. Commands: A/B/X/Y/L/R/ZL/ZR/PLUS/MINUS/LCLICK/RCLICK/HOME/CAPTURE/ZR+ZL/UP/DOWN/LEFT/RIGHT [count], PAIR, STATUS, CLEAR, TEST [n], QUIT")
     while True:
         try:
             raw = input("hid> ").strip()
@@ -561,16 +696,18 @@ def run_interactive(pad: SerialHidGamepad, hold_ms: int, release_ms: int) -> Non
         elif cmd == "TEST":
             n = int(parts[1]) if len(parts) >= 2 else 100
             run_stress_test(pad, n, hold_ms, release_ms)
-        elif cmd in _NAME_TO_ACTION:
+        else:
+            try:
+                key, btns, hat = resolve_button_action(cmd)
+            except ValueError:
+                print(f"  Unknown command: {cmd}")
+                continue
             cnt = int(parts[1]) if len(parts) >= 2 else 1
-            btns, hat = _NAME_TO_ACTION[cmd]
             ack = None
             for _ in range(cnt):
                 ack = pad.push_btn(btns=btns, hat=hat, hold_ms=hold_ms, release_ms=release_ms)
             if ack is not None:
-                print(f"  {cmd} x{cnt} -> usb={ack.usb_state.name} queue={ack.queue_count}")
-        else:
-            print(f"  Unknown command: {cmd}")
+                print(f"  {key} x{cnt} -> usb={ack.usb_state.name} queue={ack.queue_count}")
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -612,10 +749,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                 f"usb={st.usb_state.name}, queue={st.queue_count}"
             )
         if args.press:
-            key = args.press.upper()
-            if key not in _NAME_TO_ACTION:
-                parser.error(f"Unknown button/direction '{args.press}'. Valid: {', '.join(sorted(_NAME_TO_ACTION))}")
-            btns, hat = _NAME_TO_ACTION[key]
+            try:
+                key, btns, hat = resolve_button_action(args.press)
+            except ValueError as exc:
+                parser.error(f"Unknown button/direction '{args.press}': {exc}. Valid: {', '.join(sorted(_NAME_TO_ACTION))}")
             for _ in range(max(1, args.repeat)):
                 pad.push_btn(btns=btns, hat=hat, hold_ms=args.hold_ms, release_ms=args.release_ms)
             st = pad.wait_until_idle()

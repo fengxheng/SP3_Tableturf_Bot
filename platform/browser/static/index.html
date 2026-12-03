@@ -309,38 +309,135 @@
         <div id="tab-controls" class="tab-pane">
           <div class="controls-split">
             <div class="gamepad-box">
-              <div class="subhead-row">
-                <span class="subhead">Switch 虚拟手柄遥控</span>
-                <button id="btnPairLr" class="btn-xs btn-xs-accent" type="button">L+R+A 一键配对</button>
+              <div class="subhead-row gamepad-head">
+                <div class="gamepad-title-group">
+                  <span class="subhead">Switch 虚拟手柄遥控</span>
+                  <span id="padHidStatus" class="pad-status-pill">未启动</span>
+                </div>
+                <div class="gamepad-quick-actions">
+                  <button
+                    id="btnSendZrZl"
+                    class="btn-xs btn-xs-indigo"
+                    data-btn="ZR+ZL"
+                    type="button"
+                    title="同时按下 ZR + ZL（例如进入游戏开屏组合键）"
+                    disabled
+                  >ZR+ZL 一键发送</button>
+                  <button id="btnPairLr" class="btn-xs btn-xs-accent" type="button" disabled>L+R+A 一键配对</button>
+                </div>
               </div>
+
+              <div class="gamepad-shoulders">
+                <div class="shoulder-pair">
+                  <button class="pad-btn pad-trigger" data-btn="ZL" type="button" title="ZL 扳机键" disabled>ZL</button>
+                  <button class="pad-btn pad-bumper" data-btn="L" type="button" title="L 肩键" disabled>L</button>
+                </div>
+                <div class="shoulder-pair">
+                  <button class="pad-btn pad-bumper" data-btn="R" type="button" title="R 肩键" disabled>R</button>
+                  <button class="pad-btn pad-trigger" data-btn="ZR" type="button" title="ZR 扳机键" disabled>ZR</button>
+                </div>
+              </div>
+
               <div class="gamepad-layout">
-                <div class="dpad-grid">
+                <div class="dpad-grid" aria-label="十字方向键">
                   <span></span>
-                  <button class="pad-btn" data-btn="UP" type="button">▲</button>
+                  <button class="pad-btn" data-btn="UP" type="button" title="上 (UP)" disabled>▲</button>
                   <span></span>
-                  <button class="pad-btn" data-btn="LEFT" type="button">◀</button>
-                  <button class="pad-btn pad-center" data-btn="HOME" type="button" title="HOME">⌂</button>
-                  <button class="pad-btn" data-btn="RIGHT" type="button">▶</button>
+                  <button class="pad-btn" data-btn="LEFT" type="button" title="左 (LEFT)" disabled>◀</button>
+                  <span class="dpad-pivot" aria-hidden="true"></span>
+                  <button class="pad-btn" data-btn="RIGHT" type="button" title="右 (RIGHT)" disabled>▶</button>
                   <span></span>
-                  <button class="pad-btn" data-btn="DOWN" type="button">▼</button>
-                  <span></span>
-                </div>
-                <div class="shoulder-col">
-                  <button class="pad-btn pad-wide" data-btn="L" type="button">L</button>
-                  <button class="pad-btn pad-wide" data-btn="R" type="button">R</button>
-                  <button class="pad-btn pad-wide" data-btn="PLUS" type="button">+</button>
-                </div>
-                <div class="abxy-grid">
-                  <span></span>
-                  <button class="pad-btn pad-face" data-btn="X" type="button">X</button>
-                  <span></span>
-                  <button class="pad-btn pad-face" data-btn="Y" type="button">Y</button>
-                  <span></span>
-                  <button class="pad-btn pad-face pad-a" data-btn="A" type="button">A</button>
-                  <span></span>
-                  <button class="pad-btn pad-face pad-b" data-btn="B" type="button">B</button>
+                  <button class="pad-btn" data-btn="DOWN" type="button" title="下 (DOWN)" disabled>▼</button>
                   <span></span>
                 </div>
+
+                <div class="gamepad-center">
+                  <div class="center-row">
+                    <button class="pad-btn pad-sys" data-btn="MINUS" type="button" title="减号 (- / MINUS)" disabled>−</button>
+                    <button class="pad-btn pad-sys" data-btn="PLUS" type="button" title="加号 (+ / PLUS)" disabled>+</button>
+                  </div>
+                  <div class="center-row">
+                    <button class="pad-btn pad-sys" data-btn="CAPTURE" type="button" title="截图/录屏键 (CAPTURE)" disabled>
+                      <svg class="pad-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <rect x="4" y="4" width="16" height="16" rx="2"/>
+                        <circle cx="12" cy="12" r="4"/>
+                      </svg>
+                      <span>CAP</span>
+                    </button>
+                    <button class="pad-btn pad-sys" data-btn="HOME" type="button" title="主页键 (HOME)" disabled>
+                      <svg class="pad-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M3 10.5 12 3l9 7.5"/>
+                        <path d="M5 9.5V20h14V9.5"/>
+                      </svg>
+                      <span>HOME</span>
+                    </button>
+                  </div>
+                  <div class="center-row">
+                    <button class="pad-btn pad-stick" data-btn="LCLICK" type="button" title="左摇杆按下 (L3 / LCLICK)" disabled>L3</button>
+                    <button class="pad-btn pad-stick" data-btn="RCLICK" type="button" title="右摇杆按下 (R3 / RCLICK)" disabled>R3</button>
+                  </div>
+                </div>
+
+                <div class="abxy-grid" aria-label="ABXY 功能键">
+                  <span></span>
+                  <button class="pad-btn pad-face pad-x" data-btn="X" type="button" title="X 键" disabled>X</button>
+                  <span></span>
+                  <button class="pad-btn pad-face pad-y" data-btn="Y" type="button" title="Y 键" disabled>Y</button>
+                  <span></span>
+                  <button class="pad-btn pad-face pad-a" data-btn="A" type="button" title="A 键" disabled>A</button>
+                  <span></span>
+                  <button class="pad-btn pad-face pad-b" data-btn="B" type="button" title="B 键" disabled>B</button>
+                  <span></span>
+                </div>
+              </div>
+
+              <div class="gamepad-sticks">
+                <div class="stick-unit">
+                  <div
+                    id="stickLeft"
+                    class="stick-pad is-disabled"
+                    data-stick="left"
+                    role="application"
+                    aria-label="左摇杆 LS"
+                  >
+                    <div id="stickLeftKnob" class="stick-knob">L</div>
+                  </div>
+                  <span class="stick-caption">左摇杆 LS</span>
+                </div>
+
+                <div class="stick-meta">
+                  <div id="stickReadoutL" class="stick-readout mono">L 128,128</div>
+                  <div id="stickReadoutR" class="stick-readout mono">R 128,128</div>
+                  <button
+                    id="btnCenterSticks"
+                    class="btn-xs"
+                    type="button"
+                    title="立即将左右摇杆归中并清空队列"
+                    disabled
+                  >归中</button>
+                  <span class="stick-hint">拖动推杆 · 松手回中</span>
+                </div>
+
+                <div class="stick-unit">
+                  <div
+                    id="stickRight"
+                    class="stick-pad is-disabled"
+                    data-stick="right"
+                    role="application"
+                    aria-label="右摇杆 RS"
+                  >
+                    <div id="stickRightKnob" class="stick-knob">R</div>
+                  </div>
+                  <span class="stick-caption">右摇杆 RS</span>
+                </div>
+              </div>
+
+              <div class="gamepad-footer">
+                <span id="padLastSent" class="pad-last-sent mono">最近发送: --</span>
+                <label class="switch-inline pad-hold-toggle" title="勾选后按下任意按键默认按住 1000 ms（适用于长按 HOME 快捷菜单或长按 CAP 录屏）">
+                  <input id="chkPadLongPress" type="checkbox" />
+                  <span>长按 1s</span>
+                </label>
               </div>
             </div>
 

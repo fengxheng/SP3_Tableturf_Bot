@@ -588,6 +588,30 @@
     }
     $("btnEstop").disabled = !running;
 
+    // Virtual Gamepad HID readiness
+    const hidReady = running && !!st.has_hid;
+    stickState.hidReady = hidReady;
+    const padStatusEl = $("padHidStatus");
+    if (padStatusEl) {
+      padStatusEl.className = `pad-status-pill ${hidReady ? "ready" : ""}`;
+      padStatusEl.textContent = !running
+        ? "未启动"
+        : st.has_hid
+        ? `已连接 · ${usb}`
+        : "纯监视 (无 HID)";
+    }
+    if ($("btnPairLr")) $("btnPairLr").disabled = !hidReady;
+    if ($("btnSendZrZl")) $("btnSendZrZl").disabled = !hidReady;
+    if ($("btnCenterSticks")) $("btnCenterSticks").disabled = !hidReady;
+    if ($("stickLeft")) $("stickLeft").classList.toggle("is-disabled", !hidReady);
+    if ($("stickRight")) $("stickRight").classList.toggle("is-disabled", !hidReady);
+    for (const btn of document.querySelectorAll(".gamepad-box .pad-btn[data-btn]")) {
+      btn.disabled = !hidReady;
+    }
+    if (!hidReady && (stickState.left.dragging || stickState.right.dragging || areSticksDeflected())) {
+      resetAllSticks(false);
+    }
+
     // Video & Launch overlay
     syncStreamElement(st);
     if (prevStatus !== st.status && !running) {
@@ -884,6 +908,296 @@
     }
   }
 
+  function flashPadButton(el) {
+    if (!el) return;
+    el.classList.remove("is-pressed");
+    void el.offsetWidth;
+    el.classList.add("is-pressed");
+    if (el._pressTimer) clearTimeout(el._pressTimer);
+    el._pressTimer = setTimeout(() => {
+      el.classList.remove("is-pressed");
+    }, 160);
+  }
+
+  async function sendGamepadButton(button, triggerEl, { showSuccessToast = false } = {}) {
+    const payload = { button, repeat: 1 };
+    const longChk = $("chkPadLongPress");
+    if (longChk && longChk.checked) {
+      payload.hold_ms = 1000;
+    }
+    try {
+      const res = await apiPost("/api/control/press", payload);
+      flashPadButton(triggerEl);
+      const effHold = res.hold_ms != null ? `${res.hold_ms}ms` : "";
+      const nowStr = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+      const lastEl = $("padLastSent");
+      if (lastEl) {
+        lastEl.textContent = `最近发送: ${res.button || button}${effHold ? ` (${effHold})` : ""} · ${nowStr}`;
+      }
+      if (showSuccessToast) {
+        showToast(`已发送 ${res.button || button}${effHold ? ` (${effHold})` : ""}`);
+      }
+    } catch (err) {
+      showToast(err.message, "err");
+    }
+  }
+
+  const STICK_CENTER = 128;
+  const STICK_DEADZONE = 0.08;
+  const STICK_THROTTLE_MS = 50;
+  const STICK_HEARTBEAT_MS = 160;
+
+  const stickState = {
+    lx: STICK_CENTER,
+    ly: STICK_CENTER,
+    rx: STICK_CENTER,
+    ry: STICK_CENTER,
+    hidReady: false,
+    left: { pointerId: null, dragging: false },
+    right: { pointerId: null, dragging: false },
+    inFlight: false,
+    pendingPayload: null,
+    lastSendTs: 0,
+    throttleTimer: null,
+    heartbeatTimer: null,
+  };
+
+  function axisFromNorm(v) {
+    const clamped = Math.max(-1, Math.min(1, v));
+    const raw = clamped <= 0
+      ? Math.round(STICK_CENTER + clamped * STICK_CENTER)
+      : Math.round(STICK_CENTER + clamped * (255 - STICK_CENTER));
+    return Math.max(0, Math.min(255, raw));
+  }
+
+  function areSticksDeflected() {
+    return (
+      stickState.lx !== STICK_CENTER
+      || stickState.ly !== STICK_CENTER
+      || stickState.rx !== STICK_CENTER
+      || stickState.ry !== STICK_CENTER
+    );
+  }
+
+  function updateStickVisual(side, nx, ny) {
+    const pad = $(side === "left" ? "stickLeft" : "stickRight");
+    const knob = $(side === "left" ? "stickLeftKnob" : "stickRightKnob");
+    if (pad && knob) {
+      const maxTravel = Math.max(12, (pad.clientWidth - knob.offsetWidth) / 2);
+      knob.style.transform = `translate(${(nx * maxTravel).toFixed(1)}px, ${(ny * maxTravel).toFixed(1)}px)`;
+    }
+    if ($("stickReadoutL")) $("stickReadoutL").textContent = `L ${stickState.lx},${stickState.ly}`;
+    if ($("stickReadoutR")) $("stickReadoutR").textContent = `R ${stickState.rx},${stickState.ry}`;
+  }
+
+  function currentStickPayload(release = false) {
+    return {
+      lx: stickState.lx,
+      ly: stickState.ly,
+      rx: stickState.rx,
+      ry: stickState.ry,
+      release: !!release,
+    };
+  }
+
+  function stopStickHeartbeat() {
+    if (stickState.heartbeatTimer) {
+      clearInterval(stickState.heartbeatTimer);
+      stickState.heartbeatTimer = null;
+    }
+  }
+
+  function ensureStickHeartbeat() {
+    const need = stickState.hidReady
+      && (stickState.left.dragging || stickState.right.dragging || areSticksDeflected());
+    if (!need) {
+      stopStickHeartbeat();
+      return;
+    }
+    if (!stickState.heartbeatTimer) {
+      stickState.heartbeatTimer = setInterval(() => {
+        if (!stickState.hidReady || (!stickState.left.dragging && !stickState.right.dragging && !areSticksDeflected())) {
+          stopStickHeartbeat();
+          return;
+        }
+        sendStickPayload(currentStickPayload(false), false);
+      }, STICK_HEARTBEAT_MS);
+    }
+  }
+
+  async function flushStickQueue() {
+    if (stickState.inFlight || !stickState.pendingPayload) return;
+    if (!stickState.hidReady) {
+      stickState.pendingPayload = null;
+      return;
+    }
+    const payload = stickState.pendingPayload;
+    stickState.pendingPayload = null;
+    stickState.inFlight = true;
+    stickState.lastSendTs = performance.now();
+    try {
+      const res = await apiPost("/api/control/stick", payload);
+      const nowStr = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+      const lastEl = $("padLastSent");
+      if (lastEl) {
+        lastEl.textContent = payload.release || !res.active
+          ? `最近发送: 摇杆归中 · ${nowStr}`
+          : `最近发送: 摇杆 L(${res.lx},${res.ly}) R(${res.rx},${res.ry}) · ${nowStr}`;
+      }
+    } catch (err) {
+      showToast(err.message, "err");
+    } finally {
+      stickState.inFlight = false;
+      if (stickState.pendingPayload) {
+        if (stickState.pendingPayload.release) {
+          flushStickQueue();
+        } else {
+          const wait = Math.max(0, STICK_THROTTLE_MS - (performance.now() - stickState.lastSendTs));
+          if (wait === 0) {
+            flushStickQueue();
+          } else if (!stickState.throttleTimer) {
+            stickState.throttleTimer = setTimeout(() => {
+              stickState.throttleTimer = null;
+              flushStickQueue();
+            }, wait);
+          }
+        }
+      }
+    }
+  }
+
+  function sendStickPayload(payload, immediate = false) {
+    if (!stickState.hidReady) return;
+    stickState.pendingPayload = payload;
+    if (immediate) {
+      if (stickState.throttleTimer) {
+        clearTimeout(stickState.throttleTimer);
+        stickState.throttleTimer = null;
+      }
+      flushStickQueue();
+      return;
+    }
+    if (stickState.inFlight) return;
+    const elapsed = performance.now() - stickState.lastSendTs;
+    if (elapsed >= STICK_THROTTLE_MS) {
+      if (stickState.throttleTimer) {
+        clearTimeout(stickState.throttleTimer);
+        stickState.throttleTimer = null;
+      }
+      flushStickQueue();
+    } else if (!stickState.throttleTimer) {
+      stickState.throttleTimer = setTimeout(() => {
+        stickState.throttleTimer = null;
+        flushStickQueue();
+      }, STICK_THROTTLE_MS - elapsed);
+    }
+  }
+
+  function resetAllSticks(sendRelease = false) {
+    const canSend = stickState.hidReady && !!sendRelease;
+    for (const side of ["left", "right"]) {
+      stickState[side].dragging = false;
+      stickState[side].pointerId = null;
+      const pad = $(side === "left" ? "stickLeft" : "stickRight");
+      if (pad) pad.classList.remove("is-dragging");
+    }
+    stickState.lx = STICK_CENTER;
+    stickState.ly = STICK_CENTER;
+    stickState.rx = STICK_CENTER;
+    stickState.ry = STICK_CENTER;
+    updateStickVisual("left", 0, 0);
+    updateStickVisual("right", 0, 0);
+    stopStickHeartbeat();
+    if (stickState.throttleTimer) {
+      clearTimeout(stickState.throttleTimer);
+      stickState.throttleTimer = null;
+    }
+    stickState.pendingPayload = null;
+    if (canSend) {
+      sendStickPayload(currentStickPayload(true), true);
+    }
+  }
+
+  function bindStickPad(side, padEl) {
+    if (!padEl) return;
+    const slot = stickState[side];
+    const knob = $(side === "left" ? "stickLeftKnob" : "stickRightKnob");
+
+    const updateFromClient = (clientX, clientY) => {
+      const rect = padEl.getBoundingClientRect();
+      const knobW = knob ? knob.offsetWidth : 34;
+      const radius = Math.max(12, (rect.width - knobW) / 2);
+      let dx = clientX - (rect.left + rect.width / 2);
+      let dy = clientY - (rect.top + rect.height / 2);
+      let dist = Math.hypot(dx, dy);
+      if (dist > radius) {
+        dx = (dx / dist) * radius;
+        dy = (dy / dist) * radius;
+        dist = radius;
+      }
+      let nx = dx / radius;
+      let ny = dy / radius;
+      if ((dist / radius) < STICK_DEADZONE) {
+        nx = 0;
+        ny = 0;
+      }
+      const ax = axisFromNorm(nx);
+      const ay = axisFromNorm(ny);
+      if (side === "left") {
+        stickState.lx = ax;
+        stickState.ly = ay;
+      } else {
+        stickState.rx = ax;
+        stickState.ry = ay;
+      }
+      updateStickVisual(side, nx, ny);
+    };
+
+    const finishDrag = (e) => {
+      if (!slot.dragging) return;
+      if (e && e.pointerId != null && e.pointerId !== slot.pointerId) return;
+      slot.dragging = false;
+      slot.pointerId = null;
+      padEl.classList.remove("is-dragging");
+      if (side === "left") {
+        stickState.lx = STICK_CENTER;
+        stickState.ly = STICK_CENTER;
+      } else {
+        stickState.rx = STICK_CENTER;
+        stickState.ry = STICK_CENTER;
+      }
+      updateStickVisual(side, 0, 0);
+      ensureStickHeartbeat();
+      sendStickPayload(currentStickPayload(!areSticksDeflected()), true);
+    };
+
+    padEl.addEventListener("pointerdown", (e) => {
+      if (!stickState.hidReady) return;
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+      e.preventDefault();
+      slot.pointerId = e.pointerId;
+      slot.dragging = true;
+      padEl.classList.add("is-dragging");
+      try {
+        padEl.setPointerCapture(e.pointerId);
+      } catch (_err) {}
+      updateFromClient(e.clientX, e.clientY);
+      ensureStickHeartbeat();
+      sendStickPayload(currentStickPayload(false), true);
+    });
+
+    padEl.addEventListener("pointermove", (e) => {
+      if (!slot.dragging || e.pointerId !== slot.pointerId) return;
+      e.preventDefault();
+      updateFromClient(e.clientX, e.clientY);
+      sendStickPayload(currentStickPayload(false), false);
+    });
+
+    padEl.addEventListener("pointerup", finishDrag);
+    padEl.addEventListener("pointercancel", finishDrag);
+    padEl.addEventListener("lostpointercapture", finishDrag);
+  }
+
   function wireEvents() {
     // Launch & Topbar
     $("launchSourceSelect").addEventListener("change", () => {
@@ -920,6 +1234,7 @@
     });
 
     $("btnEstop").addEventListener("click", async () => {
+      resetAllSticks(false);
       try {
         const res = await apiPost("/api/control/estop");
         applyLiveState(res.state);
@@ -1029,20 +1344,43 @@
     $("btnPairLr").addEventListener("click", async () => {
       try {
         await apiPost("/api/control/pair");
+        flashPadButton($("btnPairLr"));
+        const nowStr = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+        if ($("padLastSent")) {
+          $("padLastSent").textContent = `最近发送: L+R+A 配对 · ${nowStr}`;
+        }
         showToast("已发送 L+R+A 配对指令");
       } catch (err) {
         showToast(err.message, "err");
       }
     });
-    for (const btn of document.querySelectorAll(".pad-btn[data-btn]")) {
-      btn.addEventListener("click", async () => {
-        try {
-          await apiPost("/api/control/press", { button: btn.dataset.btn, repeat: 1 });
-        } catch (err) {
-          showToast(err.message, "err");
-        }
+    if ($("btnSendZrZl")) {
+      $("btnSendZrZl").addEventListener("click", () => {
+        sendGamepadButton("ZR+ZL", $("btnSendZrZl"), { showSuccessToast: true });
       });
     }
+    for (const btn of document.querySelectorAll(".pad-btn[data-btn]")) {
+      btn.addEventListener("click", () => {
+        sendGamepadButton(btn.dataset.btn, btn, { showSuccessToast: false });
+      });
+    }
+    bindStickPad("left", $("stickLeft"));
+    bindStickPad("right", $("stickRight"));
+    if ($("btnCenterSticks")) {
+      $("btnCenterSticks").addEventListener("click", () => {
+        resetAllSticks(true);
+      });
+    }
+    window.addEventListener("blur", () => {
+      if (stickState.left.dragging || stickState.right.dragging || areSticksDeflected()) {
+        resetAllSticks(true);
+      }
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden && (stickState.left.dragging || stickState.right.dragging || areSticksDeflected())) {
+        resetAllSticks(true);
+      }
+    });
     const bindRuntimeCheckbox = (id, key, invert = false) => {
       $(id).addEventListener("change", () => {
         if (!state.runtimeDraft) state.runtimeDraft = pickRuntimeConfig(state.liveConfig || {});

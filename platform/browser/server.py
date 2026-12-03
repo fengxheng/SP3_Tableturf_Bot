@@ -359,8 +359,47 @@ class TableturfRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/control/press":
                 button = str(body.get("button", ""))
-                repeat = int(body.get("repeat", 1))
-                res = rt.manual_press(button=button, repeat=repeat)
+                raw_repeat = body.get("repeat", 1)
+                repeat = 1 if raw_repeat in (None, "") else int(raw_repeat)
+                raw_hold = body.get("hold_ms")
+                raw_release = body.get("release_ms")
+                if isinstance(raw_hold, bool) or isinstance(raw_release, bool):
+                    raise ValueError("hold_ms 和 release_ms 必须为整数")
+                hold_ms = None if raw_hold in (None, "") else int(raw_hold)
+                release_ms = None if raw_release in (None, "") else int(raw_release)
+                res = rt.manual_press(
+                    button=button,
+                    repeat=repeat,
+                    hold_ms=hold_ms,
+                    release_ms=release_ms,
+                )
+                self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path == "/api/control/stick":
+                def _parse_axis(key: str) -> int:
+                    raw_val = body.get(key, 128)
+                    if raw_val in (None, ""):
+                        return 128
+                    if isinstance(raw_val, bool):
+                        raise ValueError(f"{key} 必须为整数")
+                    return int(raw_val)
+
+                raw_hold = body.get("hold_ms")
+                raw_release = body.get("release_ms")
+                if isinstance(raw_hold, bool) or isinstance(raw_release, bool):
+                    raise ValueError("hold_ms 和 release_ms 必须为整数")
+                hold_ms = None if raw_hold in (None, "") else int(raw_hold)
+                release_ms = None if raw_release in (None, "") else int(raw_release)
+                res = rt.manual_stick(
+                    lx=_parse_axis("lx"),
+                    ly=_parse_axis("ly"),
+                    rx=_parse_axis("rx"),
+                    ry=_parse_axis("ry"),
+                    release=bool(body.get("release", False)),
+                    hold_ms=hold_ms,
+                    release_ms=release_ms,
+                )
                 self._send_json(HTTPStatus.OK, res)
                 return
 

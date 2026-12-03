@@ -59,6 +59,10 @@ from vision_extractor import (
 from web_config import DEFAULT_USER_SETTINGS_PATH, WebRuntimeConfig
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
+_STICK_CENTER = 128
+_STICK_SLICE_MS = 120
+_STICK_TOPUP_S = 0.090
+_STICK_LEASE_S = 0.450
 
 
 class _StaticImageCapture:
@@ -856,6 +860,7 @@ class TableturfWebRuntime:
                 "last_rec_hud": None,
                 "last_session_hud": None,
                 "ema_fps": 0.0,
+                "manual_stick": self._default_manual_stick(),
             }
 
             with self._state_lock:
@@ -929,6 +934,7 @@ class TableturfWebRuntime:
             while not self._stop_event.is_set():
                 t0 = time.perf_counter()
                 self._drain_commands(ctx)
+                self._service_manual_stick(ctx)
                 if self._stop_event.is_set():
                     break
 
@@ -1472,7 +1478,19 @@ class TableturfWebRuntime:
                 min_period = 1.0 / target_fps if target_fps > 0 else 0.0
                 elapsed = time.perf_counter() - t0
                 if min_period > elapsed:
-                    self._stop_event.wait(min_period - elapsed)
+                    if ctx["manual_stick"]["active"]:
+                        sleep_end = t0 + min_period
+                        while not self._stop_event.is_set():
+                            rem = sleep_end - time.perf_counter()
+                            if rem <= 0:
+                                break
+                            self._stop_event.wait(min(0.025, rem))
+                            if self._stop_event.is_set():
+                                break
+                            self._drain_commands(ctx)
+                            self._service_manual_stick(ctx)
+                    else:
+                        self._stop_event.wait(min_period - elapsed)
 
         except Exception as exc:
             with self._state_lock:
@@ -1821,9 +1839,12 @@ class TableturfWebRuntime:
             want = bool(enabled)
             ctx["auto_enabled"] = want
             if not want:
+                was_stick = self._reset_manual_stick(ctx)
                 ctx["auto_fsm"].reset()
                 if ctx["session_automator"] is not None:
                     ctx["session_automator"].reset()
+                if was_stick and ctx["hid_adapter"] is not None:
+                    ctx["hid_adapter"].clear_queue()
                 self._append_log("AUTO", "warn", "自动对战已暂停（已清空硬件按键队列）")
             else:
                 sa = ctx["session_automator"]
@@ -1843,6 +1864,7 @@ class TableturfWebRuntime:
 
         def _apply(ctx: Dict[str, Any]) -> None:
             ctx["auto_enabled"] = False
+            self._reset_manual_stick(ctx)
             if ctx["auto_fsm"] is not None:
                 ctx["auto_fsm"].reset()
             if ctx["session_automator"] is not None:
@@ -1884,28 +1906,247 @@ class TableturfWebRuntime:
         self._run_on_worker(_apply)
         return {"ok": True}
 
-    def manual_press(self, button: str, repeat: int = 1) -> Dict[str, Any]:
+    @staticmethod
+    def _default_manual_stick() -> Dict[str, Any]:
+        return {
+            "active": False,
+            "lx": _STICK_CENTER,
+            "ly": _STICK_CENTER,
+            "rx": _STICK_CENTER,
+            "ry": _STICK_CENTER,
+            "fed_until": 0.0,
+            "expires_at": 0.0,
+        }
+
+    def _reset_manual_stick(self, ctx: Dict[str, Any]) -> bool:
+        ms = ctx.get("manual_stick")
+        was_active = bool(ms and ms.get("active"))
+        ctx["manual_stick"] = self._default_manual_stick()
+        return was_active
+
+    @staticmethod
+    def _sync_fsm_hud_from_adapter(ctx: Dict[str, Any], ha: Any) -> None:
+        if isinstance(ctx.get("last_fsm_hud"), dict):
+            ctx["last_fsm_hud"] = {
+                **ctx["last_fsm_hud"],
+                "usb_state": ha.last_usb_state.name,
+                "queue": int(ha.last_queue_count),
+                "sent": int(ha.total_pushed),
+            }
+
+    @staticmethod
+    def _parse_int_range(val: Any, name: str, min_val: int, max_val: int) -> int:
+        if isinstance(val, bool):
+            raise ValueError(f"{name} 必须为整数")
+        try:
+            iv = int(val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} 必须为整数") from exc
+        if not (min_val <= iv <= max_val):
+            raise ValueError(f"{name} 必须在 {min_val}~{max_val} 之间")
+        return iv
+
+    def _service_manual_stick(
+        self, ctx: Dict[str, Any], now: Optional[float] = None
+    ) -> None:
+        ms = ctx.get("manual_stick")
+        if not ms or not ms.get("active"):
+            return
+        ha = ctx.get("hid_adapter")
+        if ha is None:
+            self._reset_manual_stick(ctx)
+            return
+
+        t = time.monotonic() if now is None else float(now)
+        if t >= float(ms["expires_at"]):
+            self._reset_manual_stick(ctx)
+            ha.clear_queue()
+            self._sync_fsm_hud_from_adapter(ctx, ha)
+            self._append_log("HID", "info", "虚拟摇杆租约超时，已自动回中。")
+            self._publish_state(self._build_running_state(ctx), broadcast=True)
+            return
+
+        if (float(ms["fed_until"]) - t) <= _STICK_TOPUP_S:
+            from hid_serial import Hat  # type: ignore
+
+            ok = ha.push_raw(
+                btns=0,
+                hat=int(Hat.NEUTRAL),
+                lx=int(ms["lx"]),
+                ly=int(ms["ly"]),
+                rx=int(ms["rx"]),
+                ry=int(ms["ry"]),
+                hold_ms=_STICK_SLICE_MS,
+                release_ms=0,
+            )
+            if ok:
+                ms["fed_until"] = max(t, float(ms["fed_until"])) + (_STICK_SLICE_MS / 1000.0)
+                self._sync_fsm_hud_from_adapter(ctx, ha)
+            else:
+                self._reset_manual_stick(ctx)
+
+    def manual_press(
+        self,
+        button: str,
+        repeat: int = 1,
+        hold_ms: Optional[int] = None,
+        release_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
         if self._status not in ("STARTING", "RUNNING"):
             raise RuntimeError("请先启动采集与 HID 连接。")
 
-        from hid_serial import _NAME_TO_ACTION  # type: ignore
+        from hid_serial import resolve_button_action  # type: ignore
 
-        key = str(button or "").strip().upper()
-        if key not in _NAME_TO_ACTION:
-            raise ValueError(f"不支持的按键名称: {button}")
+        key, btns, hat = resolve_button_action(button)
         rep = max(1, min(20, int(repeat)))
-        btns, hat = _NAME_TO_ACTION[key]
+        is_combo = (btns & (btns - 1)) != 0
+
+        if hold_ms is None:
+            eff_hold = max(120, int(self.config.hold_ms)) if is_combo else int(self.config.hold_ms)
+        else:
+            eff_hold = self._parse_int_range(hold_ms, "hold_ms", 40, 5000)
+
+        if release_ms is None:
+            eff_release = (
+                max(120, int(self.config.release_ms)) if is_combo else int(self.config.release_ms)
+            )
+        else:
+            eff_release = self._parse_int_range(release_ms, "release_ms", 48, 2000)
 
         def _apply(ctx: Dict[str, Any]) -> None:
             ha = ctx["hid_adapter"]
             if ha is None:
                 raise RuntimeError("未连接 HID 串口。")
             for _ in range(rep):
-                ha.push_btn(btns, hat, int(self.config.hold_ms), int(self.config.release_ms))
-            self._append_log("HID", "info", f"手动按键: {key}" + (f" x{rep}" if rep > 1 else ""))
+                ok = ha.push_btn(btns, hat, eff_hold, eff_release)
+                if not ok:
+                    raise RuntimeError(f"发送按键 {key} 失败，请检查 STM32 HID 连接与队列状态。")
+            detail_parts: List[str] = []
+            if rep > 1:
+                detail_parts.append(f"x{rep}")
+            if is_combo or hold_ms is not None:
+                detail_parts.append(f"hold={eff_hold}ms")
+            suffix = f" ({', '.join(detail_parts)})" if detail_parts else ""
+            self._append_log("HID", "info", f"手动按键: {key}{suffix}")
+            self._sync_fsm_hud_from_adapter(ctx, ha)
+            self._publish_state(self._build_running_state(ctx), broadcast=True)
 
         self._run_on_worker(_apply)
-        return {"ok": True, "button": key, "repeat": rep}
+        return {
+            "ok": True,
+            "button": key,
+            "btns": int(btns),
+            "hat": int(hat),
+            "repeat": rep,
+            "hold_ms": eff_hold,
+            "release_ms": eff_release,
+        }
+
+    def manual_stick(
+        self,
+        lx: int = _STICK_CENTER,
+        ly: int = _STICK_CENTER,
+        rx: int = _STICK_CENTER,
+        ry: int = _STICK_CENTER,
+        *,
+        release: bool = False,
+        hold_ms: Optional[int] = None,
+        release_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        if self._status not in ("STARTING", "RUNNING"):
+            raise RuntimeError("请先启动采集与 HID 连接。")
+
+        lx_v = self._parse_int_range(lx, "lx", 0, 255)
+        ly_v = self._parse_int_range(ly, "ly", 0, 255)
+        rx_v = self._parse_int_range(rx, "rx", 0, 255)
+        ry_v = self._parse_int_range(ry, "ry", 0, 255)
+
+        eff_hold: Optional[int] = None
+        if hold_ms is not None:
+            eff_hold = self._parse_int_range(hold_ms, "hold_ms", 40, 5000)
+
+        eff_release: Optional[int] = None
+        if release_ms is not None:
+            eff_release = self._parse_int_range(release_ms, "release_ms", 0, 2000)
+
+        def _apply(ctx: Dict[str, Any]) -> Dict[str, Any]:
+            from hid_serial import Hat  # type: ignore
+
+            ha = ctx["hid_adapter"]
+            if ha is None:
+                raise RuntimeError("未连接 HID 串口。")
+
+            if eff_hold is not None:
+                self._reset_manual_stick(ctx)
+                rel = eff_release if eff_release is not None else int(self.config.release_ms)
+                ok = ha.push_raw(
+                    btns=0,
+                    hat=int(Hat.NEUTRAL),
+                    lx=lx_v,
+                    ly=ly_v,
+                    rx=rx_v,
+                    ry=ry_v,
+                    hold_ms=eff_hold,
+                    release_ms=rel,
+                )
+                if not ok:
+                    raise RuntimeError("发送摇杆指令失败，请检查 STM32 HID 连接与队列状态。")
+                self._append_log(
+                    "HID",
+                    "info",
+                    f"手动摇杆: L({lx_v},{ly_v}) R({rx_v},{ry_v}) hold={eff_hold}ms",
+                )
+                self._sync_fsm_hud_from_adapter(ctx, ha)
+                self._publish_state(self._build_running_state(ctx), broadcast=True)
+                return {"active": False, "hold_ms": eff_hold}
+
+            centered = (
+                lx_v == _STICK_CENTER
+                and ly_v == _STICK_CENTER
+                and rx_v == _STICK_CENTER
+                and ry_v == _STICK_CENTER
+            )
+            if release or centered:
+                was_active = self._reset_manual_stick(ctx)
+                if was_active or release:
+                    ha.clear_queue()
+                    self._sync_fsm_hud_from_adapter(ctx, ha)
+                    if was_active:
+                        self._append_log("HID", "info", "手动摇杆已回中。")
+                    self._publish_state(self._build_running_state(ctx), broadcast=True)
+                return {"active": False, "hold_ms": 0}
+
+            ms = ctx["manual_stick"]
+            was_active = bool(ms.get("active"))
+            now = time.monotonic()
+            ms["active"] = True
+            ms["lx"] = lx_v
+            ms["ly"] = ly_v
+            ms["rx"] = rx_v
+            ms["ry"] = ry_v
+            ms["expires_at"] = now + _STICK_LEASE_S
+            self._service_manual_stick(ctx, now=now)
+            if not ctx["manual_stick"].get("active"):
+                raise RuntimeError("发送摇杆指令失败，请检查 STM32 HID 连接与队列状态。")
+            if not was_active:
+                self._append_log(
+                    "HID",
+                    "info",
+                    f"手动摇杆推杆: L({lx_v},{ly_v}) R({rx_v},{ry_v})",
+                )
+                self._publish_state(self._build_running_state(ctx), broadcast=True)
+            return {"active": True, "hold_ms": _STICK_SLICE_MS}
+
+        res_info = self._run_on_worker(_apply)
+        return {
+            "ok": True,
+            "lx": lx_v,
+            "ly": ly_v,
+            "rx": rx_v,
+            "ry": ry_v,
+            "active": bool(res_info["active"]),
+            "hold_ms": int(res_info["hold_ms"]),
+        }
 
     def take_snapshot(self) -> Dict[str, Any]:
         if self._status not in ("STARTING", "RUNNING"):

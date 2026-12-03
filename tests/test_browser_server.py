@@ -21,7 +21,7 @@ for _p in (str(_PC_DIR), str(_BROWSER_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from hid_serial import SerialAck, SerialCmdType, SerialAckStatus, UsbState
+from hid_serial import Btn, Hat, SerialAck, SerialCmdType, SerialAckStatus, UsbState
 from protocol import GamePhase, TableturfStatePacket
 from vision.menu_detector import MatchOutcome, MenuDetectionResult, MenuScreen, NpcTemplateLibrary
 from vision.session_automator import (
@@ -43,6 +43,7 @@ class _FakePad:
 
     def __init__(self) -> None:
         self.pushed: List[Tuple[int, int, int, int]] = []
+        self.pushed_raw: List[Tuple[int, int, int, int, int, int, int, int]] = []
         self.cleared: int = 0
         self.paired: int = 0
         self.closed: bool = False
@@ -66,6 +67,28 @@ class _FakePad:
         max_wait_s: float = 1.0,
     ) -> SerialAck:
         self.pushed.append((btns, hat, hold_ms, release_ms))
+        return SerialAck(
+            cmd=SerialCmdType.PUSH_BTN,
+            seq=1,
+            status=SerialAckStatus.OK,
+            queue_count=0,
+            usb_state=UsbState.READY,
+        )
+
+    def push_raw(
+        self,
+        btns: int = 0,
+        hat: int = 8,
+        lx: int = 128,
+        ly: int = 128,
+        rx: int = 128,
+        ry: int = 128,
+        hold_ms: int = 40,
+        release_ms: int = 48,
+        wait_if_full: bool = True,
+        max_wait_s: float = 1.0,
+    ) -> SerialAck:
+        self.pushed_raw.append((btns, hat, lx, ly, rx, ry, hold_ms, release_ms))
         return SerialAck(
             cmd=SerialCmdType.PUSH_BTN,
             seq=1,
@@ -626,6 +649,234 @@ def test_web_config_and_runtime_rollout_hot_update(tmp_path: Path) -> None:
         persisted = WebRuntimeConfig.load(settings_path)
         assert persisted.rollout_budget == 1600
         assert persisted.rollout_threads == 0
+    finally:
+        server.stop_event.set()
+        rt.wake_streams()
+        rt.stop()
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=2.0)
+
+
+def test_web_server_full_gamepad_buttons_and_zrzl_combo(tmp_path: Path) -> None:
+    sample_png = _make_sample_png(tmp_path / "sample_frame.png")
+    fake_pad = _FakePad()
+
+    rt = TableturfWebRuntime(
+        settings_path=tmp_path / "user_settings.json",
+        stats_dir=tmp_path / "stats",
+        match_dir=tmp_path / "matches",
+        snapshot_dir=tmp_path / "snaps",
+        map_decks_path=tmp_path / "map_decks.json",
+        hid_factory=lambda _port, _baud: fake_pad,
+    )
+    server = create_server(host="127.0.0.1", port=0, runtime=rt)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    srv_thread.start()
+
+    try:
+        # 1. HTML includes all 18 gamepad controls + ZR+ZL quick send + pair + long press toggle
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+        conn.request("GET", "/")
+        r_idx = conn.getresponse()
+        html = r_idx.read().decode("utf-8")
+        conn.close()
+        assert r_idx.status == 200
+
+        expected_controls = {
+            "UP": (Btn.NONE, Hat.UP),
+            "DOWN": (Btn.NONE, Hat.DOWN),
+            "LEFT": (Btn.NONE, Hat.LEFT),
+            "RIGHT": (Btn.NONE, Hat.RIGHT),
+            "A": (Btn.A, Hat.NEUTRAL),
+            "B": (Btn.B, Hat.NEUTRAL),
+            "X": (Btn.X, Hat.NEUTRAL),
+            "Y": (Btn.Y, Hat.NEUTRAL),
+            "L": (Btn.L, Hat.NEUTRAL),
+            "R": (Btn.R, Hat.NEUTRAL),
+            "ZL": (Btn.ZL, Hat.NEUTRAL),
+            "ZR": (Btn.ZR, Hat.NEUTRAL),
+            "MINUS": (Btn.MINUS, Hat.NEUTRAL),
+            "PLUS": (Btn.PLUS, Hat.NEUTRAL),
+            "LCLICK": (Btn.LCLICK, Hat.NEUTRAL),
+            "RCLICK": (Btn.RCLICK, Hat.NEUTRAL),
+            "HOME": (Btn.HOME, Hat.NEUTRAL),
+            "CAPTURE": (Btn.CAPTURE, Hat.NEUTRAL),
+        }
+        for name in expected_controls:
+            assert f'data-btn="{name}"' in html
+        assert 'id="btnSendZrZl"' in html
+        assert 'data-btn="ZR+ZL"' in html
+        assert 'id="btnPairLr"' in html
+        assert 'id="chkPadLongPress"' in html
+
+        # 2. Pressing while stopped returns 409 Conflict
+        st_stopped, res_stopped = _http_json(port, "POST", "/api/control/press", {"button": "A"})
+        assert st_stopped == 409 and res_stopped["ok"] is False
+
+        # 3. Start runtime with Fake HID
+        st_start, start_res = _http_json(
+            port,
+            "POST",
+            "/api/runtime/start",
+            {"source": str(sample_png), "hid_port": "FAKECOM", "auto_start_pilot": False},
+        )
+        assert st_start == 200 and start_res["state"]["status"] == "RUNNING"
+
+        # 4. All 18 individual buttons & directions push exact HID masks
+        for name, (exp_btn, exp_hat) in expected_controls.items():
+            before_n = len(fake_pad.pushed)
+            st_p, res_p = _http_json(port, "POST", "/api/control/press", {"button": name, "repeat": 1})
+            assert st_p == 200 and res_p["ok"] is True
+            assert res_p["btns"] == int(exp_btn)
+            assert res_p["hat"] == int(exp_hat)
+            assert len(fake_pad.pushed) == before_n + 1
+            pushed_btn, pushed_hat, _hold, _rel = fake_pad.pushed[-1]
+            assert pushed_btn == int(exp_btn)
+            assert pushed_hat == int(exp_hat)
+
+        # 5. ZR+ZL and ZL+ZR combos simultaneously set both bits with hold_ms >= 120
+        for combo in ("ZR+ZL", "ZL+ZR"):
+            st_c, res_c = _http_json(port, "POST", "/api/control/press", {"button": combo})
+            assert st_c == 200 and res_c["ok"] is True
+            assert res_c["btns"] == int(Btn.ZL | Btn.ZR)
+            assert res_c["hat"] == int(Hat.NEUTRAL)
+            assert res_c["hold_ms"] >= 120
+            pushed_btn, pushed_hat, pushed_hold, _rel = fake_pad.pushed[-1]
+            assert pushed_btn == int(Btn.ZL | Btn.ZR)
+            assert pushed_hat == int(Hat.NEUTRAL)
+            assert pushed_hold >= 120
+
+        # 6. Explicit long-press hold_ms works
+        st_h, res_h = _http_json(port, "POST", "/api/control/press", {"button": "HOME", "hold_ms": 1000})
+        assert st_h == 200 and res_h["hold_ms"] == 1000
+        assert fake_pad.pushed[-1][0] == int(Btn.HOME)
+        assert fake_pad.pushed[-1][2] == 1000
+
+        # 7. Invalid button name & out-of-range hold_ms return 400 Bad Request
+        st_bad_btn, _ = _http_json(port, "POST", "/api/control/press", {"button": "NO_SUCH_BTN"})
+        assert st_bad_btn == 400
+        st_bad_hold_low, _ = _http_json(port, "POST", "/api/control/press", {"button": "A", "hold_ms": 10})
+        assert st_bad_hold_low == 400
+        st_bad_hold_high, _ = _http_json(port, "POST", "/api/control/press", {"button": "A", "hold_ms": 9999})
+        assert st_bad_hold_high == 400
+    finally:
+        server.stop_event.set()
+        rt.wake_streams()
+        rt.stop()
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=2.0)
+
+
+def test_web_server_virtual_sticks_drag_release_timeout_and_validation(tmp_path: Path) -> None:
+    sample_png = _make_sample_png(tmp_path / "sample_frame.png")
+    fake_pad = _FakePad()
+
+    rt = TableturfWebRuntime(
+        settings_path=tmp_path / "user_settings.json",
+        stats_dir=tmp_path / "stats",
+        match_dir=tmp_path / "matches",
+        snapshot_dir=tmp_path / "snaps",
+        map_decks_path=tmp_path / "map_decks.json",
+        hid_factory=lambda _port, _baud: fake_pad,
+    )
+    server = create_server(host="127.0.0.1", port=0, runtime=rt)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    srv_thread.start()
+
+    try:
+        # 1. HTML includes left/right stick pads, readouts, and center button
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+        conn.request("GET", "/")
+        r_idx = conn.getresponse()
+        html = r_idx.read().decode("utf-8")
+        conn.close()
+        assert r_idx.status == 200
+        for token in (
+            'id="stickLeft"',
+            'id="stickRight"',
+            'id="stickLeftKnob"',
+            'id="stickRightKnob"',
+            'id="btnCenterSticks"',
+            'id="stickReadoutL"',
+            'id="stickReadoutR"',
+        ):
+            assert token in html
+
+        # 2. Sending stick while stopped returns 409 Conflict
+        st_stopped, _ = _http_json(port, "POST", "/api/control/stick", {"lx": 0, "ly": 128})
+        assert st_stopped == 409
+
+        # 3. Start runtime with Fake HID
+        st_start, start_res = _http_json(
+            port,
+            "POST",
+            "/api/runtime/start",
+            {"source": str(sample_png), "hid_port": "FAKECOM", "auto_start_pilot": False},
+        )
+        assert st_start == 200 and start_res["state"]["status"] == "RUNNING"
+
+        # 4. Continuous drag pushes raw stick frame with release_ms=0; releasing clears queue
+        st_drag, res_drag = _http_json(
+            port,
+            "POST",
+            "/api/control/stick",
+            {"lx": 0, "ly": 128, "rx": 255, "ry": 64},
+        )
+        assert st_drag == 200 and res_drag["ok"] is True and res_drag["active"] is True
+        assert len(fake_pad.pushed_raw) >= 1
+        assert fake_pad.pushed_raw[-1] == (0, int(Hat.NEUTRAL), 0, 128, 255, 64, res_drag["hold_ms"], 0)
+
+        cleared_before = fake_pad.cleared
+        st_rel, res_rel = _http_json(
+            port,
+            "POST",
+            "/api/control/stick",
+            {"lx": 128, "ly": 128, "rx": 128, "ry": 128, "release": True},
+        )
+        assert st_rel == 200 and res_rel["active"] is False
+        assert fake_pad.cleared >= cleared_before + 1
+
+        # 5. Dead-man lease auto-expires when no keepalive arrives (~0.45s)
+        st_drag2, res_drag2 = _http_json(port, "POST", "/api/control/stick", {"lx": 200, "ly": 40})
+        assert st_drag2 == 200 and res_drag2["active"] is True
+        cleared_before_timeout = fake_pad.cleared
+        time.sleep(0.65)
+        assert fake_pad.cleared >= cleared_before_timeout + 1
+
+        # 6. One-shot timed stick push (hold_ms=300)
+        st_timed, res_timed = _http_json(
+            port,
+            "POST",
+            "/api/control/stick",
+            {"lx": 64, "ly": 192, "rx": 128, "ry": 128, "hold_ms": 300},
+        )
+        assert st_timed == 200 and res_timed["active"] is False and res_timed["hold_ms"] == 300
+        assert fake_pad.pushed_raw[-1][:7] == (0, int(Hat.NEUTRAL), 64, 192, 128, 128, 300)
+
+        # 7. E-stop while dragging clears stick lease and hardware queue
+        st_drag3, _ = _http_json(port, "POST", "/api/control/stick", {"rx": 10, "ry": 240})
+        assert st_drag3 == 200
+        cleared_before_estop = fake_pad.cleared
+        st_estop, _ = _http_json(port, "POST", "/api/control/estop")
+        assert st_estop == 200
+        assert fake_pad.cleared >= cleared_before_estop + 1
+
+        # 8. Invalid axis values & hold_ms return 400 Bad Request
+        for bad_body in (
+            {"lx": -1},
+            {"lx": 256},
+            {"ry": True},
+            {"lx": "bad"},
+            {"lx": 0, "hold_ms": 10},
+            {"lx": 0, "hold_ms": 9999},
+            {"lx": 0, "hold_ms": True},
+        ):
+            st_bad, _ = _http_json(port, "POST", "/api/control/stick", bad_body)
+            assert st_bad == 400
     finally:
         server.stop_event.set()
         rt.wake_streams()

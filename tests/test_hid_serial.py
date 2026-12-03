@@ -30,6 +30,7 @@ from hid_serial import (
     SerialHidGamepad,
     UsbState,
     pack_cmd_frame,
+    resolve_button_action,
     unpack_ack_frame,
 )
 from protocol import (
@@ -54,6 +55,7 @@ class _FakeStm32Serial:
         self.is_open = True
         self.tx_from_stm32 = bytearray()
         self.received_cmds: list[tuple[int, int, int, int, int, int, int]] = []
+        self.received_sticks: list[tuple[int, int, int, int]] = []
         self.queue_count = 0
         self.usb_state = UsbState.READY
         self.queue_limit = queue_limit
@@ -92,6 +94,7 @@ class _FakeStm32Serial:
                 return len(data)
             self.queue_count += 1
             self.received_cmds.append((cmd, btns, hat, flags, lx, hold_ms, rel_ms))
+            self.received_sticks.append((lx, ly, rx, ry))
             self._emit_ack(cmd, seq, SerialAckStatus.OK)
         elif cmd == SerialCmdType.CLEAR:
             self.queue_count = 0
@@ -523,3 +526,121 @@ def test_c99_fsm_rejected_move_blacklist_and_notify_via_bridge() -> None:
         dec2 = fsm.active_decision
         assert dec2.action_type == AIActionType.PLACE
         assert (dec2.anchor_row, dec2.anchor_col) != (dec1.anchor_row, dec1.anchor_col)
+
+
+def test_resolve_button_action_all_buttons_and_combos() -> None:
+    expected_buttons = {
+        "Y": Btn.Y,
+        "B": Btn.B,
+        "A": Btn.A,
+        "X": Btn.X,
+        "L": Btn.L,
+        "R": Btn.R,
+        "ZL": Btn.ZL,
+        "ZR": Btn.ZR,
+        "MINUS": Btn.MINUS,
+        "PLUS": Btn.PLUS,
+        "LCLICK": Btn.LCLICK,
+        "RCLICK": Btn.RCLICK,
+        "HOME": Btn.HOME,
+        "CAPTURE": Btn.CAPTURE,
+    }
+    for name, btn in expected_buttons.items():
+        key, btns, hat = resolve_button_action(name.lower())
+        assert key == name
+        assert btns == int(btn)
+        assert hat == int(Hat.NEUTRAL)
+
+    # Aliases
+    assert resolve_button_action("cap") == ("CAP", int(Btn.CAPTURE), int(Hat.NEUTRAL))
+    assert resolve_button_action("l3") == ("L3", int(Btn.LCLICK), int(Hat.NEUTRAL))
+    assert resolve_button_action("ls") == ("LS", int(Btn.LCLICK), int(Hat.NEUTRAL))
+    assert resolve_button_action("r3") == ("R3", int(Btn.RCLICK), int(Hat.NEUTRAL))
+    assert resolve_button_action("rs") == ("RS", int(Btn.RCLICK), int(Hat.NEUTRAL))
+    assert resolve_button_action("-") == ("MINUS", int(Btn.MINUS), int(Hat.NEUTRAL))
+    assert resolve_button_action("+") == ("PLUS", int(Btn.PLUS), int(Hat.NEUTRAL))
+
+    # D-Pad and orthogonal D-Pad combos
+    for dname, dhat in (
+        ("UP", Hat.UP),
+        ("DOWN", Hat.DOWN),
+        ("LEFT", Hat.LEFT),
+        ("RIGHT", Hat.RIGHT),
+        ("UP_RIGHT", Hat.UP_RIGHT),
+        ("DOWN_RIGHT", Hat.DOWN_RIGHT),
+        ("DOWN_LEFT", Hat.DOWN_LEFT),
+        ("UP_LEFT", Hat.UP_LEFT),
+    ):
+        key, btns, hat = resolve_button_action(dname)
+        assert key == dname
+        assert btns == int(Btn.NONE)
+        assert hat == int(dhat)
+
+    assert resolve_button_action("UP+RIGHT") == ("UP+RIGHT", int(Btn.NONE), int(Hat.UP_RIGHT))
+    assert resolve_button_action("down + left") == ("DOWN+LEFT", int(Btn.NONE), int(Hat.DOWN_LEFT))
+
+    # Combos (including ZR+ZL / ZL+ZR / L+R / A+B / button + direction)
+    for combo in ("ZR+ZL", "ZL+ZR", "zr + zl", "ZLZR", "ZRZL"):
+        _k, btns, hat = resolve_button_action(combo)
+        assert btns == int(Btn.ZL | Btn.ZR)
+        assert hat == int(Hat.NEUTRAL)
+
+    assert resolve_button_action("L+R") == ("L+R", int(Btn.L | Btn.R), int(Hat.NEUTRAL))
+    assert resolve_button_action("a+b") == ("A+B", int(Btn.A | Btn.B), int(Hat.NEUTRAL))
+    assert resolve_button_action("A+UP") == ("A+UP", int(Btn.A), int(Hat.UP))
+
+    # Invalid & conflicting inputs
+    for bad in ("", "   ", "UNKNOWN", "UP+DOWN", "LEFT+RIGHT", "ZR+", "+ZL", "A++B"):
+        with pytest.raises(ValueError):
+            resolve_button_action(bad)
+
+
+def test_push_raw_sticks_and_adapter_queue_full_retry() -> None:
+    mock_ser = _FakeStm32Serial(fail_first_n_full=2)
+
+    with SerialHidGamepad(serial_obj=mock_ser, timeout=0.5) as pad:
+        ack = pad.push_raw(
+            btns=Btn.NONE,
+            hat=Hat.NEUTRAL,
+            lx=0x10,
+            ly=0x20,
+            rx=0xE0,
+            ry=0xF0,
+            hold_ms=120,
+            release_ms=0,
+        )
+        assert ack.status == SerialAckStatus.OK
+        assert mock_ser.received_cmds[-1] == (
+            SerialCmdType.PUSH_BTN,
+            int(Btn.NONE),
+            int(Hat.NEUTRAL),
+            FLAG_USE_STICKS,
+            0x10,
+            120,
+            0,
+        )
+        assert mock_ser.received_sticks[-1] == (0x10, 0x20, 0xE0, 0xF0)
+
+        adapter = SerialHidFsmAdapter(pad, poll_interval_s=0.0)
+        ok = adapter.push_raw(
+            btns=Btn.A,
+            hat=Hat.UP,
+            lx=0,
+            ly=255,
+            rx=128,
+            ry=64,
+            hold_ms=120,
+            release_ms=0,
+        )
+        assert ok is True
+        assert adapter.total_pushed == 1
+        assert mock_ser.received_cmds[-1] == (
+            SerialCmdType.PUSH_BTN,
+            int(Btn.A),
+            int(Hat.UP),
+            FLAG_USE_STICKS,
+            0,
+            120,
+            0,
+        )
+        assert mock_ser.received_sticks[-1] == (0, 255, 128, 64)

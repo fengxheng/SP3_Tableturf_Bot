@@ -318,17 +318,31 @@ html, body {
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
+  transition: all 0.14s ease;
 }
-.btn-xs:hover {
+.btn-xs:hover:not(:disabled) {
   background: var(--surface-3);
+}
+.btn-xs:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
 }
 .btn-xs-accent {
   background: var(--lime-soft);
   border-color: rgba(200, 255, 0, 0.35);
   color: var(--lime);
 }
-.btn-xs-accent:hover {
+.btn-xs-accent:hover:not(:disabled) {
   background: rgba(200, 255, 0, 0.22);
+}
+.btn-xs-indigo {
+  background: var(--indigo-soft);
+  border-color: rgba(124, 92, 255, 0.45);
+  color: #c4b5fd;
+}
+.btn-xs-indigo:hover:not(:disabled) {
+  background: rgba(124, 92, 255, 0.28);
+  color: #ede9fe;
 }
 
 .input {
@@ -944,6 +958,7 @@ html, body {
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   background: #0b0e14;
+  min-width: 0;
 }
 .subhead-row {
   display: flex;
@@ -955,45 +970,295 @@ html, body {
   padding: 0;
   border: none;
 }
+.gamepad-head {
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.gamepad-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.pad-status-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-dim);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.pad-status-pill.ready {
+  background: var(--emerald-soft);
+  border-color: rgba(16, 185, 129, 0.35);
+  color: #6ee7b7;
+}
+.gamepad-quick-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.gamepad-shoulders {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.shoulder-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  flex: 1;
+  max-width: 148px;
+}
+.pad-trigger, .pad-bumper {
+  height: 30px;
+  font-size: 12.5px;
+  letter-spacing: 0.02em;
+}
+.pad-trigger {
+  border-radius: 10px 10px 6px 6px;
+  background: var(--surface-3);
+  border-color: rgba(124, 92, 255, 0.35);
+  color: #ddd6fe;
+}
+.pad-bumper {
+  border-radius: 7px;
+}
 .gamepad-layout {
   display: flex;
   align-items: center;
-  justify-content: space-around;
-  gap: 14px;
-  padding: 8px 0;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 0 8px;
 }
 .dpad-grid, .abxy-grid {
   display: grid;
-  grid-template-columns: repeat(3, 38px);
-  grid-template-rows: repeat(3, 38px);
-  gap: 5px;
+  grid-template-columns: repeat(3, 35px);
+  grid-template-rows: repeat(3, 35px);
+  gap: 4px;
+  flex-shrink: 0;
 }
-.shoulder-col {
+.dpad-pivot {
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border);
+  position: relative;
+}
+.dpad-pivot::after {
+  content: "";
+  position: absolute;
+  inset: 9px;
+  border-radius: 50%;
+  background: rgba(148, 163, 184, 0.16);
+}
+.gamepad-center {
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 6px;
+  flex: 1;
+  min-width: 96px;
+  max-width: 156px;
+}
+.center-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
 }
 .pad-btn {
   border-radius: 8px;
   border: 1px solid var(--border-strong);
   background: var(--surface-2);
   color: var(--text);
+  font-family: inherit;
   font-weight: 700;
-  font-size: 13.5px;
+  font-size: 13px;
   cursor: pointer;
   user-select: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  transition: transform 0.08s ease, background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
 }
-.pad-btn:hover { background: var(--surface-3); }
-.pad-btn:active {
-  transform: scale(0.95);
+.pad-btn:hover:not(:disabled) {
+  background: var(--surface-3);
+  border-color: rgba(255, 255, 255, 0.28);
+}
+.pad-btn:active:not(:disabled),
+.pad-btn.is-pressed {
+  transform: scale(0.94);
   border-color: var(--lime);
   color: var(--lime);
+  background: var(--lime-soft);
+}
+.pad-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+.btn-xs.is-pressed {
+  transform: scale(0.96);
+  box-shadow: 0 0 12px rgba(200, 255, 0, 0.25);
+}
+.pad-sys {
+  height: 29px;
+  min-width: 0;
+  padding: 0 5px;
+  font-size: 11px;
+  border-radius: 7px;
+  white-space: nowrap;
+}
+.pad-ico {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+}
+.pad-stick {
+  height: 32px;
+  min-width: 0;
+  border-radius: 999px;
+  font-size: 11.5px;
+  background: radial-gradient(circle at 50% 35%, var(--surface-3), var(--surface-2));
+  border-color: rgba(148, 163, 184, 0.28);
+  color: var(--text-muted);
 }
 .pad-face { border-radius: 50%; }
 .pad-a { border-color: rgba(200, 255, 0, 0.45); color: var(--lime); }
 .pad-b { border-color: rgba(239, 68, 68, 0.45); color: #fca5a5; }
-.pad-wide { padding: 8px 16px; }
-.pad-center { font-size: 15px; color: var(--text-muted); }
+.pad-x { border-color: rgba(124, 92, 255, 0.45); color: #c4b5fd; }
+.pad-y { border-color: rgba(245, 158, 11, 0.45); color: #fcd34d; }
+.gamepad-sticks {
+  margin-top: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.stick-unit {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.stick-caption {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.stick-pad {
+  position: relative;
+  width: 88px;
+  height: 88px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 50% 45%, #161d2b, #080b10);
+  border: 1.5px solid var(--border-strong);
+  box-shadow: inset 0 2px 10px rgba(0, 0, 0, 0.72);
+  display: grid;
+  place-items: center;
+  touch-action: none;
+  user-select: none;
+  cursor: grab;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease, opacity 0.14s ease;
+}
+.stick-pad::before,
+.stick-pad::after {
+  content: "";
+  position: absolute;
+  background: rgba(148, 163, 184, 0.14);
+  pointer-events: none;
+}
+.stick-pad::before {
+  left: 12px;
+  right: 12px;
+  height: 1px;
+  top: 50%;
+}
+.stick-pad::after {
+  top: 12px;
+  bottom: 12px;
+  width: 1px;
+  left: 50%;
+}
+.stick-pad.is-dragging {
+  cursor: grabbing;
+  border-color: var(--lime);
+  box-shadow: inset 0 2px 10px rgba(0, 0, 0, 0.72), 0 0 14px rgba(200, 255, 0, 0.22);
+}
+.stick-pad.is-disabled {
+  opacity: 0.42;
+  pointer-events: none;
+  cursor: not-allowed;
+}
+.stick-knob {
+  position: relative;
+  z-index: 1;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 38% 32%, #334155, #182030 72%);
+  border: 1.5px solid rgba(255, 255, 255, 0.24);
+  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.55);
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-muted);
+  pointer-events: none;
+  will-change: transform;
+  transition: transform 0.14s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.12s ease, color 0.12s ease;
+}
+.stick-pad.is-dragging .stick-knob {
+  transition: none;
+  border-color: var(--lime);
+  color: var(--lime);
+  box-shadow: 0 0 12px rgba(200, 255, 0, 0.3), 0 4px 10px rgba(0, 0, 0, 0.55);
+}
+.stick-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  flex: 1;
+  min-width: 92px;
+}
+.stick-readout {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.stick-hint {
+  font-size: 11px;
+  color: var(--text-dim);
+  text-align: center;
+  white-space: nowrap;
+}
+.gamepad-footer {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.pad-last-sent {
+  font-size: 11.5px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pad-hold-toggle {
+  font-size: 12px;
+}
 
 .adv-switches {
   display: grid;
@@ -1431,6 +1696,21 @@ html, body {
   }
   .brand-sub {
     display: none;
+  }
+  .dpad-grid, .abxy-grid {
+    grid-template-columns: repeat(3, 32px);
+    grid-template-rows: repeat(3, 32px);
+  }
+  .gamepad-layout {
+    gap: 8px;
+  }
+  .stick-pad {
+    width: 78px;
+    height: 78px;
+  }
+  .stick-knob {
+    width: 32px;
+    height: 32px;
   }
 }
 
