@@ -2831,6 +2831,94 @@ def run_phase2_ablation(
     return 0
 
 
+def run_budget_sweep(
+    *,
+    pairs: int,
+    workers: int,
+    base_seed: int,
+    budgets: Sequence[int],
+    ref_budget: int,
+    with_v33: bool,
+    base_weights: WeightsConfig,
+    sim: TableturfMatchSim,
+    pool: Optional[ProcessPoolExecutor],
+) -> int:
+    """Same-DLL rollout budget sweep: head-to-head vs ref_budget and (optionally) vs budget=0 (V3.3 path)."""
+    from py_bridge import RolloutMode, TT_FEAT_PHASE1_DEFAULT
+
+    def _ro(b: int) -> dict:
+        return {
+            "rollout_budget": int(b),
+            "top_k": 12,
+            "halving_keep_k": 4,
+            "rollout_mode": int(RolloutMode.DEFAULT),
+            "rollout_threads": 1,
+        }
+
+    sched = build_phase1_schedule(pairs, "mixed", base_seed)
+    print(
+        f"\n=== Rollout Budget Sweep (same DLL) ===\n"
+        f"budgets={list(budgets)} | ref={ref_budget} | pairs={pairs} (N={pairs * 2}) | "
+        f"workers={workers} | seed={base_seed}\n",
+        flush=True,
+    )
+
+    def _print(label: str, res: dict, wall_s: float) -> None:
+        print(
+            f"  {label:24s} | N={res['games']:4d} (W={res['wins']} L={res['losses']} D={res['draws']}) | "
+            f"WR={res['wr']*100:5.2f}% [{res['ci_lo']*100:5.2f}%, {res['ci_hi']*100:5.2f}%] | "
+            f"diff={res['avg_diff']:+6.2f} | LLR={res['llr']:+5.2f} ({res['sprt']}) | "
+            f"1T={res['mean_lat_ms']:6.1f}ms | wall={wall_s:6.1f}s",
+            flush=True,
+        )
+        print(
+            "    maps: " + " | ".join(
+                f"{m}:{mp['wr']*100:4.1f}%({mp['diff']:+4.1f})" for m, mp in res["per_map"].items()
+            ),
+            flush=True,
+        )
+
+    for b in budgets:
+        if int(b) == int(ref_budget):
+            continue
+        t0 = time.perf_counter()
+        res = evaluate_phase2_schedule(
+            challenger_weights=base_weights,
+            opponent_dll="",
+            opp_abi="v33",
+            opponent_weights=base_weights,
+            flags_chal=TT_FEAT_PHASE1_DEFAULT,
+            flags_opp=TT_FEAT_PHASE1_DEFAULT,
+            ro_chal=_ro(b),
+            ro_opp=_ro(ref_budget),
+            schedule=sched,
+            sim_chal=sim,
+            pool=pool,
+            workers=workers,
+        )
+        _print(f"B={b} vs B={ref_budget}", res, time.perf_counter() - t0)
+
+    if with_v33:
+        for b in sorted(set(int(x) for x in budgets) | {int(ref_budget)}):
+            t0 = time.perf_counter()
+            res = evaluate_phase2_schedule(
+                challenger_weights=base_weights,
+                opponent_dll="",
+                opp_abi="v33",
+                opponent_weights=base_weights,
+                flags_chal=TT_FEAT_PHASE1_DEFAULT,
+                flags_opp=TT_FEAT_PHASE1_DEFAULT,
+                ro_chal=_ro(b),
+                ro_opp=None,
+                schedule=sched,
+                sim_chal=sim,
+                pool=pool,
+                workers=workers,
+            )
+            _print(f"B={b} vs B=0 (V3.3)", res, time.perf_counter() - t0)
+    return 0
+
+
 def build_unseen_passerby_schedule(
     num_pairs: int,
     base_seed: int,
@@ -3066,6 +3154,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "phase2-profile",
             "phase2-ablation",
             "phase2-gate",
+            "budget-sweep",
         ),
         default="bench",
     )
@@ -3076,6 +3165,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--rollout-budget", type=int, default=0, help="Rollout budget override (e.g. 400 or 1600)")
     parser.add_argument("--rollout-modes", default="1,2,3,4", help="Comma-separated TT_RolloutMode_e IDs for phase2-ablation")
     parser.add_argument("--gates", default="1,2,3,4", help="Comma-separated gate IDs (1..4) for --mode phase2-gate")
+    parser.add_argument("--sweep-budgets", default="800,2400,3200", help="Comma-separated budgets for --mode budget-sweep")
+    parser.add_argument("--sweep-ref", type=int, default=1600, help="Reference budget for --mode budget-sweep")
+    parser.add_argument("--sweep-v33", action="store_true", help="Also run each sweep budget vs budget=0 (V3.3 path)")
     parser.add_argument("--generations", type=int, default=12, help="League evolution generations for --mode tune")
     parser.add_argument("--population", type=int, default=8, help="Challengers per generation")
     parser.add_argument("--workers", type=int, default=default_workers, help="Parallel worker processes")
@@ -3172,6 +3264,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                 base_seed=g2_seed,
                 budget=g2_budget,
                 gate_ids=gate_ids,
+                base_weights=base_weights,
+                sim=sim,
+                pool=pool,
+            )
+
+        if args.mode == "budget-sweep":
+            return run_budget_sweep(
+                pairs=max(1, int(args.pairs)),
+                workers=workers,
+                base_seed=20261206 if args.seed == 42 else int(args.seed),
+                budgets=[int(tok.strip()) for tok in str(args.sweep_budgets).split(",") if tok.strip()],
+                ref_budget=int(args.sweep_ref),
+                with_v33=bool(args.sweep_v33),
                 base_weights=base_weights,
                 sim=sim,
                 pool=pool,
