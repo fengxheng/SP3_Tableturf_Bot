@@ -821,6 +821,9 @@ class MatchContext:
 
 def find_core_library(explicit_path: Optional[str | Path] = None) -> Path:
     """Locate libtableturf_core shared library across standard build locations."""
+    if not explicit_path:
+        # Lets tests target an alternate build dir while build/ is locked by a live session.
+        explicit_path = os.environ.get("TT_CORE_LIB") or None
     if explicit_path:
         p = Path(explicit_path)
         if p.is_file():

@@ -7,11 +7,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "card_catalog_rom.h"
 #include "tableturf_ai.h"
 #include "tableturf_fsm.h"
 #include "tableturf_types.h"
+
+#define TT_DEFINE_ROLLOUT_OPS
+#include "tableturf_rollout_ops.h"
 
 static int g_tests_run = 0;
 static int g_tests_failed = 0;
@@ -2363,6 +2367,172 @@ static void test_v34_phase2_rollout_reentrancy_rules_and_cvar(void) {
     free(scratch);
 }
 
+/* -------------------------------------------------------------------------- */
+/* Test 22: Phase 3 row bitboards == per-cell array core (266 ROM cards)      */
+/* -------------------------------------------------------------------------- */
+static TT_SimBoard_t g_bb_board;
+static TT_SimCard_t  g_bb_card;
+static TT_SimCard_t  g_bb_hand[2][TT_HAND_CARD_COUNT];
+static uint8_t       g_bb_clash[TT_BOARD_FLAT_SIZE];
+
+static uint32_t bb_rand(uint32_t *s) {
+    uint32_t x = *s;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *s = x;
+    return x;
+}
+
+static int bb_row_mismatches(const TT_SimBoard_t *b) {
+    int r, c, k, bad = 0;
+    for (r = 0; r < TT_BOARD_MAX_SIZE; ++r) {
+        uint32_t er = 0u, sr = 0u, ar[4] = { 0u, 0u, 0u, 0u };
+        for (c = 0; c < TT_BOARD_MAX_SIZE; ++c) {
+            int idx = r * TT_BOARD_MAX_SIZE + c;
+            uint8_t cell = b->cells[idx];
+            if (cell == (uint8_t)CELL_EMPTY) er |= UINT32_C(1) << c;
+            if (s_tt_sim_sp_ok_cell[cell]) sr |= UINT32_C(1) << c;
+            for (k = 0; k < 4; ++k) {
+                if (((b->adj_cnt[idx] >> (k * 4)) & 0xFu) != 0u) ar[k] |= UINT32_C(1) << c;
+            }
+        }
+        bad += (er != b->empty_rows[r]) + (sr != b->spok_rows[r]);
+        for (k = 0; k < 4; ++k) {
+            bad += (ar[k] != b->adj_rows[k][r]);
+        }
+    }
+    return bad;
+}
+
+static void bb_random_packet(TableturfStatePacket_t *p, uint32_t *rng) {
+    static const uint8_t kCells[10] = {
+        CELL_EMPTY, CELL_EMPTY, CELL_EMPTY, CELL_EMPTY, CELL_EMPTY,
+        CELL_MY_NORMAL, CELL_MY_SPECIAL, CELL_ENEMY_NORMAL, CELL_ENEMY_SPECIAL, CELL_WALL
+    };
+    int r, c;
+    int r0 = (int)(bb_rand(rng) % 6u), r1 = 20 + (int)(bb_rand(rng) % 7u);
+    int c0 = (int)(bb_rand(rng) % 6u), c1 = 20 + (int)(bb_rand(rng) % 7u);
+    init_empty_packet(p);
+    for (r = r0; r <= r1; ++r) {
+        for (c = c0; c <= c1; ++c) {
+            p->board[r][c] = kCells[bb_rand(rng) % 10u];
+        }
+    }
+}
+
+static void test_v40_phase3_bitboard_equivalence(void) {
+    uint32_t rng = UINT32_C(0x2026C0DE);
+    int trial, card_idx, rot_i, r0, c0, mode, turn;
+    long long checks = 0, legal = 0;
+    clock_t t_arr = 0, t_bb = 0;
+
+    ASSERT_EQ(tt_bb_popcount32(UINT32_C(0x07FFFFFF)), 27);
+    ASSERT_EQ(tt_bb_ctz32(UINT32_C(0x00040000)), 18);
+    ASSERT_EQ(tt_bb_range_mask(3, 5), 0x38);
+    ASSERT_EQ(tt_bb_range_mask(5, 3), 0);
+    ASSERT_EQ(tt_bb_nb3_mask(0), 0x3);
+
+    for (trial = 0; trial < 10; ++trial) {
+        uint8_t my_sp = 6u, en_sp = 6u;
+        bb_random_packet(&g_pkt, &rng);
+        tt_sim_board_init_from_packet(&g_bb_board, &g_pkt);
+        ASSERT_EQ(bb_row_mismatches(&g_bb_board), 0);
+
+        for (card_idx = 0; card_idx < (int)TT_ROM_CARD_COUNT; ++card_idx) {
+            tt_sim_card_from_rom(Tableturf_AI_GetRomCard((uint16_t)card_idx), &g_bb_card);
+            for (mode = 0; mode < 4; ++mode) {
+                bool use_sp = (mode & 1) != 0;
+                bool for_enemy = (mode & 2) != 0;
+                const uint32_t *ok_rows = use_sp ? g_bb_board.spok_rows : g_bb_board.empty_rows;
+                const uint32_t *any_rows = g_bb_board.adj_rows[(for_enemy ? 2 : 0) + (use_sp ? 1 : 0)];
+                int32_t arr_cnt = 0, bb_cnt = 0;
+                clock_t t0;
+
+                for (rot_i = 0; rot_i < (int)g_bb_card.rot_count; ++rot_i) {
+                    const TT_SimCardRot_t *rot = &g_bb_card.rots[rot_i];
+                    for (r0 = -rot->min_r; r0 <= (TT_BOARD_MAX_SIZE - 1) - rot->max_r; ++r0) {
+                        uint32_t fit = tt_bb_fit_cols(rot->row_bits, rot->height, ok_rows, any_rows, r0 + rot->min_r);
+                        for (c0 = -rot->min_c; c0 <= (TT_BOARD_MAX_SIZE - 1) - rot->max_c; ++c0) {
+                            bool arr = tt_sim_is_placement_valid(&g_bb_board, rot, r0, c0, use_sp, for_enemy);
+                            bool bb = ((fit >> (c0 + rot->min_c)) & 1u) != 0u;
+                            checks++;
+                            legal += arr ? 1 : 0;
+                            if (arr != bb) {
+                                fprintf(stderr, "  card=%d rot=%d mode=%d r0=%d c0=%d arr=%d bb=%d\n",
+                                        card_idx, rot_i, mode, r0, c0, (int)arr, (int)bb);
+                            }
+                            ASSERT_TRUE(arr == bb);
+                        }
+                    }
+                }
+
+                t0 = clock();
+                for (rot_i = 0; rot_i < (int)g_bb_card.rot_count; ++rot_i) {
+                    const TT_SimCardRot_t *rot = &g_bb_card.rots[rot_i];
+                    for (r0 = -rot->min_r; r0 <= (TT_BOARD_MAX_SIZE - 1) - rot->max_r; ++r0) {
+                        for (c0 = -rot->min_c; c0 <= (TT_BOARD_MAX_SIZE - 1) - rot->max_c; ++c0) {
+                            arr_cnt += tt_sim_is_placement_valid(&g_bb_board, rot, r0, c0, use_sp, for_enemy) ? 1 : 0;
+                        }
+                    }
+                }
+                t_arr += clock() - t0;
+                t0 = clock();
+                for (rot_i = 0; rot_i < (int)g_bb_card.rot_count; ++rot_i) {
+                    const TT_SimCardRot_t *rot = &g_bb_card.rots[rot_i];
+                    for (r0 = -rot->min_r; r0 <= (TT_BOARD_MAX_SIZE - 1) - rot->max_r; ++r0) {
+                        bb_cnt += tt_bb_popcount32(
+                            tt_bb_fit_cols(rot->row_bits, rot->height, ok_rows, any_rows, r0 + rot->min_r)
+                        );
+                    }
+                }
+                t_bb += clock() - t0;
+                ASSERT_EQ(bb_cnt, arr_cnt);
+                ASSERT_EQ(tt_sim_count_legal_capped(&g_bb_board, &g_bb_card, use_sp, for_enemy, 100000), arr_cnt);
+                ASSERT_EQ(tt_sim_count_legal_capped(&g_bb_board, &g_bb_card, use_sp, for_enemy, 3),
+                          (arr_cnt < 3) ? arr_cnt : 3);
+            }
+        }
+
+        /* Incremental row maintenance through simulated simultaneous turns */
+        for (turn = 0; turn < 8; ++turn) {
+            const TT_SimCard_t *hands[2][TT_HAND_CARD_COUNT];
+            TT_SimMove_t mv[2];
+            const TT_SimCardRot_t *rots[2] = { NULL, NULL };
+            int side, s;
+            for (side = 0; side < 2; ++side) {
+                for (s = 0; s < TT_HAND_CARD_COUNT; ++s) {
+                    uint16_t cid = (uint16_t)(bb_rand(&rng) % (uint32_t)TT_ROM_CARD_COUNT);
+                    tt_sim_card_from_rom(Tableturf_AI_GetRomCard(cid), &g_bb_hand[side][s]);
+                    hands[side][s] = &g_bb_hand[side][s];
+                }
+            }
+            tt_sim_pick_fast_1ply(&g_bb_board, false, hands[0], my_sp, en_sp, (uint8_t)(8 - turn),
+                                  (uint8_t)AI_NPC_STYLE_BALANCE, &mv[0], NULL);
+            tt_sim_pick_fast_1ply(&g_bb_board, true, hands[1], en_sp, my_sp, (uint8_t)(8 - turn),
+                                  (uint8_t)AI_NPC_STYLE_AGGRESSIVE, &mv[1], NULL);
+            for (side = 0; side < 2; ++side) {
+                if (mv[side].action_type == (uint8_t)AI_ACTION_PLACE) {
+                    rots[side] = &hands[side][mv[side].hand_slot]->rots[mv[side].rot_idx];
+                    ASSERT_TRUE(tt_sim_is_placement_valid(&g_bb_board, rots[side], mv[side].r0, mv[side].c0,
+                                                          mv[side].use_sp != 0u, side == 1));
+                }
+            }
+            tt_sim_resolve_simultaneous(
+                &g_bb_board, g_bb_clash,
+                rots[0], mv[0].r0, mv[0].c0, mv[0].use_sp != 0u,
+                hands[0][mv[0].hand_slot]->sp_cost, &my_sp,
+                rots[1], mv[1].r0, mv[1].c0, mv[1].use_sp != 0u,
+                hands[1][mv[1].hand_slot]->sp_cost, &en_sp
+            );
+            ASSERT_EQ(bb_row_mismatches(&g_bb_board), 0);
+        }
+    }
+    ASSERT_TRUE(legal > 0 && legal < checks);
+    printf("    %lld anchors x 4 modes: per-cell %.1f ms vs row-bitboard %.1f ms\n", checks / 4,
+           (double)t_arr * 1000.0 / CLOCKS_PER_SEC, (double)t_bb * 1000.0 / CLOCKS_PER_SEC);
+}
+
 int main(void) {
     printf("Running Tableturf C99 Core Unit Tests...\n");
     RUN_TEST(test_protocol_layout_and_crc16);
@@ -2386,6 +2556,7 @@ int main(void) {
     RUN_TEST(test_v32_compact_smallsquare_discard_endgame_and_sp_discipline);
     RUN_TEST(test_v33_phase1_context_rom_bilateral_and_fsm);
     RUN_TEST(test_v34_phase2_rollout_reentrancy_rules_and_cvar);
+    RUN_TEST(test_v40_phase3_bitboard_equivalence);
 
     printf("\nSummary: %d/%d tests passed.\n", g_tests_run - g_tests_failed, g_tests_run);
     return (g_tests_failed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;

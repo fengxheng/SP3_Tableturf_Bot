@@ -11,6 +11,7 @@ venv/
 
 # C/C++ & CMake build artifacts
 build/
+build_*/
 cmake-build-*/
 *.o
 *.obj

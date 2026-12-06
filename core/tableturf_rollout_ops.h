@@ -13,6 +13,7 @@
 #define TABLETURF_ROLLOUT_OPS_H
 
 #include "tableturf_ai.h"
+#include "tableturf_bitboard.h"
 
 #include <string.h>
 
@@ -25,6 +26,11 @@ extern "C" {
 #define TT_SIM_ROSTER_SIZE    15
 #define TT_SIM_NUM_TIERS      4
 
+#define TT_SIM_ADJ_MY    0
+#define TT_SIM_ADJ_MY_SP 1
+#define TT_SIM_ADJ_EN    2
+#define TT_SIM_ADJ_EN_SP 3
+
 typedef struct {
     uint8_t  count;
     uint8_t  orig_rot;
@@ -32,10 +38,12 @@ typedef struct {
     int8_t   max_r;
     int8_t   min_c;
     int8_t   max_c;
-    uint16_t pad;
+    uint8_t  height;                        /* max_r - min_r + 1 */
+    uint8_t  pad;
     uint32_t sp_mask;                       /* bit ci = 1 iff cell ci is special */
     uint8_t  d_idx[TT_SIM_MAX_CARD_CELLS];  /* dr * 27 + dc */
     uint8_t  rc_pack[TT_SIM_MAX_CARD_CELLS];/* (dr << 3) | dc */
+    uint8_t  row_bits[TT_CARD_GRID_SIZE];   /* row k = dr - min_r, bit j = dc - min_c */
 } TT_SimCardRot_t;
 
 typedef struct {
@@ -60,6 +68,11 @@ typedef struct {
     uint8_t  filled_8nb[TT_BOARD_FLAT_SIZE];
     uint8_t  wall_4nb[TT_BOARD_FLAT_SIZE];
     uint32_t sp_act_bits[TT_BOARD_MAX_SIZE];
+
+    /* Row bitboards mirroring cells[] / adj_cnt[] (see tableturf_bitboard.h) */
+    uint32_t empty_rows[TT_BOARD_MAX_SIZE];
+    uint32_t spok_rows[TT_BOARD_MAX_SIZE];  /* EMPTY | MY_NORMAL | ENEMY_NORMAL */
+    uint32_t adj_rows[4][TT_BOARD_MAX_SIZE]; /* adj_cnt nibble k != 0 (TT_SIM_ADJ_*) */
 
     uint16_t my_unact_sp[TT_SIM_MAX_UNACT_SP];
     uint16_t en_unact_sp[TT_SIM_MAX_UNACT_SP];
@@ -175,6 +188,7 @@ static void tt_sim_set_cell_raw(
     uint8_t old_cell = b->cells[idx];
     int32_t r, c, k;
     int32_t old_bits, new_bits, adj_delta, fill_delta, wall_delta;
+    uint32_t adj_changed;
 
     if (old_cell == new_cell) {
         return;
@@ -202,6 +216,19 @@ static void tt_sim_set_cell_raw(
     }
 
     b->cells[idx] = new_cell;
+    {
+        uint32_t bit = UINT32_C(1) << c;
+        if (new_cell == (uint8_t)CELL_EMPTY) {
+            b->empty_rows[r] |= bit;
+        } else {
+            b->empty_rows[r] &= ~bit;
+        }
+        if (s_tt_sim_sp_ok_cell[new_cell]) {
+            b->spok_rows[r] |= bit;
+        } else {
+            b->spok_rows[r] &= ~bit;
+        }
+    }
 
     if (new_cell == (uint8_t)CELL_EMPTY) {
         b->empty_cells++;
@@ -248,6 +275,7 @@ static void tt_sim_set_cell_raw(
     old_bits = (int32_t)tt_sim_cell_adj_bits(old_cell);
     new_bits = (int32_t)tt_sim_cell_adj_bits(new_cell);
     adj_delta = new_bits - old_bits;
+    adj_changed = (uint32_t)(old_bits ^ new_bits);
     fill_delta = ((new_cell != (uint8_t)CELL_EMPTY) ? 1 : 0) -
                  ((old_cell != (uint8_t)CELL_EMPTY) ? 1 : 0);
     wall_delta = ((new_cell == (uint8_t)CELL_WALL) ? 1 : 0) -
@@ -259,7 +287,18 @@ static void tt_sim_set_cell_raw(
         if (nr >= 0 && nr < TT_BOARD_MAX_SIZE && nc >= 0 && nc < TT_BOARD_MAX_SIZE) {
             int32_t nidx = nr * TT_BOARD_MAX_SIZE + nc;
             if (adj_delta != 0) {
+                int32_t nib;
+                uint32_t nbit = UINT32_C(1) << nc;
                 b->adj_cnt[nidx] = (uint16_t)((int32_t)b->adj_cnt[nidx] + adj_delta);
+                for (nib = 0; nib < 4; ++nib) {
+                    if (((adj_changed >> (nib * 4)) & 0xFu) != 0u) {
+                        if (((b->adj_cnt[nidx] >> (nib * 4)) & 0xFu) != 0u) {
+                            b->adj_rows[nib][nr] |= nbit;
+                        } else {
+                            b->adj_rows[nib][nr] &= ~nbit;
+                        }
+                    }
+                }
             }
             if (fill_delta != 0) {
                 b->filled_8nb[nidx] = (uint8_t)((int32_t)b->filled_8nb[nidx] + fill_delta);
@@ -377,6 +416,15 @@ static inline void tt_sim_build_single_rot_from_grid(
             if ((int8_t)rr > out->max_r) out->max_r = (int8_t)rr;
             if ((int8_t)cc < out->min_c) out->min_c = (int8_t)cc;
             if ((int8_t)cc > out->max_c) out->max_c = (int8_t)cc;
+        }
+    }
+    if (out->count > 0u) {
+        uint8_t ci;
+        out->height = (uint8_t)(out->max_r - out->min_r + 1);
+        for (ci = 0u; ci < out->count; ++ci) {
+            int32_t rr = (int32_t)(out->rc_pack[ci] >> 3) - out->min_r;
+            int32_t cc = (int32_t)(out->rc_pack[ci] & 7u) - out->min_c;
+            out->row_bits[rr] = (uint8_t)(out->row_bits[rr] | (1u << cc));
         }
     }
 }
@@ -557,15 +605,21 @@ static inline int32_t tt_sim_count_legal_capped(
         int32_t r0_max = tt_sim_min_i32((TT_BOARD_MAX_SIZE - 1) - rot->max_r, terr_max_r - rot->min_r);
         int32_t c0_min = tt_sim_max_i32(-rot->min_c, terr_min_c - rot->max_c);
         int32_t c0_max = tt_sim_min_i32((TT_BOARD_MAX_SIZE - 1) - rot->max_c, terr_max_c - rot->min_c);
-        int32_t r0, c0;
+        uint32_t col_mask = tt_bb_range_mask(c0_min + rot->min_c, c0_max + rot->min_c);
+        const uint32_t *ok_rows = use_sp ? b->spok_rows : b->empty_rows;
+        const uint32_t *any_rows = b->adj_rows[use_sp ? (for_enemy ? TT_SIM_ADJ_EN_SP : TT_SIM_ADJ_MY_SP)
+                                                      : (for_enemy ? TT_SIM_ADJ_EN : TT_SIM_ADJ_MY)];
+        int32_t r0;
+        if (col_mask == 0u) {
+            continue;
+        }
         for (r0 = r0_min; r0 <= r0_max; ++r0) {
-            for (c0 = c0_min; c0 <= c0_max; ++c0) {
-                if (tt_sim_is_placement_valid(b, rot, r0, c0, use_sp, for_enemy)) {
-                    found++;
-                    if (found >= cap) {
-                        return found;
-                    }
-                }
+            uint32_t legal = tt_bb_fit_cols(
+                rot->row_bits, rot->height, ok_rows, any_rows, r0 + rot->min_r
+            ) & col_mask;
+            found += tt_bb_popcount32(legal);
+            if (found >= cap) {
+                return cap;
             }
         }
     }
@@ -731,9 +785,9 @@ static void tt_sim_pick_fast_1ply(
                          : (TT_BOARD_MAX_SIZE / 2);
     uint8_t opp_norm_t = for_enemy ? (uint8_t)CELL_MY_NORMAL : (uint8_t)CELL_ENEMY_NORMAL;
     uint8_t self_norm_t = for_enemy ? (uint8_t)CELL_ENEMY_NORMAL : (uint8_t)CELL_MY_NORMAL;
-    uint32_t self_adj_mask = for_enemy ? 0x0F00u : 0x000Fu;
-    uint32_t self_sp_adj_mask = for_enemy ? 0xF000u : 0x00F0u;
-    uint32_t opp_adj_mask = for_enemy ? 0x000Fu : 0x0F00u;
+    const uint32_t *self_adj_rows = b->adj_rows[for_enemy ? TT_SIM_ADJ_EN : TT_SIM_ADJ_MY];
+    const uint32_t *self_sp_adj_rows = b->adj_rows[for_enemy ? TT_SIM_ADJ_EN_SP : TT_SIM_ADJ_MY_SP];
+    const uint32_t *opp_adj_rows = b->adj_rows[for_enemy ? TT_SIM_ADJ_MY : TT_SIM_ADJ_EN];
 
     const uint16_t *self_unact = for_enemy ? b->en_unact_sp : b->my_unact_sp;
     uint16_t self_unact_cnt = for_enemy ? b->en_unact_cnt : b->my_unact_cnt;
@@ -816,13 +870,22 @@ static void tt_sim_pick_fast_1ply(
                 int32_t c0_max = tt_sim_min_i32((TT_BOARD_MAX_SIZE - 1) - rot->max_c, terr_max_c - rot->min_c);
                 int32_t r0, c0;
                 int32_t big_bonus = (int32_t)rot->count * w_big;
+                uint32_t col_mask = tt_bb_range_mask(c0_min + rot->min_c, c0_max + rot->min_c);
+                int32_t clash_unit = (rot->count >= 12u && turn_left >= 7u) ? -10 : 18;
 
-                for (r0 = r0_min; r0 <= r0_max; ++r0) {
+                for (r0 = r0_min; r0 <= r0_max && col_mask != 0u; ++r0) {
                     int32_t row_base = r0 * TT_BOARD_MAX_SIZE;
-                    for (c0 = c0_min; c0 <= c0_max; ++c0) {
-                        int32_t base = row_base + c0;
-                        uint32_t adj_u = 0u;
-                        bool ok = true;
+                    int32_t top = r0 + (int32_t)rot->min_r;
+                    uint32_t legal = tt_bb_fit_cols(
+                        rot->row_bits, rot->height, b->empty_rows, self_adj_rows, top
+                    ) & col_mask;
+
+                    if (profile != NULL) {
+                        profile->normal_anchors_tested += (uint64_t)(c0_max - c0_min + 1);
+                    }
+                    while (legal != 0u) {
+                        int32_t left = tt_bb_ctz32(legal);
+                        int32_t base;
                         uint8_t ci;
                         int32_t wall_sc = 0;
                         int32_t clash_sc = 0;
@@ -831,40 +894,33 @@ static void tt_sim_pick_fast_1ply(
                         int32_t sp_sc = 0;
                         int32_t sc;
 
-                        if (profile != NULL) {
-                            profile->normal_anchors_tested++;
-                        }
-                        for (ci = 0u; ci < rot->count; ++ci) {
-                            int32_t idx = base + (int32_t)rot->d_idx[ci];
-                            if (b->cells[idx] != (uint8_t)CELL_EMPTY) {
-                                ok = false;
-                                break;
-                            }
-                            adj_u |= (uint32_t)b->adj_cnt[idx];
-                        }
-                        if (!ok || (adj_u & self_adj_mask) == 0u) {
-                            continue;
-                        }
+                        legal &= legal - 1u;
+                        c0 = left - (int32_t)rot->min_c;
+                        base = row_base + c0;
                         slot_nm_cnt[s]++;
                         if (profile != NULL) {
                             profile->normal_legal_moves++;
                         }
 
-                        for (ci = 0u; ci < rot->count; ++ci) {
-                            int32_t idx = base + (int32_t)rot->d_idx[ci];
-                            if (w_wall_nm > 0) {
-                                wall_sc += (int32_t)b->wall_4nb[idx] * w_wall_nm;
-                            }
-                            if ((b->adj_cnt[idx] & opp_adj_mask) != 0u && turn_left >= 5u) {
-                                clash_sc += (rot->count >= 12u && turn_left >= 7u) ? -10 : 18;
-                            }
-                            if (w_adv > 0) {
-                                int32_t cr = r0 + (int32_t)(rot->rc_pack[ci] >> 3);
-                                int32_t cc = c0 + (int32_t)(rot->rc_pack[ci] & 7u);
-                                int32_t d = tt_sim_abs_i32(cr - opp_cr) + tt_sim_abs_i32(cc - opp_cc);
-                                sum_dist += d;
-                                if (d < min_dist) {
-                                    min_dist = d;
+                        if (turn_left >= 5u) {
+                            clash_sc = clash_unit * tt_bb_overlap_count(
+                                rot->row_bits, rot->height, opp_adj_rows, top, left
+                            );
+                        }
+                        if (w_wall_nm > 0 || w_adv > 0) {
+                            for (ci = 0u; ci < rot->count; ++ci) {
+                                int32_t idx = base + (int32_t)rot->d_idx[ci];
+                                if (w_wall_nm > 0) {
+                                    wall_sc += (int32_t)b->wall_4nb[idx] * w_wall_nm;
+                                }
+                                if (w_adv > 0) {
+                                    int32_t cr = r0 + (int32_t)(rot->rc_pack[ci] >> 3);
+                                    int32_t cc = c0 + (int32_t)(rot->rc_pack[ci] & 7u);
+                                    int32_t d = tt_sim_abs_i32(cr - opp_cr) + tt_sim_abs_i32(cc - opp_cc);
+                                    sum_dist += d;
+                                    if (d < min_dist) {
+                                        min_dist = d;
+                                    }
                                 }
                             }
                         }
@@ -886,13 +942,9 @@ static void tt_sim_pick_fast_1ply(
                                     sc_col < card_c0 - 1 || sc_col > card_c1 + 1) {
                                     continue;
                                 }
-                                for (ci = 0u; ci < rot->count; ++ci) {
-                                    int32_t cr = r0 + (int32_t)(rot->rc_pack[ci] >> 3);
-                                    int32_t cc = c0 + (int32_t)(rot->rc_pack[ci] & 7u);
-                                    if (tt_sim_abs_i32(cr - sr) <= 1 && tt_sim_abs_i32(cc - sc_col) <= 1) {
-                                        hits++;
-                                    }
-                                }
+                                hits = (uint8_t)tt_bb_hits_around(
+                                    rot->row_bits, rot->height, top, left, sr, sc_col, NULL
+                                );
                                 if (hits > 0u) {
                                     fb = b->filled_8nb[sp_idx];
                                     fa = (uint8_t)(fb + hits);
@@ -916,13 +968,9 @@ static void tt_sim_pick_fast_1ply(
                                     sc_col < card_c0 - 1 || sc_col > card_c1 + 1) {
                                     continue;
                                 }
-                                for (ci = 0u; ci < rot->count; ++ci) {
-                                    int32_t cr = r0 + (int32_t)(rot->rc_pack[ci] >> 3);
-                                    int32_t cc = c0 + (int32_t)(rot->rc_pack[ci] & 7u);
-                                    if (tt_sim_abs_i32(cr - sr) <= 1 && tt_sim_abs_i32(cc - sc_col) <= 1) {
-                                        hits++;
-                                    }
-                                }
+                                hits = (uint8_t)tt_bb_hits_around(
+                                    rot->row_bits, rot->height, top, left, sr, sc_col, NULL
+                                );
                                 if (hits > 0u) {
                                     fb = b->filled_8nb[sp_idx];
                                     fa = (uint8_t)(fb + hits);
@@ -976,13 +1024,21 @@ static void tt_sim_pick_fast_1ply(
                     int32_t c0_min = tt_sim_max_i32(-rot->min_c, sp_terr_min_c - rot->max_c);
                     int32_t c0_max = tt_sim_min_i32((TT_BOARD_MAX_SIZE - 1) - rot->max_c, sp_terr_max_c - rot->min_c);
                     int32_t r0, c0;
+                    uint32_t col_mask = tt_bb_range_mask(c0_min + rot->min_c, c0_max + rot->min_c);
 
-                    for (r0 = r0_min; r0 <= r0_max; ++r0) {
+                    for (r0 = r0_min; r0 <= r0_max && col_mask != 0u; ++r0) {
                         int32_t row_base = r0 * TT_BOARD_MAX_SIZE;
-                        for (c0 = c0_min; c0 <= c0_max; ++c0) {
-                            int32_t base = row_base + c0;
-                            uint32_t adj_u = 0u;
-                            bool ok = true;
+                        int32_t top = r0 + (int32_t)rot->min_r;
+                        uint32_t legal = tt_bb_fit_cols(
+                            rot->row_bits, rot->height, b->spok_rows, self_sp_adj_rows, top
+                        ) & col_mask;
+
+                        if (profile != NULL) {
+                            profile->sp_anchors_tested += (uint64_t)(c0_max - c0_min + 1);
+                        }
+                        while (legal != 0u) {
+                            int32_t left = tt_bb_ctz32(legal);
+                            int32_t base;
                             uint8_t ci;
                             int32_t emp_cnt = 0;
                             int32_t opp_ow = 0;
@@ -991,21 +1047,9 @@ static void tt_sim_pick_fast_1ply(
                             int32_t sp_sc = 0;
                             int32_t sc;
 
-                            if (profile != NULL) {
-                                profile->sp_anchors_tested++;
-                            }
-                            for (ci = 0u; ci < rot->count; ++ci) {
-                                int32_t idx = base + (int32_t)rot->d_idx[ci];
-                                uint8_t cell = b->cells[idx];
-                                if (!s_tt_sim_sp_ok_cell[cell]) {
-                                    ok = false;
-                                    break;
-                                }
-                                adj_u |= (uint32_t)b->adj_cnt[idx];
-                            }
-                            if (!ok || (adj_u & self_sp_adj_mask) == 0u) {
-                                continue;
-                            }
+                            legal &= legal - 1u;
+                            c0 = left - (int32_t)rot->min_c;
+                            base = row_base + c0;
                             if (profile != NULL) {
                                 profile->sp_legal_moves++;
                             }
@@ -1035,22 +1079,14 @@ static void tt_sim_pick_fast_1ply(
                                     uint16_t sp_idx = self_unact[u];
                                     int32_t sr = (int32_t)sp_idx / TT_BOARD_MAX_SIZE;
                                     int32_t sc_col = (int32_t)sp_idx % TT_BOARD_MAX_SIZE;
-                                    uint8_t hits = 0u;
+                                    uint8_t hits;
                                     if (sr < card_r0 - 1 || sr > card_r1 + 1 ||
                                         sc_col < card_c0 - 1 || sc_col > card_c1 + 1) {
                                         continue;
                                     }
-                                    for (ci = 0u; ci < rot->count; ++ci) {
-                                        int32_t idx = base + (int32_t)rot->d_idx[ci];
-                                        if (b->cells[idx] == (uint8_t)CELL_EMPTY) {
-                                            int32_t cr = r0 + (int32_t)(rot->rc_pack[ci] >> 3);
-                                            int32_t cc = c0 + (int32_t)(rot->rc_pack[ci] & 7u);
-                                            if (tt_sim_abs_i32(cr - sr) <= 1 &&
-                                                tt_sim_abs_i32(cc - sc_col) <= 1) {
-                                                hits++;
-                                            }
-                                        }
-                                    }
+                                    hits = (uint8_t)tt_bb_hits_around(
+                                        rot->row_bits, rot->height, top, left, sr, sc_col, b->empty_rows
+                                    );
                                     if (hits > 0u) {
                                         uint8_t fa = (uint8_t)(b->filled_8nb[sp_idx] + hits);
                                         if (fa >= 8u) sp_sc += w_sp_gain;

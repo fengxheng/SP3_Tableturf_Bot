@@ -574,3 +574,18 @@ def test_v34_rollout_mt_parity_stress_and_fsm_precomputed(bridge: TableturfCoreB
     assert fsm.active_decision.card_slot == ranked[1].card_slot
     assert fsm.active_decision.anchor_row == ranked[1].anchor_row
     assert fsm.active_decision.anchor_col == ranked[1].anchor_col
+
+
+def test_v40_bitboard_rollout_matches_frozen_v34(bridge: TableturfCoreBridge) -> None:
+    import rollout_bench
+
+    frozen = Path(__file__).resolve().parent.parent / "build" / "frozen_v34_core.dll"
+    if not frozen.is_file():
+        pytest.skip("frozen V3.4 reference DLL not present")
+    ref = TableturfCoreBridge(frozen)
+    try:
+        states = rollout_bench.build_sim_states(bridge, [20261202])[::4]
+        assert len(states) >= 10
+        assert rollout_bench.check_parity(ref, bridge, states, worlds=16) == 0
+    finally:
+        ref.close()
