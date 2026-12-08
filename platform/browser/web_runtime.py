@@ -1328,13 +1328,19 @@ class TableturfWebRuntime:
                         },
                     )
 
+                eff_lvl_npc = menu_res.npc_name or (
+                    session_automator.active_npc_name
+                    if (session_automator is not None and session_automator.has_fresh_dojo_npc)
+                    else ""
+                )
+
                 if match_recorder is not None:
                     if (
                         menu_res.screen == MenuScreen.NPC_LEVEL_SELECT
                         and menu_res.raw_screen == MenuScreen.NPC_LEVEL_SELECT
                     ):
                         match_recorder.set_match_context(
-                            npc_name=menu_res.npc_name, npc_level=menu_res.npc_level
+                            npc_name=eff_lvl_npc, npc_level=menu_res.npc_level
                         )
                     elif (
                         menu_res.screen == MenuScreen.NPC_LIST
@@ -1406,7 +1412,7 @@ class TableturfWebRuntime:
                         and menu_res.raw_screen == MenuScreen.NPC_LEVEL_SELECT
                     ):
                         winrate_tracker.set_lobby_context(
-                            npc_name=menu_res.npc_name, npc_level=menu_res.npc_level
+                            npc_name=eff_lvl_npc, npc_level=menu_res.npc_level
                         )
                     elif (
                         menu_res.screen == MenuScreen.DECK_SELECT

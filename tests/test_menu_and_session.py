@@ -1635,3 +1635,214 @@ def test_session_multi_target_all_unavailable_and_positional_out_of_range_guards
     assert h_mid.auto.stats.total_battles == 1
     assert h_mid.auto.stats.stage_battles == 0
     assert h_mid.auto.stats.stage_wins == 0
+
+
+def test_session_find_name_bracket_inference_and_guards() -> None:
+    """Verify FIND_NAME catalog-order exact-gap bracket inference, negative guards, and bounce handling."""
+
+    def _run_list_nav(
+        rows: List[Tuple[str, str]],
+        start_idx: int,
+        targets: List[NpcTarget],
+        *,
+        max_steps: int = 80,
+    ) -> Tuple[List[Tuple[int, str, str]], _MockHarness, int]:
+        sigs = [_sig_for(i + 1) for i in range(len(rows))]
+        cfg = SessionConfig(
+            npc_mode=NpcMode.AUTO_SWITCH,
+            npc_targets=targets,
+            levels=[3],
+            battles_per_stage=1,
+        )
+        h = _MockHarness(cfg)
+        idx = start_idx
+        entered: List[Tuple[int, str, str]] = []
+        for _ in range(max_steps):
+            _, ocr_name = rows[idx]
+            r = h.tick(
+                MenuDetectionResult(
+                    screen=MenuScreen.NPC_LIST,
+                    raw_screen=MenuScreen.NPC_LIST,
+                    stable_frames=5,
+                    npc_name=ocr_name,
+                    list_panel_sig=sigs[idx],
+                    list_max_unlocked_level=3,
+                ),
+                dt_ms=500,
+            )
+            if r.should_pause:
+                break
+            if r.acted:
+                btns, hat = h.presses[-1]
+                if hat == int(Hat.UP):
+                    idx = max(0, idx - 1)
+                elif hat == int(Hat.DOWN):
+                    idx = min(len(rows) - 1, idx + 1)
+                elif btns == int(Btn.A):
+                    entered.append((idx, rows[idx][0], h.auto.active_npc_name))
+                    break
+        return entered, h, idx
+
+    # 1. Stepping DOWN: #7 椰子蟹先生 -> "" (脉子) -> #9 评审 infers #8 脉子 without returning to #1
+    rows_down = [
+        ("新手水母", "新手水母"),
+        ("椰子蟹先生", "椰子蟹先生"),
+        ("脉子", ""),
+        ("评审", "评审"),
+    ]
+    ent1, h1, idx1 = _run_list_nav(rows_down, start_idx=1, targets=parse_npc_spec("8"))
+    assert ent1 == [(2, "脉子", "脉子")]
+    assert h1.auto.has_fresh_dojo_npc is True
+    assert idx1 == 2
+    assert not any(btns == 0 and hat == int(Hat.UP) for btns, hat in h1.presses[:-2])
+
+    # 2. Stepping UP: #9 评审 -> "" (脉子) -> #7 椰子蟹先生 infers #8 脉子 and steps DOWN once
+    ent2, h2, _ = _run_list_nav(rows_down, start_idx=3, targets=parse_npc_spec("8"))
+    assert ent2 == [(2, "脉子", "脉子")]
+    assert h2.auto.has_fresh_dojo_npc is True
+
+    # 3. Out-of-order false OCR ("鱼干" = #16 between #7 and #9) recovers via verified pass & bracket
+    rows_noisy = [
+        ("新手水母", "新手水母"),
+        ("椰子蟹先生", "椰子蟹先生"),
+        ("脉子", "鱼干"),
+        ("评审", "评审"),
+    ]
+    ent3, h3, _ = _run_list_nav(rows_noisy, start_idx=1, targets=parse_npc_spec("8"))
+    assert ent3 == [(2, "脉子", "脉子")]
+    assert h3.auto.has_fresh_dojo_npc is True
+
+    # 4. Negative: absent #8 (#7 椰子蟹先生 directly adjacent to #9 评审) must NOT infer #8 -> skips to #9
+    rows_no_maiko = [
+        ("新手水母", "新手水母"),
+        ("椰子蟹先生", "椰子蟹先生"),
+        ("评审", "评审"),
+    ]
+    sigs4 = [_sig_for(i + 1) for i in range(len(rows_no_maiko))]
+    h4 = _MockHarness(
+        SessionConfig(
+            npc_mode=NpcMode.AUTO_SWITCH,
+            npc_targets=parse_npc_spec("8,9"),
+            levels=[3],
+            battles_per_stage=1,
+        )
+    )
+    idx4 = 1
+    entered4: List[Tuple[int, str, str]] = []
+    for _ in range(100):
+        _, ocr4 = rows_no_maiko[idx4]
+        r4 = h4.tick(
+            MenuDetectionResult(
+                screen=MenuScreen.NPC_LIST,
+                raw_screen=MenuScreen.NPC_LIST,
+                stable_frames=5,
+                npc_name=ocr4,
+                list_panel_sig=sigs4[idx4],
+                list_max_unlocked_level=3,
+            ),
+            dt_ms=500,
+        )
+        if r4.acted:
+            btns, hat = h4.presses[-1]
+            if hat == int(Hat.UP):
+                idx4 = max(0, idx4 - 1)
+            elif hat == int(Hat.DOWN):
+                idx4 = min(len(rows_no_maiko) - 1, idx4 + 1)
+            elif btns == int(Btn.A):
+                entered4.append((idx4, rows_no_maiko[idx4][0], h4.auto.active_npc_name))
+                break
+    assert entered4 == [(2, "评审", "评审")]
+
+    # 5. Negative: ambiguous gap (#10 小评审 -> "" -> #15 员工, span=2 != 5) must NOT infer #11 刺冠 -> skips to #15
+    rows_ambig = [
+        ("新手水母", "新手水母"),
+        ("小评审", "小评审"),
+        ("未知占位", ""),
+        ("员工", "员工"),
+    ]
+    sigs5 = [_sig_for(i + 1) for i in range(len(rows_ambig))]
+    h5 = _MockHarness(
+        SessionConfig(
+            npc_mode=NpcMode.AUTO_SWITCH,
+            npc_targets=parse_npc_spec("11,15"),
+            levels=[3],
+            battles_per_stage=1,
+        )
+    )
+    idx5 = 1
+    entered5: List[Tuple[int, str, str]] = []
+    for _ in range(100):
+        _, ocr5 = rows_ambig[idx5]
+        r5 = h5.tick(
+            MenuDetectionResult(
+                screen=MenuScreen.NPC_LIST,
+                raw_screen=MenuScreen.NPC_LIST,
+                stable_frames=5,
+                npc_name=ocr5,
+                list_panel_sig=sigs5[idx5],
+                list_max_unlocked_level=3,
+            ),
+            dt_ms=500,
+        )
+        if r5.acted:
+            btns, hat = h5.presses[-1]
+            if hat == int(Hat.UP):
+                idx5 = max(0, idx5 - 1)
+            elif hat == int(Hat.DOWN):
+                idx5 = min(len(rows_ambig) - 1, idx5 + 1)
+            elif btns == int(Btn.A):
+                entered5.append((idx5, rows_ambig[idx5][0], h5.auto.active_npc_name))
+                break
+    assert entered5 == [(3, "员工", "员工")]
+
+    # 6. Locked/unmet bounce-back after bracket-inferred enter logs '脉子' and skips to #9 评审 without looping
+    sigs6 = [_sig_for(i + 1) for i in range(len(rows_down))]
+    h6 = _MockHarness(
+        SessionConfig(
+            npc_mode=NpcMode.AUTO_SWITCH,
+            npc_targets=parse_npc_spec("8,9"),
+            levels=[3],
+            battles_per_stage=1,
+        )
+    )
+    idx6 = 1
+    entered6: List[str] = []
+    bounced_done = False
+    for _ in range(120):
+        _, ocr6 = rows_down[idx6]
+        r6 = h6.tick(
+            MenuDetectionResult(
+                screen=MenuScreen.NPC_LIST,
+                raw_screen=MenuScreen.NPC_LIST,
+                stable_frames=5,
+                npc_name=ocr6,
+                list_panel_sig=sigs6[idx6],
+                list_max_unlocked_level=3,
+            ),
+            dt_ms=500,
+        )
+        if r6.acted:
+            btns, hat = h6.presses[-1]
+            if hat == int(Hat.UP):
+                idx6 = max(0, idx6 - 1)
+            elif hat == int(Hat.DOWN):
+                idx6 = min(len(rows_down) - 1, idx6 + 1)
+            elif btns == int(Btn.A):
+                entered6.append(h6.auto.active_npc_name)
+                if not bounced_done:
+                    bounced_done = True
+                    # Simulate Dojo staff unmet-NPC rejection dialog then bouncing back to NPC_LIST
+                    h6.tick(
+                        MenuDetectionResult(
+                            screen=MenuScreen.NPC_DIALOG,
+                            raw_screen=MenuScreen.NPC_DIALOG,
+                            stable_frames=3,
+                        ),
+                        dt_ms=800,
+                    )
+                else:
+                    break
+    assert entered6 == ["脉子", "评审"]
+    assert "脉子" in h6.auto.last_log or any(
+        "脉子" in msg and "locked/unmet" in msg for msg in h6.logs
+    )

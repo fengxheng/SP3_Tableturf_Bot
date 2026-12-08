@@ -312,7 +312,7 @@ class SessionAutomator:
         self._active_deck_map_code: str = ""
 
         # NPC_LIST closed-loop step state
-        self._list_nav_mode: str = ""        # "" | "TO_TOP" | "TO_INDEX" | "FIND_NAME" | "STEP_NEXT" | "ENTER_READY"
+        self._list_nav_mode: str = ""        # "" | "TO_TOP" | "TO_INDEX" | "FIND_NAME" | "STEP_NEXT" | "ENTER_READY" | "TO_BRACKET_ROW"
         self._list_step_pending: bool = False
         self._list_step_dir: str = ""        # "UP" | "DOWN"
         self._list_step_ref_sig: Optional[np.ndarray] = None
@@ -324,6 +324,12 @@ class SessionAutomator:
         self._find_name_dir: str = "DOWN"
         self._find_name_verified_pass: bool = False
         self._find_name_saw_any_name: bool = False
+        self._find_name_rel_row: int = 0
+        self._find_name_anchors: Dict[int, int] = {}
+        self._find_name_visited_rows: set[int] = set()
+        self._bracket_target_row: Optional[int] = None
+        self._bracket_target_name: str = ""
+        self._bracket_span_label: str = ""
         self._force_positional_index: bool = False
         self._entering_npc_from_list: bool = False
         self._left_list_after_enter: bool = False
@@ -408,6 +414,11 @@ class SessionAutomator:
         return tgt.name if tgt is not None else ""
 
     @property
+    def has_fresh_dojo_npc(self) -> bool:
+        """True when the current NPC name was freshly confirmed on a Dojo screen."""
+        return bool(self._npc_from_dojo_fresh and self._current_npc_name)
+
+    @property
     def active_deck_map_code(self) -> str:
         """Stage code resolved on the last DECK_SELECT (minimap > Dojo NPC > last battle map)."""
         return self._active_deck_map_code
@@ -440,6 +451,14 @@ class SessionAutomator:
             or tn_low in dn_low
         )
 
+    def _clear_find_name_scan_history(self) -> None:
+        self._find_name_rel_row = 0
+        self._find_name_anchors.clear()
+        self._find_name_visited_rows.clear()
+        self._bracket_target_row = None
+        self._bracket_target_name = ""
+        self._bracket_span_label = ""
+
     def _reset_list_nav(self) -> None:
         self._list_nav_mode = ""
         self._list_step_pending = False
@@ -451,6 +470,7 @@ class SessionAutomator:
         self._find_name_dir = "DOWN"
         self._find_name_verified_pass = False
         self._find_name_saw_any_name = False
+        self._clear_find_name_scan_history()
         self._force_positional_index = False
 
     def reset(self) -> None:
@@ -814,7 +834,7 @@ class SessionAutomator:
         if menu_res.stable_frames < 3:
             return SessionStepResult()
 
-        if menu_res.npc_name:
+        if menu_res.npc_name and not self._entering_npc_from_list:
             self._current_npc_name = menu_res.npc_name
             self._npc_from_dojo_fresh = True
 
@@ -966,8 +986,82 @@ class SessionAutomator:
             acted=True, log=self._log(f"NPC_LIST [{self._list_nav_mode}] -> step {direction}")
         )
 
+    def _resolve_bracketed_target(
+        self, tgt_ord: int, max_gap_span: int = 4
+    ) -> Optional[Tuple[int, int, int]]:
+        """Infer exact row of an unrecognized NPC strictly bracketed by two catalog anchors."""
+        lefts = sorted(
+            ((r, o) for r, o in self._find_name_anchors.items() if o < tgt_ord),
+            key=lambda item: item[0],
+            reverse=True,
+        )
+        rights = sorted(
+            ((r, o) for r, o in self._find_name_anchors.items() if o > tgt_ord),
+            key=lambda item: item[0],
+        )
+        best: Optional[Tuple[int, int, int, int]] = None
+        for r_l, o_l in lefts:
+            if (tgt_ord - o_l) >= max_gap_span:
+                continue
+            for r_r, o_r in rights:
+                if r_r <= r_l:
+                    continue
+                span = r_r - r_l
+                if span > max_gap_span:
+                    break
+                if (o_r - o_l) != span:
+                    continue
+                if not all(
+                    r in self._find_name_visited_rows for r in range(r_l + 1, r_r)
+                ):
+                    continue
+                conflict = False
+                for r_mid in range(r_l + 1, r_r):
+                    seen_o = self._find_name_anchors.get(r_mid)
+                    if (
+                        seen_o is not None
+                        and o_l < seen_o < o_r
+                        and seen_o != (o_l + (r_mid - r_l))
+                    ):
+                        conflict = True
+                        break
+                if conflict:
+                    continue
+                if best is None or span < best[0]:
+                    best = (span, r_l + (tgt_ord - o_l), o_l, o_r)
+        if best is None:
+            return None
+        return best[1], best[2], best[3]
+
+    def _start_bracket_return_if_ready(
+        self, tgt: NpcTarget
+    ) -> Optional[SessionStepResult]:
+        if not tgt.name:
+            return None
+        tgt_ord = self._stage_catalog.npc_catalog_index(tgt.name)
+        if tgt_ord is None:
+            return None
+        bracket = self._resolve_bracketed_target(tgt_ord)
+        if bracket is None:
+            return None
+        r_tgt, o_l, o_r = bracket
+        self._bracket_target_row = r_tgt
+        self._bracket_target_name = tgt.name
+        self._bracket_span_label = f"between #{o_l}..#{o_r}"
+        self._list_nav_mode = "TO_BRACKET_ROW"
+        self._log(
+            f"NPC_LIST -> bracket-inferred {tgt.label} {self._bracket_span_label} "
+            f"(row delta {r_tgt - self._find_name_rel_row:+d})"
+        )
+        return SessionStepResult()
+
     def _enter_current_list_npc(
-        self, menu_res: MenuDetectionResult, now_ms: int
+        self,
+        menu_res: MenuDetectionResult,
+        now_ms: int,
+        *,
+        inferred_name: str = "",
+        inferred_reason: str = "",
     ) -> SessionStepResult:
         if not self._cooldown_ready(now_ms, self.config.confirm_cooldown_ms):
             return SessionStepResult()
@@ -980,13 +1074,15 @@ class SessionAutomator:
         self._want_next_sequential_npc = False
         self._want_wrap_to_top = False
         self._post_action = PostBattleAction.REMATCH
+        resolved_name = inferred_name or menu_res.npc_name
+        who = resolved_name or (f"#{self._known_list_idx}" if self._known_list_idx else "current")
+        note = f" [{inferred_reason}]" if inferred_reason else ""
         self._reset_list_nav()
-        who = menu_res.npc_name or (f"#{self._known_list_idx}" if self._known_list_idx else "current")
-        self._current_npc_name = menu_res.npc_name
-        self._npc_from_dojo_fresh = bool(menu_res.npc_name)
+        self._current_npc_name = resolved_name
+        self._npc_from_dojo_fresh = bool(resolved_name)
         self._last_battle_map_code = ""
         return SessionStepResult(
-            acted=True, log=self._log(f"NPC_LIST -> enter opponent {who} (A)")
+            acted=True, log=self._log(f"NPC_LIST -> enter opponent {who}{note} (A)")
         )
 
     def _skip_unavailable_target(
@@ -1040,8 +1136,10 @@ class SessionAutomator:
         self, menu_res: MenuDetectionResult, now_ms: int
     ) -> SessionStepResult:
         """Handle returning to NPC_LIST after pressing A (Dojo staff 'unmet/locked NPC' rejection)."""
-        who = menu_res.npc_name or (
-            f"#{self._known_list_idx}" if self._known_list_idx else "current NPC"
+        who = (
+            menu_res.npc_name
+            or self._current_npc_name
+            or (f"#{self._known_list_idx}" if self._known_list_idx else "current NPC")
         )
         self._entering_npc_from_list = False
         self._left_list_after_enter = False
@@ -1077,7 +1175,7 @@ class SessionAutomator:
         if menu_res.stable_frames < 4:
             return SessionStepResult()
 
-        if menu_res.npc_name:
+        if menu_res.npc_name and not self._entering_npc_from_list:
             self._current_npc_name = menu_res.npc_name
             self._npc_from_dojo_fresh = True
 
@@ -1119,6 +1217,11 @@ class SessionAutomator:
                         self._known_list_idx += 1
                     elif self._list_step_dir == "UP":
                         self._known_list_idx = max(1, self._known_list_idx - 1)
+                if self._list_nav_mode in ("FIND_NAME", "TO_BRACKET_ROW"):
+                    if self._list_step_dir == "DOWN":
+                        self._find_name_rel_row += 1
+                    elif self._list_step_dir == "UP":
+                        self._find_name_rel_row -= 1
                 self._list_step_pending = False
                 self._list_settled_until_ms = now_ms + self.config.list_step_settle_ms
                 self._list_name_wait_until_ms = self._list_settled_until_ms + 250
@@ -1154,12 +1257,46 @@ class SessionAutomator:
                     return SessionStepResult()
                 # Transition from TO_TOP to actual target search
                 tgt = self.current_npc_target
+                if self._list_nav_mode == "TO_BRACKET_ROW":
+                    if (
+                        tgt is not None
+                        and tgt.name
+                        and self._bracket_target_row is not None
+                        and self._find_name_rel_row == self._bracket_target_row
+                    ):
+                        return SessionStepResult()
+                    self._clear_find_name_scan_history()
+                    self._list_nav_mode = "FIND_NAME"
+                    self._find_name_dir = "DOWN"
+                    self._find_name_verified_pass = True
+                    self._find_name_saw_any_name = bool(menu_res.npc_name)
+                    return SessionStepResult()
                 if tgt is not None and tgt.name and not self._force_positional_index:
                     if self._matches_target_name(menu_res.npc_name, tgt.name):
                         self._list_nav_mode = "ENTER_READY"
-                    elif self._list_nav_mode == "FIND_NAME" and self._find_name_verified_pass:
-                        return self._skip_unavailable_target(tgt.label, "not found in Dojo list")
+                    elif self._list_nav_mode == "FIND_NAME":
+                        if menu_res.npc_name:
+                            self._find_name_saw_any_name = True
+                        self._find_name_visited_rows.add(self._find_name_rel_row)
+                        cur_ord = (
+                            self._stage_catalog.npc_catalog_index(menu_res.npc_name)
+                            if menu_res.npc_name
+                            else None
+                        )
+                        if cur_ord is not None:
+                            self._find_name_anchors[self._find_name_rel_row] = cur_ord
+                        br = self._start_bracket_return_if_ready(tgt)
+                        if br is not None:
+                            return br
+                        if self._find_name_verified_pass:
+                            return self._skip_unavailable_target(tgt.label, "not found in Dojo list")
+                        self._clear_find_name_scan_history()
+                        self._list_nav_mode = "FIND_NAME"
+                        self._find_name_dir = "DOWN"
+                        self._find_name_verified_pass = True
+                        self._find_name_saw_any_name = bool(menu_res.npc_name)
                     else:
+                        self._clear_find_name_scan_history()
                         self._list_nav_mode = "FIND_NAME"
                         self._find_name_dir = "DOWN"
                         self._find_name_verified_pass = True
@@ -1192,6 +1329,21 @@ class SessionAutomator:
                     self.session_completed = True
                     msg = self._log(self.format_summary("Reached end of unlocked NPC list"))
                     return SessionStepResult(should_pause=True, session_completed=True, log=msg)
+                elif self._list_nav_mode == "TO_BRACKET_ROW":
+                    tgt = self.current_npc_target
+                    if (
+                        tgt is not None
+                        and tgt.name
+                        and self._bracket_target_row is not None
+                        and self._find_name_rel_row == self._bracket_target_row
+                    ):
+                        return SessionStepResult()
+                    if not self._find_name_verified_pass:
+                        self._clear_find_name_scan_history()
+                        self._list_nav_mode = "TO_TOP"
+                        return SessionStepResult()
+                    tlabel = tgt.label if tgt is not None else "?"
+                    return self._skip_unavailable_target(tlabel, "not found in Dojo list")
                 elif self._list_nav_mode == "FIND_NAME":
                     if menu_res.npc_name:
                         self._find_name_saw_any_name = True
@@ -1203,8 +1355,21 @@ class SessionAutomator:
                     ):
                         self._list_nav_mode = "ENTER_READY"
                         return SessionStepResult()
+                    self._find_name_visited_rows.add(self._find_name_rel_row)
+                    cur_ord = (
+                        self._stage_catalog.npc_catalog_index(menu_res.npc_name)
+                        if menu_res.npc_name
+                        else None
+                    )
+                    if cur_ord is not None:
+                        self._find_name_anchors[self._find_name_rel_row] = cur_ord
+                    if tgt is not None:
+                        br = self._start_bracket_return_if_ready(tgt)
+                        if br is not None:
+                            return br
                     if not self._find_name_verified_pass:
                         # Pass 1 did not find target -> return to TOP for full top-to-bottom scan
+                        self._clear_find_name_scan_history()
                         self._list_nav_mode = "TO_TOP"
                         return SessionStepResult()
                     if (
@@ -1262,6 +1427,9 @@ class SessionAutomator:
                         if tgt_ord == 1:
                             self._list_nav_mode = "TO_TOP"
                         elif cur_ord is not None and tgt_ord is not None:
+                            self._clear_find_name_scan_history()
+                            self._find_name_visited_rows.add(0)
+                            self._find_name_anchors[0] = cur_ord
                             self._list_nav_mode = "FIND_NAME"
                             self._find_name_dir = "DOWN" if tgt_ord > cur_ord else "UP"
                             self._find_name_verified_pass = (
@@ -1347,6 +1515,30 @@ class SessionAutomator:
                 direction, menu_res.list_panel_sig, now_ms, menu_res.npc_name
             )
 
+        if self._list_nav_mode == "TO_BRACKET_ROW":
+            tgt = self.current_npc_target
+            if tgt is None or not tgt.name or self._bracket_target_row is None:
+                self._clear_find_name_scan_history()
+                self._list_nav_mode = "TO_TOP"
+                return SessionStepResult()
+            if self._matches_target_name(menu_res.npc_name, tgt.name):
+                return self._enter_current_list_npc(menu_res, now_ms)
+            if self._find_name_rel_row == self._bracket_target_row:
+                if not menu_res.npc_name and now_ms < self._list_name_wait_until_ms:
+                    return SessionStepResult()
+                if self._matches_target_name(menu_res.npc_name, tgt.name):
+                    return self._enter_current_list_npc(menu_res, now_ms)
+                return self._enter_current_list_npc(
+                    menu_res,
+                    now_ms,
+                    inferred_name=tgt.name,
+                    inferred_reason=f"inferred {self._bracket_span_label}",
+                )
+            direction = "DOWN" if self._bracket_target_row > self._find_name_rel_row else "UP"
+            return self._begin_list_step(
+                direction, menu_res.list_panel_sig, now_ms, menu_res.npc_name
+            )
+
         if self._list_nav_mode == "FIND_NAME":
             tgt = self.current_npc_target
             if tgt is None or not tgt.name:
@@ -1357,14 +1549,26 @@ class SessionAutomator:
                 return self._enter_current_list_npc(menu_res, now_ms)
             if not menu_res.npc_name and now_ms < self._list_name_wait_until_ms:
                 return SessionStepResult()
+            self._find_name_visited_rows.add(self._find_name_rel_row)
+            cur_ord = (
+                self._stage_catalog.npc_catalog_index(menu_res.npc_name)
+                if menu_res.npc_name
+                else None
+            )
+            if cur_ord is not None:
+                self._find_name_anchors[self._find_name_rel_row] = cur_ord
+            br = self._start_bracket_return_if_ready(tgt)
+            if br is not None:
+                return br
             if not self._find_name_verified_pass:
-                cur_ord = self._stage_catalog.npc_catalog_index(menu_res.npc_name)
                 tgt_ord = self._stage_catalog.npc_catalog_index(tgt.name)
                 if cur_ord is not None and tgt_ord is not None:
                     if self._find_name_dir == "DOWN" and cur_ord > tgt_ord:
+                        self._clear_find_name_scan_history()
                         self._list_nav_mode = "TO_TOP"
                         return SessionStepResult()
                     if self._find_name_dir == "UP" and cur_ord < tgt_ord:
+                        self._clear_find_name_scan_history()
                         self._list_nav_mode = "TO_TOP"
                         return SessionStepResult()
             return self._begin_list_step(

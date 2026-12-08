@@ -1207,7 +1207,7 @@ def test_stage_catalog_30_npcs_queries_and_dojo_banner_recognition() -> None:
 
     # MenuDetector recognizes unregistered official NPCs on tilted NPC_LIST (-4.5°) and NPC_LEVEL_SELECT (+1.4°)
     md = MenuDetector(debounce_frames=1, npc_library=lib, stage_catalog=cat, nameplate_recognizer=rec)
-    for npc_name in ("模仿水母", "员工", "小萤", "椰子蟹先生"):
+    for npc_name in ("模仿水母", "员工", "小萤", "椰子蟹先生", "脉子", "刺冠"):
         # Synthetic NPC_LIST frame
         list_f = np.full((1080, 1920, 3), (80, 190, 220), dtype=np.uint8)
         px_mag = cv2.cvtColor(np.array([[[150, 190, 210]]], dtype=np.uint8), cv2.COLOR_HSV2BGR)[0, 0]
@@ -1236,6 +1236,94 @@ def test_stage_catalog_30_npcs_queries_and_dojo_banner_recognition() -> None:
         res_lvl = md.detect_once(lvl_f)
         assert res_lvl.screen == MenuScreen.NPC_LEVEL_SELECT
         assert res_lvl.npc_name == npc_name, f"NPC_LEVEL_SELECT failed for {npc_name}: {res_lvl}"
+
+
+def test_maiko_real_glyph_shear_and_confetti_peel_guard() -> None:
+    cat = get_default_stage_catalog()
+    rec = ResultNpcRecognizer.load(catalog=cat)
+    lib = NpcTemplateLibrary.load(_PC_DIR / "configs" / "npc_templates.json")
+
+    # 1. Baked '子' glyph matches real Dojo NPC_LIST '子' (from 武器子 template after shear deskew)
+    buki = next(e for e in lib.entries if e.name == "武器子")
+    rs = cv2.resize(buki.mask, (240, 40), interpolation=cv2.INTER_LINEAR)
+    m_shear = np.array([[1.0, 0.07, -0.07 * 20.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+    deskewed = cv2.warpAffine(rs, m_shear, (240, 40), borderValue=0)
+    ys_d, xs_d = np.where(deskewed > 40)
+    crop_d = deskewed[int(ys_d.min()) : int(ys_d.max()) + 1, int(xs_d.min()) : int(xs_d.max()) + 1]
+    sub_zi_d = crop_d[:, int(round(crop_d.shape[1] * 2.0 / 3.0)) :]
+    sy_z, sx_z = np.where(sub_zi_d > 40)
+    real_zi_32 = cv2.resize(
+        sub_zi_d[int(sy_z.min()) : int(sy_z.max()) + 1, int(sx_z.min()) : int(sx_z.max()) + 1],
+        (32, 32),
+        interpolation=cv2.INTER_AREA,
+    )
+    zi_blur = cv2.GaussianBlur(real_zi_32.astype(np.float32), (3, 3), 0.9)
+    zi_corr = float(cv2.matchTemplate(zi_blur, rec._glyphs_blur["子"], cv2.TM_CCOEFF_NORMED)[0, 0])
+    assert zi_corr >= 0.75, f"Real '子' glyph correlation too low: {zi_corr:.3f}"
+
+    # 2. Realistic tilted (-4.5°) NPC_LIST '脉子' (slanted glyph + real unsheared '子' from 武器子)
+    ys_r, xs_r = np.where(rs > 40)
+    crop_r = rs[int(ys_r.min()) : int(ys_r.max()) + 1, int(xs_r.min()) : int(xs_r.max()) + 1]
+    sub_zi_r = crop_r[:, int(round(crop_r.shape[1] * 2.0 / 3.0)) :]
+    sy_r, sx_r = np.where(sub_zi_r > 40)
+    raw_list_zi = cv2.resize(
+        sub_zi_r[int(sy_r.min()) : int(sy_r.max()) + 1, int(sx_r.min()) : int(sx_r.max()) + 1],
+        (30, 36),
+        interpolation=cv2.INTER_AREA,
+    )
+    raw_mai = cv2.resize(rec.glyphs["脉"], (30, 36), interpolation=cv2.INTER_AREA)
+    m_slant = np.array([[1.0, -0.07, 0.07 * 18.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+    slanted_mai = cv2.warpAffine(raw_mai, m_slant, (30, 36), borderValue=0)
+
+    bx1, by1, bx2, by2 = lib.LIST_HEADER_BOX
+    bw, bh = bx2 - bx1, by2 - by1
+    canvas = np.full((bh, bw, 3), (22, 22, 24), dtype=np.uint8)
+    ox = (bw - 63) // 2
+    oy = (bh - 36) // 2
+    canvas[oy : oy + 36, ox : ox + 30][slanted_mai > 110] = (245, 245, 245)
+    canvas[oy : oy + 36, ox + 33 : ox + 63][raw_list_zi > 110] = (245, 245, 245)
+    mat_tilt = cv2.getRotationMatrix2D((bw * 0.5, bh * 0.5), -lib.LIST_HEADER_ROT, 1.0)
+    tilted = cv2.warpAffine(canvas, mat_tilt, (bw, bh), borderValue=(22, 22, 24))
+
+    list_f = np.full((1080, 1920, 3), (80, 190, 220), dtype=np.uint8)
+    px_mag = cv2.cvtColor(np.array([[[150, 190, 210]]], dtype=np.uint8), cv2.COLOR_HSV2BGR)[0, 0]
+    cv2.rectangle(list_f, (1335, 30), (1900, 92), (18, 18, 20), -1)
+    cv2.rectangle(list_f, (1355, 42), (1475, 80), (int(px_mag[0]), int(px_mag[1]), int(px_mag[2])), -1)
+    cv2.rectangle(list_f, (45, 978), (245, 1044), (92, 92, 92), -1)
+    cv2.rectangle(list_f, (1640, 978), (1870, 1044), (92, 92, 92), -1)
+    cv2.rectangle(list_f, (760, 225), (1305, 840), (20, 20, 22), -1)
+    cv2.rectangle(list_f, (1340, 305), (1755, 735), (22, 22, 24), -1)
+    list_f[by1:by2, bx1:bx2] = tilted
+
+    banner_m = rec.recognize_banner(
+        list_f,
+        lib.LIST_HEADER_BOX,
+        rot_deg=lib.LIST_HEADER_ROT,
+        shear_x=lib.LIST_HEADER_SHEAR_X,
+        peel_confetti=False,
+    )
+    assert banner_m.npc_name == "脉子"
+    assert banner_m.margin >= 0.15
+
+    md = MenuDetector(debounce_frames=1, npc_library=lib, stage_catalog=cat, nameplate_recognizer=rec)
+    res_list = md.detect_once(list_f)
+    assert res_list.screen == MenuScreen.NPC_LIST
+    assert res_list.npc_name == "脉子"
+    assert res_list.npc_match_score >= 0.65
+
+    # 3. peel_confetti=False retains small detached edge strokes that peel_confetti=True removes
+    peel_frame = np.full((1080, 1920, 3), (22, 22, 24), dtype=np.uint8)
+    cv2.rectangle(peel_frame, (1500, 350), (1532, 384), (245, 245, 245), -1)
+    cv2.rectangle(peel_frame, (1536, 350), (1568, 384), (245, 245, 245), -1)
+    cv2.rectangle(peel_frame, (1485, 354), (1495, 368), (245, 245, 245), -1)
+    c_peel = rec.extract_banner_gray(
+        peel_frame, lib.LIST_HEADER_BOX, peel_confetti=True, center_cluster=True, max_cluster_gap=10
+    )
+    c_keep = rec.extract_banner_gray(
+        peel_frame, lib.LIST_HEADER_BOX, peel_confetti=False, center_cluster=True, max_cluster_gap=10
+    )
+    assert c_peel is not None and c_peel.shape[1] <= 72
+    assert c_keep is not None and c_keep.shape[1] >= 82
 
 
 def test_v33_deck_config_optional_deck_cards_and_backward_compat(tmp_path: Path) -> None:

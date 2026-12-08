@@ -213,8 +213,10 @@ class NpcTemplateLibrary:
 
     LIST_HEADER_BOX: Tuple[int, int, int, int] = (1385, 330, 1710, 405)
     LIST_HEADER_ROT: float = -4.5
+    LIST_HEADER_SHEAR_X: float = 0.07
     LEVEL_HEADER_BOX: Tuple[int, int, int, int] = (215, 402, 545, 478)
     LEVEL_HEADER_ROT: float = 1.4
+    LEVEL_HEADER_SHEAR_X: float = 0.0
 
     def __init__(self, entries: Optional[List[NpcTemplateEntry]] = None) -> None:
         self.entries: List[NpcTemplateEntry] = list(entries) if entries else []
@@ -924,10 +926,12 @@ class MenuDetector:
             tmpl_raw, tmpl_score = self.npc_library.match_from_level_select(frame_bgr)
             box = self.npc_library.LEVEL_HEADER_BOX
             rot = self.npc_library.LEVEL_HEADER_ROT
+            shear_x = self.npc_library.LEVEL_HEADER_SHEAR_X
         else:
             tmpl_raw, tmpl_score = self.npc_library.match_from_list(frame_bgr)
             box = self.npc_library.LIST_HEADER_BOX
             rot = self.npc_library.LIST_HEADER_ROT
+            shear_x = self.npc_library.LIST_HEADER_SHEAR_X
 
         tmpl_name = self.stage_catalog.normalize_npc_name(tmpl_raw) if tmpl_raw else ""
 
@@ -941,6 +945,8 @@ class MenuDetector:
             frame_bgr,
             box_1080=box,
             rot_deg=rot,
+            shear_x=shear_x,
+            peel_confetti=False,
             char_pitch_ratio=0.86,
             char_offset_ratio=0.0,
         )

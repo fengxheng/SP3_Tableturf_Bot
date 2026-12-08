@@ -100,6 +100,8 @@ class ResultNpcRecognizer:
         box_1080: Tuple[int, int, int, int],
         *,
         rot_deg: float = 0.0,
+        shear_x: float = 0.0,
+        peel_confetti: bool = True,
         drop_edge_touching: bool = False,
         center_cluster: bool = False,
         expected_center_x_1080: Optional[float] = None,
@@ -120,9 +122,19 @@ class ResultNpcRecognizer:
         if roi.size == 0:
             return None
 
-        if abs(rot_deg) > 0.1:
+        if abs(rot_deg) > 0.1 or abs(shear_x) > 1e-3:
             rh, rw = roi.shape[:2]
-            mat = cv2.getRotationMatrix2D((rw * 0.5, rh * 0.5), rot_deg, 1.0)
+            if abs(rot_deg) > 0.1:
+                mat = cv2.getRotationMatrix2D((rw * 0.5, rh * 0.5), rot_deg, 1.0)
+            else:
+                mat = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+            if abs(shear_x) > 1e-3:
+                smat = np.array(
+                    [[1.0, float(shear_x), -float(shear_x) * (rh * 0.5)], [0.0, 1.0, 0.0]],
+                    dtype=np.float32,
+                )
+                mat3 = np.vstack([mat.astype(np.float32), [0.0, 0.0, 1.0]])
+                mat = (smat @ mat3).astype(np.float32)
             roi = cv2.warpAffine(roi, mat, (rw, rh), borderValue=(40, 40, 40))
 
         hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
@@ -153,7 +165,7 @@ class ResultNpcRecognizer:
         if not comps:
             return None
 
-        if center_cluster:
+        if center_cluster and peel_confetti:
             comps.sort(key=lambda c: c[1])
             clusters: List[Dict[str, object]] = []
             for c in comps:
@@ -204,7 +216,7 @@ class ResultNpcRecognizer:
         for c in items:
             clean[labels == c[0]] = 255
 
-        if center_cluster:
+        if center_cluster and peel_confetti:
             # Peel small edge confetti specks that landed just within max_cluster_gap of text edges
             for _ in range(3):
                 ys_p, xs_p = np.where(clean > 0)
@@ -410,6 +422,8 @@ class ResultNpcRecognizer:
         box_1080: Tuple[int, int, int, int],
         *,
         rot_deg: float = 0.0,
+        shear_x: float = 0.0,
+        peel_confetti: bool = False,
         stage_code: str = "",
         char_pitch_ratio: float = 0.86,
         char_offset_ratio: float = 0.0,
@@ -427,6 +441,8 @@ class ResultNpcRecognizer:
             frame_bgr,
             box_1080,
             rot_deg=rot_deg,
+            shear_x=shear_x,
+            peel_confetti=peel_confetti,
             drop_edge_touching=drop_edge_touching,
             center_cluster=center_cluster,
             expected_center_x_1080=None,
@@ -572,12 +588,112 @@ def render_windows_cjk_glyph(
     return cv2.resize(crop, (size, size), interpolation=cv2.INTER_AREA)
 
 
+def extract_real_glyphs_from_matches(
+    matches_dir: str | Path,
+    catalog: Optional[StageCatalog] = None,
+    *,
+    size: int = GLYPH_SIZE,
+    min_aspect_tol: float = 0.08,
+    fg_threshold: int = 80,
+    verifier: Optional[ResultNpcRecognizer] = None,
+) -> Dict[str, np.ndarray]:
+    """Harvest clean in-game character glyphs from recorded RESULT_SCORE keyframes."""
+    cat = catalog if catalog is not None else get_default_stage_catalog()
+    root = Path(matches_dir)
+    if not root.is_dir():
+        return {}
+
+    valid_names = set(cat.all_npc_display_names())
+    extractor = ResultNpcRecognizer(glyphs={}, catalog=cat, glyph_size=size)
+    samples: Dict[str, List[np.ndarray]] = {}
+
+    try:
+        match_dirs = sorted(root.iterdir())
+    except OSError:
+        return {}
+
+    for mdir in match_dirs:
+        if not mdir.is_dir():
+            continue
+        meta_path = mdir / "meta.json"
+        kf_dir = mdir / "keyframes"
+        if not meta_path.is_file() or not kf_dir.is_dir():
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        npc_name = cat.normalize_npc_name(str(meta.get("npc_name", "")))
+        if not npc_name or npc_name not in valid_names:
+            continue
+        st = cat.resolve_npc_stage(npc_name)
+        st_code = st.code_name if st is not None else ""
+
+        try:
+            kf_files = sorted(kf_dir.iterdir())
+        except OSError:
+            continue
+
+        for kf_path in kf_files:
+            fn = kf_path.name
+            if not (fn.startswith("result_") and fn.endswith("_raw.png")):
+                continue
+            try:
+                img = cv2.imread(str(kf_path))
+            except Exception:
+                continue
+            if img is None or img.size == 0:
+                continue
+            if verifier is not None:
+                v_match = verifier.recognize(img, stage_code=st_code)
+                if v_match.npc_name != npc_name:
+                    continue
+            crop = extractor.extract_nameplate_mask(img)
+            if crop is None:
+                continue
+            h, w = crop.shape[:2]
+            n = len(npc_name)
+            exp = n * 1.12 - 0.12
+            if n == 0 or h <= 0 or w <= 0:
+                continue
+            if abs((w / float(h)) - exp) / max(exp, 1.0) > min_aspect_tol:
+                continue
+            step = w / float(n)
+            for idx, ch in enumerate(npc_name):
+                cx1 = max(0, int(round(idx * step - 0.02 * step)))
+                cx2 = min(w, int(round((idx + 1) * step + 0.02 * step)))
+                sub = crop[:, cx1:cx2]
+                sy, sx = np.where(sub > fg_threshold)
+                if len(sx) == 0:
+                    continue
+                cc = sub[int(sy.min()) : int(sy.max()) + 1, int(sx.min()) : int(sx.max()) + 1]
+                if cc.shape[0] < 24 and ch != "一":
+                    continue
+                rs = cv2.resize(cc, (size, size), interpolation=cv2.INTER_AREA)
+                samples.setdefault(ch, []).append(rs)
+
+    out: Dict[str, np.ndarray] = {}
+    for ch, arrs in samples.items():
+        if not arrs:
+            continue
+        st_arr = np.stack(arrs, axis=0)
+        med0 = np.median(st_arr, axis=0).astype(np.float32)
+        if len(arrs) >= 3:
+            dists = np.mean(np.abs(st_arr.astype(np.float32) - med0), axis=(1, 2))
+            keep = st_arr[dists <= np.percentile(dists, 75) + 1.0]
+            out[ch] = np.median(keep, axis=0).astype(np.uint8)
+        else:
+            out[ch] = med0.astype(np.uint8)
+    return out
+
+
 def build_glyph_bank_file(
     out_path: str | Path = DEFAULT_NPC_GLYPHS_PATH,
     catalog: Optional[StageCatalog] = None,
     *,
     size: int = GLYPH_SIZE,
     font_name: str = "Microsoft YaHei",
+    matches_dir: Optional[str | Path] = None,
 ) -> Path:
     """Render and persist all unique CJK glyphs needed by the official Dojo NPC roster."""
     cat = catalog if catalog is not None else get_default_stage_catalog()
@@ -585,16 +701,32 @@ def build_glyph_bank_file(
     names.extend(npc.name_zh for npc in cat.npcs if npc.name_zh)
     chars = sorted({ch for name in names for ch in name if not ch.isspace()})
 
-    encoded_chars: Dict[str, str] = {}
-    for ch in chars:
-        arr = render_windows_cjk_glyph(ch, size=size, font_name=font_name)
-        encoded_chars[ch] = base64.b64encode(zlib.compress(arr.tobytes(), level=9)).decode("ascii")
+    glyph_arrays: Dict[str, np.ndarray] = {
+        ch: render_windows_cjk_glyph(ch, size=size, font_name=font_name) for ch in chars
+    }
+    real_chars: List[str] = []
+    if matches_dir is not None and Path(matches_dir).is_dir():
+        verifier = ResultNpcRecognizer(glyphs=glyph_arrays, catalog=cat, glyph_size=size)
+        real_glyphs = extract_real_glyphs_from_matches(
+            matches_dir, catalog=cat, size=size, verifier=verifier
+        )
+        for ch, arr in real_glyphs.items():
+            if ch in glyph_arrays:
+                glyph_arrays[ch] = arr
+                real_chars.append(ch)
+        real_chars.sort()
 
-    payload = {
-        "version": 2,
+    encoded_chars: Dict[str, str] = {
+        ch: base64.b64encode(zlib.compress(glyph_arrays[ch].tobytes(), level=9)).decode("ascii")
+        for ch in chars
+    }
+
+    payload: Dict[str, object] = {
+        "version": 3 if real_chars else 2,
         "glyph_size": int(size),
         "font": font_name,
         "char_count": len(encoded_chars),
+        **({"real_char_count": len(real_chars), "real_chars": "".join(real_chars)} if real_chars else {}),
         "chars": encoded_chars,
     }
     p = Path(out_path)
@@ -607,14 +739,18 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Build or test RESULT_SCORE NPC glyph bank.")
     parser.add_argument("--build", action="store_true", help="Rebuild npc_char_glyphs.json via Windows GDI32.")
     parser.add_argument("--out", default=str(DEFAULT_NPC_GLYPHS_PATH), help="Output/input glyph JSON path.")
+    parser.add_argument("--matches-dir", default="", help="Optional recorded matches directory to harvest real glyphs.")
     parser.add_argument("--stage", default="", help="Optional stage code/name constraint for test images.")
     parser.add_argument("images", nargs="*", help="Optional RESULT_SCORE image paths to recognize.")
     args = parser.parse_args(argv)
 
     if args.build:
-        out_p = build_glyph_bank_file(args.out)
+        out_p = build_glyph_bank_file(args.out, matches_dir=(args.matches_dir or None))
         data = json.loads(out_p.read_text(encoding="utf-8"))
-        print(f"Built {data['char_count']} glyphs ({out_p.stat().st_size} bytes) -> {out_p}")
+        print(
+            f"Built {data['char_count']} glyphs (v{data.get('version', 2)}, "
+            f"real={data.get('real_char_count', 0)}, {out_p.stat().st_size} bytes) -> {out_p}"
+        )
 
     if args.images:
         rec = ResultNpcRecognizer.load(args.out)
