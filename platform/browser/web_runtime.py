@@ -419,6 +419,7 @@ class TableturfWebRuntime:
                 "active_deck_map_code": "",
                 "default_deck": int(cfg.deck),
                 "map_decks": dict(cfg.map_decks),
+                "npc_decks": dict(cfg.npc_decks),
                 "screen": "NONE",
                 "screen_detail": "",
                 "menu_npc_name": "",

@@ -178,6 +178,7 @@ class SessionConfig:
     loop_npcs: bool = False
     deck_slot: int = 0            # 0 = keep highlighted deck; 1..32 = select exact slot
     map_decks: Dict[str, int] = field(default_factory=dict)
+    npc_decks: Dict[str, int] = field(default_factory=dict)
     deck_names: Dict[int, str] = field(default_factory=dict)
 
     # Button & closed-loop menu timing (ms)
@@ -207,14 +208,18 @@ class SessionConfig:
         return 3 if self.count_mode == CountMode.WINS else 1
 
     def resolve_deck_for_map(
-        self, map_code: str, catalog: Optional[StageCatalog] = None
+        self,
+        map_code: str,
+        catalog: Optional[StageCatalog] = None,
+        npc_name: str = "",
     ) -> Tuple[int, str, str]:
-        """Resolve effective deck slot & name for the given stage code or name."""
+        """Resolve effective deck slot & name for the given stage/NPC context."""
         return DeckMapConfig(
             default_deck=self.deck_slot,
             map_decks=self.map_decks,
+            npc_decks=self.npc_decks,
             deck_names=self.deck_names,
-        ).resolve_deck(map_code, catalog=catalog)
+        ).resolve_deck(map_code, catalog=catalog, npc_name=npc_name)
 
 
 @dataclass
@@ -1605,7 +1610,9 @@ class SessionAutomator:
 
         map_code = self._resolve_deck_select_map(menu_res)
         target_deck, deck_name, rule_src = self.config.resolve_deck_for_map(
-            map_code, catalog=self._stage_catalog
+            map_code,
+            catalog=self._stage_catalog,
+            npc_name=self._current_npc_name or "",
         )
         self._active_deck_map_code = map_code
 
@@ -2049,6 +2056,7 @@ class SessionAutomator:
             "active_deck_map_code": self._active_deck_map_code,
             "default_deck": int(self.config.deck_slot),
             "map_decks": dict(self.config.map_decks),
+            "npc_decks": dict(self.config.npc_decks),
             "screen": screen_name,
             "screen_detail": screen_detail,
             "menu_npc_name": menu_npc_name,

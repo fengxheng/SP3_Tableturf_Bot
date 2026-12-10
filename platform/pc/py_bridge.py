@@ -873,6 +873,8 @@ class TableturfCoreBridge:
         self._lib = ctypes.CDLL(str(self.lib_path))
         self.has_rollout_api: bool = hasattr(self._lib, "Tableturf_AI_RunRolloutBatch")
         self.has_fsm_precomputed_api: bool = hasattr(self._lib, "Tableturf_FSM_StepWithCandidates")
+        self.has_nnue_input_dim_api: bool = hasattr(self._lib, "Tableturf_NNUE_InputDim")
+        self.has_nnue_extract_ex_api: bool = hasattr(self._lib, "Tableturf_NNUE_ExtractFeaturesEx")
         self._pool_lock = threading.Lock()
         self._executor: Optional[ThreadPoolExecutor] = None
         self._executor_workers: int = 0
@@ -880,6 +882,9 @@ class TableturfCoreBridge:
         self._rollout_scratch_size: int = 0
 
         self._bind_signatures()
+        self.nnue_input_dim: int = (
+            int(self._lib.Tableturf_NNUE_InputDim()) if self.has_nnue_input_dim_api else 64
+        )
         c_ctx_size = int(self._lib.Tableturf_AI_MatchContextSize())
         py_ctx_size = ctypes.sizeof(_CMatchContext)
         if c_ctx_size != py_ctx_size:
@@ -1114,6 +1119,18 @@ class TableturfCoreBridge:
             ]
             lib.Tableturf_AI_ScoreRolloutStats.restype = ctypes.c_int32
 
+        if self.has_nnue_input_dim_api:
+            lib.Tableturf_NNUE_InputDim.argtypes = []
+            lib.Tableturf_NNUE_InputDim.restype = ctypes.c_int32
+
+        if self.has_nnue_extract_ex_api:
+            lib.Tableturf_NNUE_ExtractFeaturesEx.argtypes = [
+                ctypes.c_char_p,
+                ctypes.POINTER(_CMatchContext),
+                ctypes.POINTER(ctypes.c_int16),
+            ]
+            lib.Tableturf_NNUE_ExtractFeaturesEx.restype = None
+
         lib.Tableturf_NNUE_EvaluateFeatures.argtypes = [
             ctypes.POINTER(ctypes.c_int16),
             ctypes.c_uint8,
@@ -1221,17 +1238,23 @@ class TableturfCoreBridge:
         return [AIDecision.from_c(out_arr[i]) for i in range(max(0, min(n, max_moves)))]
 
     def extract_nnue_features(
-        self, packet: Union[TableturfStatePacket, bytes, bytearray]
+        self,
+        packet: Union[TableturfStatePacket, bytes, bytearray],
+        match_ctx: Optional[MatchContext] = None,
     ) -> np.ndarray:
         raw = _ensure_packet_bytes(packet)
-        arr = (ctypes.c_int16 * 64)()
-        self._lib.Tableturf_NNUE_ExtractFeatures(raw, arr)
+        arr = (ctypes.c_int16 * self.nnue_input_dim)()
+        if match_ctx is not None and self.has_nnue_extract_ex_api:
+            c_ctx = match_ctx.to_c()
+            self._lib.Tableturf_NNUE_ExtractFeaturesEx(raw, ctypes.byref(c_ctx), arr)
+        else:
+            self._lib.Tableturf_NNUE_ExtractFeatures(raw, arr)
         return np.ctypeslib.as_array(arr).copy()
 
     def evaluate_nnue_features(self, features: Union[Sequence[int], np.ndarray], turn_left: int) -> int:
         feat_arr = np.ascontiguousarray(features, dtype=np.int16)
-        if feat_arr.shape != (64,):
-            raise ValueError(f"Expected 64 NNUE features, got {feat_arr.shape}")
+        if feat_arr.shape != (self.nnue_input_dim,):
+            raise ValueError(f"Expected {self.nnue_input_dim} NNUE features, got {feat_arr.shape}")
         ptr = feat_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int16))
         return int(self._lib.Tableturf_NNUE_EvaluateFeatures(ptr, int(turn_left) & 0xFF))
 
@@ -1437,7 +1460,7 @@ class TableturfCoreBridge:
             return True
         return False
 
-    def compute_ranked_moves_rollout(
+    def _run_rollout_core(
         self,
         packet: Union[TableturfStatePacket, bytes, bytearray],
         weights: Optional[WeightsConfig] = None,
@@ -1445,7 +1468,8 @@ class TableturfCoreBridge:
         max_moves: int = 4,
         num_threads: Optional[int] = None,
         collect_profile: bool = False,
-    ) -> Union[List[AIDecision], Tuple[List[AIDecision], Dict[str, Any]]]:
+        collect_stats: bool = False,
+    ) -> Tuple[List[AIDecision], List[Optional[RolloutStats]], Dict[str, Any]]:
         if max_moves <= 0:
             empty_info: Dict[str, Any] = {
                 "skipped": True,
@@ -1455,7 +1479,7 @@ class TableturfCoreBridge:
                 "total_ms": 0.0,
                 "profile": RolloutProfileCounters(),
             }
-            return ([], empty_info) if collect_profile else []
+            return [], [], empty_info
 
         raw = _ensure_packet_bytes(packet)
         t_all0 = time.perf_counter()
@@ -1468,16 +1492,18 @@ class TableturfCoreBridge:
                     raw, weights=weights, max_moves=max_moves, match_ctx=match_ctx
                 )
             total_ms = (time.perf_counter() - t_all0) * 1000.0
-            if collect_profile:
-                return moves, {
+            return (
+                moves,
+                [None for _ in moves],
+                {
                     "skipped": True,
                     "prep_ms": total_ms,
                     "stage1_ms": 0.0,
                     "stage2_ms": 0.0,
                     "total_ms": total_ms,
                     "profile": RolloutProfileCounters(),
-                }
-            return moves
+                },
+            )
 
         assert match_ctx is not None
         req_top = int(match_ctx.budget.top_k)
@@ -1495,16 +1521,18 @@ class TableturfCoreBridge:
         prof_total = RolloutProfileCounters()
 
         if cand_count <= 0:
-            if collect_profile:
-                return [], {
+            return (
+                [],
+                [],
+                {
                     "skipped": False,
                     "prep_ms": prep_ms,
                     "stage1_ms": 0.0,
                     "stage2_ms": 0.0,
                     "total_ms": (time.perf_counter() - t_all0) * 1000.0,
                     "profile": prof_total,
-                }
-            return []
+                },
+            )
 
         s1_per, keep_k, s2_per = self.plan_rollout_halving(
             int(match_ctx.budget.rollout_budget),
@@ -1512,7 +1540,8 @@ class TableturfCoreBridge:
             int(match_ctx.budget.halving_keep_k),
         )
 
-        if cand_count > 1 and s1_per > 0:
+        c_stats: Optional[List[_CRolloutStats]] = None
+        if (cand_count > 1 or (collect_stats and cand_count == 1)) and s1_per > 0:
             eff_threads = (
                 max(1, int(num_threads))
                 if num_threads is not None
@@ -1525,7 +1554,7 @@ class TableturfCoreBridge:
 
             t_s1 = time.perf_counter()
             if collect_profile:
-                stats, p1 = self.run_rollout_batch(
+                c_stats, p1 = self.run_rollout_batch(
                     raw,
                     cands,
                     seed,
@@ -1537,7 +1566,7 @@ class TableturfCoreBridge:
                 )
                 prof_total.add_inplace(p1)
             else:
-                stats = self.run_rollout_batch(
+                c_stats = self.run_rollout_batch(
                     raw,
                     cands,
                     seed,
@@ -1551,12 +1580,12 @@ class TableturfCoreBridge:
 
             for ci in range(cand_count):
                 cands[ci].total_score = self.score_rollout_stats(
-                    stats[ci], priors[ci], best_prior, enemy_mode
+                    c_stats[ci], priors[ci], best_prior, enemy_mode
                 )
-            items = [(cands[ci], stats[ci], priors[ci]) for ci in range(cand_count)]
+            items = [(cands[ci], c_stats[ci], priors[ci]) for ci in range(cand_count)]
             items.sort(key=lambda it: -it[0].total_score)
             cands = [it[0] for it in items]
-            stats = [it[1] for it in items]
+            c_stats = [it[1] for it in items]
             priors = [it[2] for it in items]
 
             time_limit_ms = int(match_ctx.budget.time_limit_ms)
@@ -1592,27 +1621,73 @@ class TableturfCoreBridge:
 
                 for ci in range(keep_k):
                     self._lib.Tableturf_AI_MergeRolloutStats(
-                        ctypes.byref(stats[ci]),
+                        ctypes.byref(c_stats[ci]),
                         ctypes.byref(stats2[ci]),
                     )
                     cands[ci].total_score = self.score_rollout_stats(
-                        stats[ci], priors[ci], best_prior, enemy_mode
+                        c_stats[ci], priors[ci], best_prior, enemy_mode
                     )
-                top_items = [(cands[ci], stats[ci], priors[ci]) for ci in range(keep_k)]
+                top_items = [(cands[ci], c_stats[ci], priors[ci]) for ci in range(keep_k)]
                 top_items.sort(key=lambda it: -it[0].total_score)
                 cands[:keep_k] = [it[0] for it in top_items]
+                c_stats[:keep_k] = [it[1] for it in top_items]
 
         out_moves = cands[:max_moves]
-        if collect_profile:
-            return out_moves, {
-                "skipped": False,
-                "prep_ms": prep_ms,
-                "stage1_ms": stage1_ms,
-                "stage2_ms": stage2_ms,
-                "total_ms": (time.perf_counter() - t_all0) * 1000.0,
-                "profile": prof_total,
-            }
-        return out_moves
+        if collect_stats and c_stats is not None:
+            out_stats: List[Optional[RolloutStats]] = [
+                RolloutStats.from_c(c_stats[i]) for i in range(len(out_moves))
+            ]
+        else:
+            out_stats = [None for _ in out_moves]
+        info_dict: Dict[str, Any] = {
+            "skipped": False,
+            "prep_ms": prep_ms,
+            "stage1_ms": stage1_ms,
+            "stage2_ms": stage2_ms,
+            "total_ms": (time.perf_counter() - t_all0) * 1000.0,
+            "profile": prof_total,
+        }
+        return out_moves, out_stats, info_dict
+
+    def compute_ranked_moves_rollout(
+        self,
+        packet: Union[TableturfStatePacket, bytes, bytearray],
+        weights: Optional[WeightsConfig] = None,
+        match_ctx: Optional[MatchContext] = None,
+        max_moves: int = 4,
+        num_threads: Optional[int] = None,
+        collect_profile: bool = False,
+    ) -> Union[List[AIDecision], Tuple[List[AIDecision], Dict[str, Any]]]:
+        out_moves, _, info_dict = self._run_rollout_core(
+            packet,
+            weights=weights,
+            match_ctx=match_ctx,
+            max_moves=max_moves,
+            num_threads=num_threads,
+            collect_profile=collect_profile,
+            collect_stats=False,
+        )
+        return (out_moves, info_dict) if collect_profile else out_moves
+
+    def compute_best_move_rollout_with_stats(
+        self,
+        packet: Union[TableturfStatePacket, bytes, bytearray],
+        weights: Optional[WeightsConfig] = None,
+        match_ctx: Optional[MatchContext] = None,
+        num_threads: Optional[int] = None,
+    ) -> Tuple[Optional[AIDecision], Optional[RolloutStats]]:
+        out_moves, out_stats, _ = self._run_rollout_core(
+            packet,
+            weights=weights,
+            match_ctx=match_ctx,
+            max_moves=1,
+            num_threads=num_threads,
+            collect_profile=False,
+            collect_stats=True,
+        )
+        if not out_moves:
+            return None, None
+        return out_moves[0], out_stats[0]
 
     def compute_best_move_rollout(
         self,

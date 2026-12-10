@@ -478,6 +478,50 @@ def get_sparring_suite() -> Dict[str, WeightsConfig]:
     }
 
 
+DEFAULT_CALIBRATED_NPC_PATH: Path = _CONFIGS_DIR / "calibrated_npc_weights.json"
+
+
+def load_calibrated_npc_weights(
+    path: Path = DEFAULT_CALIBRATED_NPC_PATH,
+) -> Dict[str, Tuple[WeightsConfig, float]]:
+    """Load calibrated Lv.3 NPC profiles (Balance / Aggressive / AccumulateSpecial).
+
+    Returns {(style_name): (WeightsConfig, noise_temp)}, falling back cleanly to the
+    built-in 1-Ply legacy NPC weights if the calibrated JSON is missing or invalid.
+    """
+    fallback: Dict[str, Tuple[WeightsConfig, float]] = {}
+    for key, builder in (
+        ("Balance", lv3_greedy_big_weights),
+        ("Aggressive", lv3_rush_wall_weights),
+        ("AccumulateSpecial", lv3_sp_nuker_weights),
+    ):
+        w = builder()
+        w.ply2_discount_pct = 0
+        fallback[key] = (w, 0.0)
+
+    if not path:
+        return fallback
+    p = Path(path)
+    if not p.is_file():
+        return fallback
+
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        profiles = raw.get("profiles", raw)
+        out: Dict[str, Tuple[WeightsConfig, float]] = {}
+        for key, (fb_w, fb_t) in fallback.items():
+            entry = profiles.get(key)
+            if isinstance(entry, dict) and "weights" in entry:
+                w = _weights_from_dict(entry["weights"])
+                temp = float(entry.get("noise_temp", 0.0))
+                out[key] = (w, max(0.0, temp))
+            else:
+                out[key] = (fb_w, fb_t)
+        return out
+    except Exception:
+        return fallback
+
+
 def get_full_league_suite() -> Dict[str, WeightsConfig]:
     """Full 7-opponent suite: OldV20 + realistic Switch 1-Ply Lv.3 NPCs + 2-Ply Lv.3 Masters."""
     npc_rush = lv3_rush_wall_weights()
@@ -579,6 +623,8 @@ class MatchResult:
     specials_a: int
     specials_b: int
     map_name: str = "main_street"
+    brick_t3_a: int = 0
+    brick_t3_b: int = 0
 
     @property
     def diff(self) -> int:
@@ -608,6 +654,8 @@ class TableturfMatchSim:
         ctx_cfg_a: Optional[dict] = None,
         ctx_cfg_b: Optional[dict] = None,
         latencies_a_ms: Optional[List[float]] = None,
+        temp_a: float = 0.0,
+        temp_b: float = 0.0,
     ) -> MatchResult:
         b_engine = bridge_b if bridge_b is not None else self.bridge
         rng = random.Random(seed)
@@ -681,6 +729,7 @@ class TableturfMatchSim:
 
         sp_a, sp_b = 0, 0
         passes_a, passes_b = 0, 0
+        brick_t3_a, brick_t3_b = 0, 0
         specials_a, specials_b = 0, 0
         activated_sp_coords: set[Tuple[int, int]] = set()
 
@@ -788,6 +837,30 @@ class TableturfMatchSim:
                 and ro_budget_b > 0
                 and getattr(b_engine, "has_rollout_api", False)
             )
+            def _pick_non_rollout(
+                eng: TableturfCoreBridge,
+                pkt_in: TableturfStatePacket,
+                w_in: Optional[WeightsConfig],
+                ctx_in: Optional[object],
+                temp_val: float,
+            ):
+                if temp_val > 0.0:
+                    cands = eng.compute_top_moves(pkt_in, w_in, max_moves=6, match_ctx=ctx_in)
+                    if len(cands) >= 2:
+                        scores = np.array([float(c.total_score) for c in cands], dtype=np.float64)
+                        probs = np.exp(np.clip((scores - scores[0]) / max(1.0, float(temp_val)), -20.0, 0.0))
+                        probs /= probs.sum()
+                        r_u = rng.random()
+                        acc = 0.0
+                        for idx_c, pv in enumerate(probs):
+                            acc += float(pv)
+                            if r_u <= acc:
+                                return cands[idx_c]
+                        return cands[-1]
+                    if cands:
+                        return cands[0]
+                return eng.compute_best_move(pkt_in, w_in, match_ctx=ctx_in)
+
             if latencies_a_ms is not None:
                 t_st = time.perf_counter()
                 dec_a = (
@@ -795,7 +868,7 @@ class TableturfMatchSim:
                         pkt_a, weights_a, match_ctx=m_ctx_a, num_threads=ro_threads_a
                     )
                     if use_mt_a
-                    else self.bridge.compute_best_move(pkt_a, weights_a, match_ctx=m_ctx_a)
+                    else _pick_non_rollout(self.bridge, pkt_a, weights_a, m_ctx_a, temp_a)
                 )
                 latencies_a_ms.append((time.perf_counter() - t_st) * 1000.0)
             else:
@@ -804,14 +877,14 @@ class TableturfMatchSim:
                         pkt_a, weights_a, match_ctx=m_ctx_a, num_threads=ro_threads_a
                     )
                     if use_mt_a
-                    else self.bridge.compute_best_move(pkt_a, weights_a, match_ctx=m_ctx_a)
+                    else _pick_non_rollout(self.bridge, pkt_a, weights_a, m_ctx_a, temp_a)
                 )
             dec_b = (
                 b_engine.compute_best_move_rollout(
                     pkt_b, weights_b, match_ctx=m_ctx_b, num_threads=ro_threads_b
                 )
                 if use_mt_b
-                else b_engine.compute_best_move(pkt_b, weights_b, match_ctx=m_ctx_b)
+                else _pick_non_rollout(b_engine, pkt_b, weights_b, m_ctx_b, temp_b)
             )
 
             # Collect cell intentions in canonical (Player A) board coordinates
@@ -832,6 +905,8 @@ class TableturfMatchSim:
             else:
                 sp_a = min(30, sp_a + 1)
                 passes_a += 1
+                if turn_left >= 3:
+                    brick_t3_a += 1
 
             if dec_b.action_type == AIActionType.PLACE:
                 card_b = hand_b[dec_b.card_slot]
@@ -846,6 +921,8 @@ class TableturfMatchSim:
             else:
                 sp_b = min(30, sp_b + 1)
                 passes_b += 1
+                if turn_left >= 3:
+                    brick_t3_b += 1
 
             # Simultaneous conflict resolution (Splatoon 3 Tableturf rules)
             all_coords = set(cells_a.keys()) | set(cells_b.keys())
@@ -909,6 +986,8 @@ class TableturfMatchSim:
             specials_a=specials_a,
             specials_b=specials_b,
             map_name=eff_map_name,
+            brick_t3_a=brick_t3_a,
+            brick_t3_b=brick_t3_b,
         )
 
 
@@ -1070,7 +1149,11 @@ def _worker_eval_cross_pair_batch(
         opp_dll, opp_abi, w_chal_d, w_opp_d, sched_chunk = payload
     cache_key = (opp_dll, opp_abi)
     if cache_key not in _WORKER_LEGACY_CACHE:
-        b_opp = _LegacyFixedAbiBridge(opp_dll, abi=opp_abi)
+        b_opp: Union[TableturfCoreBridge, _LegacyFixedAbiBridge] = (
+            TableturfCoreBridge(opp_dll)
+            if opp_abi in ("v33", "v40")
+            else _LegacyFixedAbiBridge(opp_dll, abi=opp_abi)
+        )
         _WORKER_LEGACY_CACHE[cache_key] = (b_opp, TableturfMatchSim(b_opp))
     b_opp, sim_opp = _WORKER_LEGACY_CACHE[cache_key]
     w_chal = _weights_from_dict(w_chal_d) if w_chal_d is not None else None
@@ -1278,7 +1361,11 @@ def evaluate_cross_dll_suite(
             results.extend(batch_res)
     else:
         assert sim_chal is not None
-        b_opp = _LegacyFixedAbiBridge(opponent_dll_path, abi=opp_abi)
+        b_opp: Union[TableturfCoreBridge, _LegacyFixedAbiBridge] = (
+            TableturfCoreBridge(opponent_dll_path)
+            if opp_abi in ("v33", "v40")
+            else _LegacyFixedAbiBridge(opponent_dll_path, abi=opp_abi)
+        )
         sim_opp = TableturfMatchSim(b_opp)
         for map_name, deck_a, deck_b, seed in schedule:
             r1 = sim_chal.play_match(
@@ -2211,7 +2298,7 @@ def _eval_phase2_single_pair(
     item: Tuple[str, str, int, int, int, int, int],
     decks_a_override: Optional[List[List[HandCardInfo]]] = None,
     decks_b_override: Optional[List[List[HandCardInfo]]] = None,
-) -> Tuple[str, int, int, int, int, float, int]:
+) -> Tuple[str, int, int, int, int, float, int, int, int, int, int]:
     map_code, kind, dx, dy, nx, ny, seed = item
     mspec = assets["maps"][map_code]
     deck_x = (decks_a_override[dx] if decks_a_override is not None else assets["decks"][dx])
@@ -2253,7 +2340,11 @@ def _eval_phase2_single_pair(
     w_cnt = (1 if d1 > 0 else 0) + (1 if d2 > 0 else 0)
     l_cnt = (1 if d1 < 0 else 0) + (1 if d2 < 0 else 0)
     d_cnt = (1 if d1 == 0 else 0) + (1 if d2 == 0 else 0)
-    return map_code, w_cnt, l_cnt, d_cnt, d1 + d2, sum(lats_a), len(lats_a)
+    cb_m = (1 if r1.brick_t3_a > 0 else 0) + (1 if r2.brick_t3_b > 0 else 0)
+    cb_t = int(r1.brick_t3_a + r2.brick_t3_b)
+    op_m = (1 if r1.passes_b > 0 else 0) + (1 if r2.passes_a > 0 else 0)
+    op_t = int(r1.passes_b + r2.passes_a)
+    return map_code, w_cnt, l_cnt, d_cnt, d1 + d2, sum(lats_a), len(lats_a), cb_m, cb_t, op_m, op_t
 
 
 def _worker_eval_phase2_batch(
@@ -2270,7 +2361,7 @@ def _worker_eval_phase2_batch(
         bool,
         List[Tuple[str, str, int, int, int, int, int]],
     ]
-) -> List[Tuple[str, int, int, int, int, float, int]]:
+) -> List[Tuple[str, int, int, int, int, float, int, int, int, int, int]]:
     assert _WORKER_SIM is not None
     (
         opp_dll,
@@ -2295,7 +2386,7 @@ def _worker_eval_phase2_batch(
         if key not in _WORKER_LEGACY_CACHE:
             b_opp: Union[TableturfCoreBridge, _LegacyFixedAbiBridge] = (
                 TableturfCoreBridge(opp_dll)
-                if opp_abi == "v33"
+                if opp_abi in ("v33", "v40")
                 else _LegacyFixedAbiBridge(opp_dll, abi=opp_abi)
             )
             _WORKER_LEGACY_CACHE[key] = (b_opp, TableturfMatchSim(b_opp))
@@ -2304,7 +2395,7 @@ def _worker_eval_phase2_batch(
         b_opp = _WORKER_SIM.bridge
         sim_opp = _WORKER_SIM
 
-    out: List[Tuple[str, int, int, int, int, float, int]] = []
+    out: List[Tuple[str, int, int, int, int, float, int, int, int, int, int]] = []
     for item in chunk:
         out.append(
             _eval_phase2_single_pair(
@@ -2344,7 +2435,7 @@ def evaluate_phase2_schedule(
     unseen_seed: int = 20261202,
 ) -> dict:
     """Run paired evaluation for Phase 2 and return full global + per-map + latency metrics."""
-    results: List[Tuple[str, int, int, int, int, float, int]] = []
+    results: List[Tuple[str, int, int, int, int, float, int, int, int, int, int]] = []
     w_chal_d = asdict(challenger_weights) if challenger_weights is not None else None
     w_opp_d = asdict(opponent_weights) if opponent_weights is not None else None
 
@@ -2378,7 +2469,7 @@ def evaluate_phase2_schedule(
         if opponent_dll:
             b_opp: Union[TableturfCoreBridge, _LegacyFixedAbiBridge] = (
                 TableturfCoreBridge(opponent_dll)
-                if opp_abi == "v33"
+                if opp_abi in ("v33", "v40")
                 else _LegacyFixedAbiBridge(opponent_dll, abi=opp_abi)
             )
             sim_opp = TableturfMatchSim(b_opp)
@@ -2420,9 +2511,13 @@ def evaluate_phase2_schedule(
     lat_sum = sum(r[5] for r in results)
     lat_cnt = sum(r[6] for r in results)
     mean_lat_ms = lat_sum / max(1, lat_cnt)
+    cb_m_tot = sum(r[7] for r in results)
+    cb_t_tot = sum(r[8] for r in results)
+    op_m_tot = sum(r[9] for r in results)
+    op_t_tot = sum(r[10] for r in results)
 
     map_acc: Dict[str, List[float]] = {}
-    for m_code, wi, li, di, diff_sum, _, _ in results:
+    for m_code, wi, li, di, diff_sum, _, _, *_ in results:
         if m_code not in map_acc:
             map_acc[m_code] = [0.0, 0.0, 0]
         map_acc[m_code][0] += wi + 0.5 * di
@@ -2454,6 +2549,10 @@ def evaluate_phase2_schedule(
         "llr": llr,
         "sprt": sprt_state,
         "mean_lat_ms": mean_lat_ms,
+        "chal_brick_t3_rate": cb_m_tot / max(1, tot_games),
+        "chal_brick_t3_per_game": cb_t_tot / max(1, tot_games),
+        "opp_pass_rate": op_m_tot / max(1, tot_games),
+        "opp_pass_per_game": op_t_tot / max(1, tot_games),
         "per_map": per_map,
     }
 
@@ -3140,6 +3239,393 @@ def run_phase2_gates(
     return 0 if all_ok else 2
 
 
+_PHASE4_WEAK_MAPS: Tuple[str, ...] = ("WDiamond", "Cross", "Square", "IShape", "SmallSquare")
+
+
+def _worker_eval_phase4_npc_batch(
+    payload: Tuple[
+        str,
+        Optional[dict],
+        dict,
+        int,
+        List[Tuple[str, Tuple[int, ...], int, str, Tuple[int, ...], int]],
+    ]
+) -> List[Tuple[str, int, int, int, int, int, int, int, int, int, int, int, int]]:
+    """Run paired side-swapped weak-map matchups against calibrated Lv.3 NPCs for V4.1 & frozen V4.0."""
+    import tableturf_db as tdb
+    from py_bridge import RolloutMode, TT_FEAT_PHASE1_DEFAULT
+
+    assert _WORKER_SIM is not None
+    v40_dll, w_our_d, npc_profiles_d, budget, chunk = payload
+    w_our = _weights_from_dict(w_our_d) if w_our_d is not None else None
+    key = (v40_dll, "v40")
+    if key not in _WORKER_LEGACY_CACHE:
+        b40 = TableturfCoreBridge(v40_dll)
+        _WORKER_LEGACY_CACHE[key] = (b40, TableturfMatchSim(b40))
+    _, sim40 = _WORKER_LEGACY_CACHE[key]
+
+    db = tdb.load_official_db()
+    stages = {str(s["code_name"]): tdb.stage_to_map_spec(s) for s in db["stages"]}
+    cards_by_num = {int(c["number"]): tdb.card_to_hand_info(c) for c in db["cards"]}
+    npc_prof = {
+        k: (_weights_from_dict(v["weights"]), float(v.get("noise_temp", 0.0)))
+        for k, v in npc_profiles_d.items()
+    }
+
+    out = []
+    for map_code, our_ids, npc_idx, ai_style, npc_ids, seed in chunk:
+        mspec = stages[map_code]
+        our_cards = [copy.deepcopy(cards_by_num[int(cid)]) for cid in our_ids]
+        npc_cards = (
+            [copy.deepcopy(c) for c in our_cards]
+            if npc_idx == 18
+            else [copy.deepcopy(cards_by_num[int(cid)]) for cid in npc_ids]
+        )
+        w_npc, temp_npc = npc_prof[ai_style]
+        our_mode = 2 if npc_idx == 18 else 1
+        ctx_our = {
+            "mode": our_mode,
+            "npc_idx": int(npc_idx),
+            "feature_flags": int(TT_FEAT_PHASE1_DEFAULT),
+            "rollout_budget": int(budget),
+            "top_k": 12,
+            "halving_keep_k": 4,
+            "rollout_mode": int(RolloutMode.DEFAULT),
+            "rollout_threads": 1,
+        }
+        ctx_npc = {"use_tracker": False}
+
+        res_pair = []
+        for sim_eng, w_e in ((_WORKER_SIM, w_our), (sim40, None)):
+            r1 = sim_eng.play_match(
+                w_e, w_npc, seed=seed, map_spec=mspec,
+                deck_a_cards=our_cards, deck_b_cards=npc_cards,
+                ctx_cfg_a=ctx_our, ctx_cfg_b=ctx_npc, temp_b=temp_npc,
+            )
+            r2 = sim_eng.play_match(
+                w_npc, w_e, seed=seed, map_spec=mspec,
+                deck_a_cards=npc_cards, deck_b_cards=our_cards,
+                ctx_cfg_a=ctx_npc, ctx_cfg_b=ctx_our, temp_a=temp_npc,
+            )
+            d1, d2 = r1.diff, -r2.diff
+            wc = (1 if d1 > 0 else 0) + (1 if d2 > 0 else 0)
+            lc = (1 if d1 < 0 else 0) + (1 if d2 < 0 else 0)
+            dc = (1 if d1 == 0 else 0) + (1 if d2 == 0 else 0)
+            bm = (1 if r1.brick_t3_a > 0 else 0) + (1 if r2.brick_t3_b > 0 else 0)
+            ot = int(r1.passes_b + r2.passes_a)
+            res_pair.append((wc, lc, dc, d1 + d2, bm, ot))
+
+        a1, a0 = res_pair[0], res_pair[1]
+        out.append((map_code, a1[0], a1[1], a1[2], a1[3], a1[4], a1[5], a0[0], a0[1], a0[2], a0[3], a0[4], a0[5]))
+    return out
+
+
+def run_phase4_gates(
+    *,
+    v40_dll: str,
+    v33_dll: str,
+    calibrated_npc_json: str,
+    pairs: int,
+    workers: int,
+    base_seed: int,
+    budget: int,
+    gate_ids: Sequence[int],
+    base_weights: WeightsConfig,
+    sim: TableturfMatchSim,
+    pool: Optional[ProcessPoolExecutor],
+) -> int:
+    """Execute Milestone 6 Phase 4 (V4.1) offline hard gates 1..5."""
+    import tableturf_db as tdb
+    from vision.deck_config import DeckMapConfig
+    from py_bridge import RolloutMode, TT_FEAT_PHASE1_DEFAULT
+
+    v40_path = Path(v40_dll)
+    v33_path = Path(v33_dll)
+    if any(g in gate_ids for g in (1, 2, 3, 4)) and not v40_path.is_file():
+        print(f"[ERROR] Frozen V4.0 DLL not found: {v40_path}", file=sys.stderr)
+        return 1
+    if 2 in gate_ids and not v33_path.is_file():
+        print(f"[ERROR] Frozen V3.3 DLL not found: {v33_path}", file=sys.stderr)
+        return 1
+
+    ro_b = {
+        "rollout_budget": int(budget),
+        "top_k": 12,
+        "halving_keep_k": 4,
+        "rollout_mode": int(RolloutMode.DEFAULT),
+        "rollout_threads": 1,
+    }
+    print(
+        f"\n=== Milestone 6 Phase 4 (V4.1) Hard Offline Gates ===\n"
+        f"rollout_budget={budget} | pairs/gate={pairs} (N={pairs * 2} games) | workers={workers} | seed={base_seed}\n",
+        flush=True,
+    )
+
+    all_ok = True
+
+    def _check_gate(label: str, res: dict, wall_s: float, require_win: bool = True) -> bool:
+        ci_ok = (res["ci_lo"] > 0.50) or (res["sprt"] == "H1" and res["avg_diff"] > 0.0)
+        diff_ok = res["avg_diff"] > 0.0
+        regressed = [m for m, mp in res["per_map"].items() if mp["ci_hi"] < 0.50]
+        passed = (ci_ok and diff_ok and len(regressed) == 0) if require_win else (len(regressed) == 0)
+        print(
+            f"  [{'PASS' if passed else 'FAIL'}] {label:44s} | N={res['games']:4d} "
+            f"(W={res['wins']} L={res['losses']} D={res['draws']}) | "
+            f"WR={res['wr']*100:5.2f}% [{res['ci_lo']*100:5.2f}%, {res['ci_hi']*100:5.2f}%] | "
+            f"diff={res['avg_diff']:+6.2f} | LLR={res['llr']:+5.2f} ({res['sprt']}) | "
+            f"brickT3={res['chal_brick_t3_rate']*100:4.2f}% oppPass={res['opp_pass_per_game']:4.2f}/g | "
+            f"1T={res['mean_lat_ms']:5.1f}ms wall={wall_s:5.1f}s",
+            flush=True,
+        )
+        map_parts = []
+        for m_code, mp in res["per_map"].items():
+            tag = "!" if mp["ci_hi"] < 0.50 else ""
+            map_parts.append(
+                f"{m_code}:{mp['wr']*100:4.1f}%[{mp['ci_lo']*100:4.1f}..{mp['ci_hi']*100:4.1f}]({mp['diff']:+4.1f}){tag}"
+            )
+        print("    maps: " + " | ".join(map_parts), flush=True)
+        if regressed:
+            print(f"    FAIL single-map regression (95% CI upper < 50%): {', '.join(regressed)}", flush=True)
+        return passed
+
+    # Gate 1: V4.1 (B=budget) vs Frozen V4.0 (B=budget) on 15 official maps
+    if 1 in gate_ids:
+        t0 = time.perf_counter()
+        s_g1 = build_phase1_schedule(pairs, "mixed", base_seed)
+        g1 = evaluate_phase2_schedule(
+            challenger_weights=base_weights,
+            opponent_dll=str(v40_path),
+            opp_abi="v40",
+            opponent_weights=None,
+            flags_chal=TT_FEAT_PHASE1_DEFAULT,
+            flags_opp=TT_FEAT_PHASE1_DEFAULT,
+            ro_chal=ro_b,
+            ro_opp=ro_b,
+            schedule=s_g1,
+            sim_chal=sim,
+            pool=pool,
+            workers=workers,
+        )
+        all_ok = _check_gate(f"Gate 1: V4.1 vs V4.0 (B={budget}, Mixed)", g1, time.perf_counter() - t0) and all_ok
+
+    # Gate 2: V4.1 (B=0) vs Frozen V4.0 (B=0), plus vs Frozen V3.3 (B=0) check
+    if 2 in gate_ids:
+        t0 = time.perf_counter()
+        s_g2 = build_phase1_schedule(pairs, "mixed", base_seed + 100000)
+        g2 = evaluate_phase2_schedule(
+            challenger_weights=base_weights,
+            opponent_dll=str(v40_path),
+            opp_abi="v40",
+            opponent_weights=None,
+            flags_chal=TT_FEAT_PHASE1_DEFAULT,
+            flags_opp=TT_FEAT_PHASE1_DEFAULT,
+            ro_chal=None,
+            ro_opp=None,
+            schedule=s_g2,
+            sim_chal=sim,
+            pool=pool,
+            workers=workers,
+        )
+        all_ok = _check_gate("Gate 2A: V4.1 vs V4.0 (B=0, Mixed)", g2, time.perf_counter() - t0) and all_ok
+
+        t0b = time.perf_counter()
+        g2b = evaluate_phase2_schedule(
+            challenger_weights=base_weights,
+            opponent_dll=str(v33_path),
+            opp_abi="v33",
+            opponent_weights=None,
+            flags_chal=TT_FEAT_PHASE1_DEFAULT,
+            flags_opp=TT_FEAT_PHASE1_DEFAULT,
+            ro_chal=None,
+            ro_opp=None,
+            schedule=s_g2,
+            sim_chal=sim,
+            pool=pool,
+            workers=workers,
+        )
+        all_ok = _check_gate("Gate 2B: V4.1 vs V3.3 (B=0, Mixed)", g2b, time.perf_counter() - t0b) and all_ok
+
+    # Gate 3: Unseen Passerby 30 decks (B=budget) vs V4.0 (B=budget)
+    if 3 in gate_ids:
+        t0 = time.perf_counter()
+        unseen_decks = build_unseen_player_decks(20261202)
+        s_g3 = build_unseen_passerby_schedule(pairs, base_seed + 200000, num_decks=len(unseen_decks))
+        g3 = evaluate_phase2_schedule(
+            challenger_weights=base_weights,
+            opponent_dll=str(v40_path),
+            opp_abi="v40",
+            opponent_weights=None,
+            flags_chal=TT_FEAT_PHASE1_DEFAULT,
+            flags_opp=TT_FEAT_PHASE1_DEFAULT,
+            ro_chal=ro_b,
+            ro_opp=ro_b,
+            schedule=s_g3,
+            sim_chal=sim,
+            pool=pool,
+            workers=workers,
+            use_unseen_decks=True,
+            unseen_seed=20261202,
+        )
+        all_ok = _check_gate(f"Gate 3: V4.1 vs V4.0 (B={budget}, UnseenPasserby)", g3, time.perf_counter() - t0) and all_ok
+
+    # Gate 4: 5 weak maps vs calibrated Lv.3 NPCs (N=pairs*2 per engine, B=800)
+    if 4 in gate_ids:
+        t0 = time.perf_counter()
+        db = tdb.load_official_db()
+        presets = db["preset_decks"]
+        deck_cfg = DeckMapConfig.load(_CONFIGS_DIR / "map_decks.json")
+        npcs_sorted = sorted(db["npcs"], key=lambda n: int(n["order"]))
+        stage_npcs: Dict[str, List[Tuple[int, str, Tuple[int, ...]]]] = {m: [] for m in _PHASE4_WEAK_MAPS}
+        fallback_npcs: List[Tuple[int, str, Tuple[int, ...]]] = []
+        for pos_idx, npc in enumerate(npcs_sorted):
+            ai_st = str(npc.get("lv3_ai_type") or npc["ai_types"][2])
+            dk = tuple(int(x) for x in presets[str(npc["lv3_deck"])])
+            if pos_idx != 18:
+                fallback_npcs.append((pos_idx, ai_st, dk))
+            m_lv3 = str(npc.get("lv3_map", ""))
+            if m_lv3 in stage_npcs:
+                stage_npcs[m_lv3].append((pos_idx, ai_st, dk))
+        for m_c in _PHASE4_WEAK_MAPS:
+            if not stage_npcs[m_c]:
+                stage_npcs[m_c] = list(fallback_npcs)
+
+        sched4: List[Tuple[str, Tuple[int, ...], int, str, Tuple[int, ...], int]] = []
+        for p_idx in range(pairs):
+            m_c = _PHASE4_WEAK_MAPS[p_idx % len(_PHASE4_WEAK_MAPS)]
+            slot = int(deck_cfg.map_decks.get(m_c, deck_cfg.default_deck))
+            our_ids = tuple(int(c) for c in deck_cfg.get_deck_card_numbers(slot))
+            npc_list = stage_npcs[m_c]
+            n_idx, n_style, n_dk = npc_list[(p_idx // len(_PHASE4_WEAK_MAPS)) % len(npc_list)]
+            sched4.append((m_c, our_ids, n_idx, n_style, n_dk, base_seed + 300000 + p_idx * 41 + 7))
+
+        prof_map = load_calibrated_npc_weights(calibrated_npc_json)
+        prof_d = {k: {"weights": asdict(wv), "noise_temp": float(tv)} for k, (wv, tv) in prof_map.items()}
+        w_our_d = asdict(base_weights)
+
+        rows4 = []
+        if pool is not None and workers > 1:
+            nc = min(len(sched4), workers * 3)
+            ch4 = [[] for _ in range(nc)]
+            for idx_r, it in enumerate(sched4):
+                ch4[idx_r % nc].append(it)
+            p4 = [(str(v40_path), w_our_d, prof_d, 800, c) for c in ch4 if c]
+            for bres in pool.map(_worker_eval_phase4_npc_batch, p4):
+                rows4.extend(bres)
+        else:
+            _worker_init()
+            rows4.extend(_worker_eval_phase4_npc_batch((str(v40_path), w_our_d, prof_d, 800, sched4)))
+
+        tot4 = len(rows4) * 2
+        def _agg_g4(offset: int):
+            w_s = sum(r[offset + 0] for r in rows4)
+            l_s = sum(r[offset + 1] for r in rows4)
+            d_s = sum(r[offset + 2] for r in rows4)
+            df_s = sum(r[offset + 3] for r in rows4)
+            bm_s = sum(r[offset + 4] for r in rows4)
+            ot_s = sum(r[offset + 5] for r in rows4)
+            wr = (w_s + 0.5 * d_s) / max(1, tot4)
+            ci_l, ci_h = wilson_ci_95(w_s + 0.5 * d_s, tot4)
+            return wr, ci_l, ci_h, df_s / max(1, tot4), bm_s / max(1, tot4), ot_s / max(1, tot4), (w_s, l_s, d_s)
+
+        wr41, ci41_l, ci41_h, df41, br41, op41, rec41 = _agg_g4(1)
+        wr40, ci40_l, ci40_h, df40, br40, op40, rec40 = _agg_g4(7)
+        print(
+            f"  [INFO] {'Gate 4: 5 Weak Maps vs Calib-NPC (B=800)':44s} | wall={time.perf_counter()-t0:5.1f}s\n"
+            f"    V4.1: N={tot4} W/L/D={rec41[0]}/{rec41[1]}/{rec41[2]} WR={wr41*100:5.2f}% [{ci41_l*100:5.2f}%, {ci41_h*100:5.2f}%] "
+            f"diff={df41:+6.2f} brickT3={br41*100:4.2f}% oppPass={op41:4.2f}/g\n"
+            f"    V4.0: N={tot4} W/L/D={rec40[0]}/{rec40[1]}/{rec40[2]} WR={wr40*100:5.2f}% [{ci40_l*100:5.2f}%, {ci40_h*100:5.2f}%] "
+            f"diff={df40:+6.2f} brickT3={br40*100:4.2f}% oppPass={op40:4.2f}/g\n"
+            f"    Delta(V4.1 - V4.0): dWR={(wr41-wr40)*100:+5.2f}% | dDiff={df41-df40:+5.2f} | dBrick={(br41-br40)*100:+5.2f}%",
+            flush=True,
+        )
+        m_stats = []
+        for m_c in _PHASE4_WEAK_MAPS:
+            sub = [r for r in rows4 if r[0] == m_c]
+            sn = max(1, len(sub) * 2)
+            sw41 = (sum(r[1] for r in sub) + 0.5 * sum(r[3] for r in sub)) / sn
+            sd41 = sum(r[4] for r in sub) / sn
+            sb41 = sum(r[5] for r in sub) / sn
+            sw40 = (sum(r[7] for r in sub) + 0.5 * sum(r[9] for r in sub)) / sn
+            sd40 = sum(r[10] for r in sub) / sn
+            sb40 = sum(r[11] for r in sub) / sn
+            m_stats.append(
+                f"{m_c}: {sw41*100:4.1f}%({sd41:+4.1f}, br={sb41*100:3.1f}%) vs "
+                f"{sw40*100:4.1f}%({sd40:+4.1f}, br={sb40*100:3.1f}%) [d={(sw41-sw40)*100:+.1f}%]"
+            )
+        print("    maps: " + " | ".join(m_stats), flush=True)
+
+    # Gate 5: 48-Game Mirror Symmetry + 45-state 1T==4T==12T Parity & Latency
+    if 5 in gate_ids:
+        t0 = time.perf_counter()
+        s_mir = build_phase1_schedule(24, "mirror", base_seed + 400000)
+        g5_mir = evaluate_phase2_schedule(
+            challenger_weights=base_weights,
+            opponent_dll="",
+            opp_abi="v40",
+            opponent_weights=base_weights,
+            flags_chal=TT_FEAT_PHASE1_DEFAULT,
+            flags_opp=TT_FEAT_PHASE1_DEFAULT,
+            ro_chal=ro_b,
+            ro_opp=ro_b,
+            schedule=s_mir,
+            sim_chal=sim,
+            pool=pool,
+            workers=workers,
+        )
+        mir_ok = (abs(g5_mir["wr"] - 0.5) < 1e-9) and (abs(g5_mir["avg_diff"]) < 1e-9)
+        print(
+            f"  [{'PASS' if mir_ok else 'FAIL'}] {'Gate 5A: 48g V4.1 Mirror Symmetry':44s} | "
+            f"WR={g5_mir['wr']*100:5.2f}% | diff={g5_mir['avg_diff']:+6.2f} | wall={time.perf_counter()-t0:5.1f}s",
+            flush=True,
+        )
+        all_ok = mir_ok and all_ok
+
+        snapshots = _collect_profile_snapshots(sim.bridge, base_weights, seed_base=base_seed)
+        _, _, w_pkt, w_ctx = snapshots[0]
+        ctx_w = copy.deepcopy(w_ctx)
+        ctx_w.budget.rollout_budget = 64
+        ctx_w.budget.reserved_mode = int(RolloutMode.DEFAULT)
+        for wn in (4, 12):
+            sim.bridge.compute_best_move_rollout(w_pkt, base_weights, match_ctx=ctx_w, num_threads=wn)
+
+        decs_by_nt: Dict[int, List[AIDecision]] = {1: [], 4: [], 12: []}
+        lats_by_nt: Dict[int, List[float]] = {1: [], 4: [], 12: []}
+        for nt in (1, 4, 12):
+            for _, _, pkt, b_ctx in snapshots:
+                ctx_c = copy.deepcopy(b_ctx)
+                ctx_c.budget.rollout_budget = int(budget)
+                ctx_c.budget.top_k = 12
+                ctx_c.budget.halving_keep_k = 4
+                ctx_c.budget.reserved_mode = int(RolloutMode.DEFAULT)
+                t_st = time.perf_counter()
+                decs_by_nt[nt].append(
+                    sim.bridge.compute_best_move_rollout(pkt, base_weights, match_ctx=ctx_c, num_threads=nt)
+                )
+                lats_by_nt[nt].append((time.perf_counter() - t_st) * 1000.0)
+
+        m4 = sum(1 for a, b in zip(decs_by_nt[1], decs_by_nt[4]) if a != b)
+        m12 = sum(1 for a, b in zip(decs_by_nt[1], decs_by_nt[12]) if a != b)
+        def _ms(xs: List[float]) -> Tuple[float, float]:
+            s = sorted(xs)
+            return sum(s) / max(1, len(s)), s[min(len(s) - 1, int(0.95 * len(s)))]
+
+        m1_mean, m1_p95 = _ms(lats_by_nt[1])
+        m4_mean, m4_p95 = _ms(lats_by_nt[4])
+        m12_mean, m12_p95 = _ms(lats_by_nt[12])
+        g5b_ok = (m4 == 0) and (m12 == 0) and (m1_mean <= 280.0) and (m12_mean <= 500.0)
+        print(
+            f"  [{'PASS' if g5b_ok else 'FAIL'}] {f'Gate 5B: 45-state B={budget} Parity & Lat':44s} | "
+            f"1T==4T={len(snapshots)-m4}/{len(snapshots)} 1T==12T={len(snapshots)-m12}/{len(snapshots)} | "
+            f"1T={m1_mean:5.1f}ms(p95={m1_p95:5.1f}) 4T={m4_mean:5.1f}ms(p95={m4_p95:5.1f}) "
+            f"12T={m12_mean:5.1f}ms(p95={m12_p95:5.1f})",
+            flush=True,
+        )
+        all_ok = g5b_ok and all_ok
+
+    print(f"\nOverall Phase 4 Go/No-Go Gates Status: {'ALL PASSED' if all_ok else 'FAILED'}\n", flush=True)
+    return 0 if all_ok else 2
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     default_workers = max(1, min(8, os.cpu_count() or 4))
     parser = argparse.ArgumentParser(description="Tableturf C99 Multi-Map League Simulator & Weight Tuner (V2.1)")
@@ -3154,6 +3640,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "phase2-profile",
             "phase2-ablation",
             "phase2-gate",
+            "phase4-gate",
             "budget-sweep",
         ),
         default="bench",
@@ -3161,10 +3648,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--games", type=int, default=12, help="Number of paired matches per opponent (games = 2 * value)")
     parser.add_argument("--pairs", type=int, default=540, help="Paired matches per gate/ablation (games = 2 * value)")
     parser.add_argument("--opp-dll", default="build/frozen_v32_core.dll", help="Path to frozen V3.2 DLL for --mode phase1-gate")
-    parser.add_argument("--v33-dll", default="build/frozen_v33_core.dll", help="Path to frozen V3.3 DLL for Phase 2")
+    parser.add_argument("--v33-dll", default="build/frozen_v33_core.dll", help="Path to frozen V3.3 DLL for Phase 2/4")
+    parser.add_argument("--v40-dll", default="build/frozen_v40_core.dll", help="Path to frozen V4.0 DLL for --mode phase4-gate")
+    parser.add_argument("--calibrated-npc-json", default=str(DEFAULT_CALIBRATED_NPC_PATH), help="Calibrated Lv.3 NPC JSON for Gate 4")
     parser.add_argument("--rollout-budget", type=int, default=0, help="Rollout budget override (e.g. 400 or 1600)")
     parser.add_argument("--rollout-modes", default="1,2,3,4", help="Comma-separated TT_RolloutMode_e IDs for phase2-ablation")
-    parser.add_argument("--gates", default="1,2,3,4", help="Comma-separated gate IDs (1..4) for --mode phase2-gate")
+    parser.add_argument("--gates", default="", help="Comma-separated gate IDs (1..4 for phase2-gate, 1..5 for phase4-gate)")
     parser.add_argument("--sweep-budgets", default="800,2400,3200", help="Comma-separated budgets for --mode budget-sweep")
     parser.add_argument("--sweep-ref", type=int, default=1600, help="Reference budget for --mode budget-sweep")
     parser.add_argument("--sweep-v33", action="store_true", help="Also run each sweep budget vs budget=0 (V3.3 path)")
@@ -3255,7 +3744,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.mode == "phase2-gate":
             g2_seed = 20261202 if args.seed == 42 else int(args.seed)
             g2_budget = int(args.rollout_budget) if int(args.rollout_budget) > 0 else 1600
-            gate_ids = [int(tok.strip()) for tok in str(args.gates).split(",") if tok.strip()]
+            gates_raw = str(args.gates).strip() or "1,2,3,4"
+            gate_ids = [int(tok.strip()) for tok in gates_raw.split(",") if tok.strip()]
             return run_phase2_gates(
                 v33_dll=args.v33_dll,
                 v32_dll=args.opp_dll,
@@ -3263,6 +3753,25 @@ def main(argv: Optional[List[str]] = None) -> int:
                 workers=workers,
                 base_seed=g2_seed,
                 budget=g2_budget,
+                gate_ids=gate_ids,
+                base_weights=base_weights,
+                sim=sim,
+                pool=pool,
+            )
+
+        if args.mode == "phase4-gate":
+            g4_seed = 20261208 if args.seed == 42 else int(args.seed)
+            g4_budget = int(args.rollout_budget) if int(args.rollout_budget) > 0 else 1600
+            gates_raw = str(args.gates).strip() or "1,2,3,4,5"
+            gate_ids = [int(tok.strip()) for tok in gates_raw.split(",") if tok.strip()]
+            return run_phase4_gates(
+                v40_dll=args.v40_dll,
+                v33_dll=args.v33_dll,
+                calibrated_npc_json=args.calibrated_npc_json,
+                pairs=max(1, int(args.pairs)),
+                workers=workers,
+                base_seed=g4_seed,
+                budget=g4_budget,
                 gate_ids=gate_ids,
                 base_weights=base_weights,
                 sim=sim,

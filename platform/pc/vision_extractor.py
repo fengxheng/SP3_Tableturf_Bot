@@ -39,6 +39,7 @@ from vision.deck_config import (
     DeckMapConfig,
     format_deck_label,
     parse_map_decks_spec,
+    parse_npc_decks_spec,
 )
 from vision.deck_tracker import MatchDeckTracker, sync_tracker_match_context
 from vision.hand_detector import HandDetectionResult, HandDetector
@@ -425,9 +426,12 @@ def resolve_deck_config(
     cli_deck = max(0, min(32, int(getattr(args, "deck", 0) or 0)))
     raw_map_decks = (getattr(args, "map_decks", "") or "").strip()
     map_override = parse_map_decks_spec(raw_map_decks, catalog=cat) if raw_map_decks else None
+    raw_npc_decks = (getattr(args, "npc_decks", "") or "").strip()
+    npc_override = parse_npc_decks_spec(raw_npc_decks, catalog=cat) if raw_npc_decks else None
     return base_cfg.merged_with(
         default_deck_override=cli_deck,
         map_decks_override=map_override,
+        npc_decks_override=npc_override,
         catalog=cat,
     )
 
@@ -484,6 +488,7 @@ def build_session_config(
         loop_npcs=bool(getattr(args, "loop_npcs", False)),
         deck_slot=deck_cfg.default_deck,
         map_decks=dict(deck_cfg.map_decks),
+        npc_decks=dict(deck_cfg.npc_decks),
         deck_names=dict(deck_cfg.deck_names),
         btn_hold_ms=max(40, int(getattr(args, "hold_ms", 48))),
         btn_release_ms=max(48, int(getattr(args, "release_ms", 56))),
@@ -665,6 +670,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Inline per-map deck overrides (e.g. SmallSquare=2,WDiamond=3 or 小巧竞技场=2,双子岛=3)",
     )
     parser.add_argument(
+        "--npc-decks",
+        default="",
+        help="Inline per-NPC deck overrides taking precedence over --map-decks (e.g. 花笠=9,Mr. Coco=10)",
+    )
+    parser.add_argument(
         "--stats-dir",
         default="",
         help="Directory to store match_history.jsonl and auto-generated exit win-rate tables (default: debug_output/stats)",
@@ -767,7 +777,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"[Menu] Loaded RESULT_SCORE NPC nameplate recognizer "
             f"({len(result_npc_recognizer.glyphs)} glyphs)"
         )
-    if deck_config.default_deck > 0 or deck_config.map_decks:
+    if deck_config.default_deck > 0 or deck_config.map_decks or deck_config.npc_decks:
         print(f"[DECK] Per-map deck config: {deck_config.describe(stage_catalog)}")
 
     hid_gamepad = None

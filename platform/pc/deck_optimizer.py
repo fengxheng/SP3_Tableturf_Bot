@@ -21,7 +21,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import copy
 import json
+import math
 import os
 import random
 import sys
@@ -41,8 +43,9 @@ if str(_PC_DIR) not in sys.path:
     sys.path.insert(0, str(_PC_DIR))
 
 from protocol import HandCardInfo
-from py_bridge import TableturfCoreBridge, WeightsConfig
+from py_bridge import RolloutMode, TT_FEAT_PHASE1_DEFAULT, TableturfCoreBridge, WeightsConfig
 from tableturf_db import build_card_lookup, card_to_hand_info, load_official_db, stage_to_map_spec
+from vision.deck_config import DEFAULT_DECK_CONFIG_PATH, DeckMapConfig
 import tuner_sim as ts
 
 # Exact official card IDs matching tuner_sim.build_titan_heavy_deck()
@@ -1924,6 +1927,856 @@ def run_blind_validation(
     return out_doc
 
 
+# ---------------------------------------------------------------------------
+# Stage 2B: Calibrated-NPC V4.0 Weak-5 Deck Optimization & B=800 Confirmation
+# ---------------------------------------------------------------------------
+
+_W5_DB: Optional[Dict[str, Any]] = None
+_W5_BRIDGE: Optional[TableturfCoreBridge] = None
+_W5_SIM: Optional[ts.TableturfMatchSim] = None
+_W5_MAPS: Optional[Dict[str, ts.MapSpec]] = None
+_W5_CARDS: Optional[Dict[int, HandCardInfo]] = None
+_W5_NPC_PROFILES: Optional[Dict[str, Tuple[WeightsConfig, float]]] = None
+
+
+def _w5_worker_init(db_path: str, calibrated_npc_json: str) -> None:
+    global _W5_DB, _W5_BRIDGE, _W5_SIM, _W5_MAPS, _W5_CARDS, _W5_NPC_PROFILES
+    _W5_DB = load_official_db(Path(db_path))
+    _W5_MAPS = {str(s["code_name"]): stage_to_map_spec(s) for s in _W5_DB["stages"]}
+    _W5_CARDS = {int(c["number"]): card_to_hand_info(c) for c in _W5_DB["cards"]}
+    _W5_BRIDGE = TableturfCoreBridge()
+    _W5_SIM = ts.TableturfMatchSim(_W5_BRIDGE)
+    cal_path = Path(calibrated_npc_json) if calibrated_npc_json else ts.DEFAULT_CALIBRATED_NPC_PATH
+    _W5_NPC_PROFILES = ts.load_calibrated_npc_weights(cal_path)
+
+
+def _w5_eval_batch(
+    payload: List[Tuple[int, str, Tuple[int, ...], str, int, str, Tuple[int, ...], int, int, int]]
+) -> List[Tuple[int, str, int, int, int, int, int, int, int, int]]:
+    """Play side-swapped pairs under V4.0 + tracker + calibrated softmax NPC weights."""
+    assert _W5_SIM is not None and _W5_MAPS is not None and _W5_CARDS is not None and _W5_NPC_PROFILES is not None
+    out: List[Tuple[int, str, int, int, int, int, int, int, int, int]] = []
+    for g_idx, map_code, cand_ids, opp_tag, opp_npc_idx, opp_style, opp_ids, seed, is_npc, budget in payload:
+        mspec = _W5_MAPS[map_code]
+        if is_npc and opp_npc_idx >= 0:
+            ctx_our: Dict[str, Any] = {
+                "mode": 1,
+                "npc_idx": int(opp_npc_idx),
+                "feature_flags": int(TT_FEAT_PHASE1_DEFAULT),
+                "rollout_budget": int(budget),
+                "top_k": 12,
+                "halving_keep_k": 4,
+                "rollout_mode": int(RolloutMode.DEFAULT),
+                "rollout_threads": 1,
+            }
+        else:
+            ctx_our = {"use_tracker": False}
+
+        if is_npc:
+            w_opp, temp_opp = _W5_NPC_PROFILES[opp_style]
+            ctx_opp: Dict[str, Any] = {"use_tracker": False}
+        else:
+            w_opp = None
+            temp_opp = 0.0
+            ctx_opp = {"use_tracker": False}
+
+        r1 = _W5_SIM.play_match(
+            None,
+            w_opp,
+            seed=seed,
+            map_spec=mspec,
+            deck_a_cards=[copy.deepcopy(_W5_CARDS[cid]) for cid in cand_ids],
+            deck_b_cards=[copy.deepcopy(_W5_CARDS[cid]) for cid in opp_ids],
+            ctx_cfg_a=ctx_our,
+            ctx_cfg_b=ctx_opp,
+            temp_b=temp_opp,
+        )
+        r2 = _W5_SIM.play_match(
+            w_opp,
+            None,
+            seed=seed,
+            map_spec=mspec,
+            deck_a_cards=[copy.deepcopy(_W5_CARDS[cid]) for cid in opp_ids],
+            deck_b_cards=[copy.deepcopy(_W5_CARDS[cid]) for cid in cand_ids],
+            ctx_cfg_a=ctx_opp,
+            ctx_cfg_b=ctx_our,
+            temp_a=temp_opp,
+        )
+        d1, d2 = int(r1.diff), int(-r2.diff)
+        wins = (1 if d1 > 0 else 0) + (1 if d2 > 0 else 0)
+        losses = (1 if d1 < 0 else 0) + (1 if d2 < 0 else 0)
+        draws = (1 if d1 == 0 else 0) + (1 if d2 == 0 else 0)
+        brick_t3 = (1 if r1.brick_t3_a > 0 else 0) + (1 if r2.brick_t3_b > 0 else 0)
+        our_p = int(r1.passes_a + r2.passes_b)
+        opp_p = int(r1.passes_b + r2.passes_a)
+        out.append((g_idx, opp_tag, wins, losses, draws, d1 + d2, brick_t3, our_p, opp_p, is_npc))
+    return out
+
+
+def _w5_eval_parallel(
+    pool: ProcessPoolExecutor,
+    tasks: List[Tuple[int, str, Tuple[int, ...], str, int, str, Tuple[int, ...], int, int, int]],
+    num_groups: int,
+    workers: int,
+) -> List[Dict[str, Any]]:
+    """Aggregate calibrated NPC & V4.0 master statistics plus per-opponent splits."""
+    if not tasks:
+        return [
+            {
+                "wr_npc": 0.5, "diff_npc": 0.0, "brick_t3_npc": 0.0,
+                "our_pass_npc": 0.0, "opp_pass_npc": 0.0, "n_npc": 0,
+                "wins_npc": 0, "losses_npc": 0, "draws_npc": 0,
+                "wr_v40": 0.5, "diff_v40": 0.0, "brick_t3_v40": 0.0, "n_v40": 0,
+                "per_opp": {},
+            }
+            for _ in range(num_groups)
+        ]
+    n_chunks = min(len(tasks), max(workers * 3, num_groups))
+    chunks: List[List[Tuple[int, str, Tuple[int, ...], str, int, str, Tuple[int, ...], int, int, int]]] = [
+        [] for _ in range(n_chunks)
+    ]
+    for i, item in enumerate(tasks):
+        chunks[i % n_chunks].append(item)
+
+    npc_w = [0] * num_groups
+    npc_l = [0] * num_groups
+    npc_d = [0] * num_groups
+    npc_diff = [0] * num_groups
+    npc_br = [0] * num_groups
+    npc_op = [0] * num_groups
+    npc_enp = [0] * num_groups
+    mas_w = [0] * num_groups
+    mas_d = [0] * num_groups
+    mas_n = [0] * num_groups
+    mas_diff = [0] * num_groups
+    mas_br = [0] * num_groups
+    per_opp_raw: List[Dict[str, List[int]]] = [{} for _ in range(num_groups)]
+
+    for batch_out in pool.map(_w5_eval_batch, [c for c in chunks if c]):
+        for g_idx, opp_tag, w, l, d, ds, br, op, enp, is_npc in batch_out:
+            n_cur = w + l + d
+            slot = per_opp_raw[g_idx].get(opp_tag)
+            if slot is None:
+                per_opp_raw[g_idx][opp_tag] = [w, l, d, n_cur, ds, br, op, enp]
+            else:
+                slot[0] += w
+                slot[1] += l
+                slot[2] += d
+                slot[3] += n_cur
+                slot[4] += ds
+                slot[5] += br
+                slot[6] += op
+                slot[7] += enp
+            if is_npc:
+                npc_w[g_idx] += w
+                npc_l[g_idx] += l
+                npc_d[g_idx] += d
+                npc_diff[g_idx] += ds
+                npc_br[g_idx] += br
+                npc_op[g_idx] += op
+                npc_enp[g_idx] += enp
+            else:
+                mas_w[g_idx] += w
+                mas_d[g_idx] += d
+                mas_n[g_idx] += n_cur
+                mas_diff[g_idx] += ds
+                mas_br[g_idx] += br
+
+    out: List[Dict[str, Any]] = []
+    for g in range(num_groups):
+        n_npc = npc_w[g] + npc_l[g] + npc_d[g]
+        n_mas = mas_n[g]
+        per_opp: Dict[str, Dict[str, float]] = {}
+        for tag, arr in per_opp_raw[g].items():
+            ow, ol, od, on, ods, obr, oop, oenp = arr
+            den = max(1, on)
+            per_opp[tag] = {
+                "w": ow,
+                "l": ol,
+                "d": od,
+                "n": on,
+                "wr": (ow + 0.5 * od) / den,
+                "diff": ods / float(den),
+                "brick_t3": obr / float(den),
+                "our_pass": oop / float(den),
+                "opp_pass": oenp / float(den),
+            }
+        out.append(
+            {
+                "wr_npc": ((npc_w[g] + 0.5 * npc_d[g]) / max(1, n_npc)) if n_npc > 0 else 0.5,
+                "diff_npc": (npc_diff[g] / float(max(1, n_npc))) if n_npc > 0 else 0.0,
+                "brick_t3_npc": (npc_br[g] / float(max(1, n_npc))) if n_npc > 0 else 0.0,
+                "our_pass_npc": (npc_op[g] / float(max(1, n_npc))) if n_npc > 0 else 0.0,
+                "opp_pass_npc": (npc_enp[g] / float(max(1, n_npc))) if n_npc > 0 else 0.0,
+                "n_npc": n_npc,
+                "wins_npc": npc_w[g],
+                "losses_npc": npc_l[g],
+                "draws_npc": npc_d[g],
+                "wr_v40": ((mas_w[g] + 0.5 * mas_d[g]) / max(1, n_mas)) if n_mas > 0 else 0.5,
+                "diff_v40": (mas_diff[g] / float(max(1, n_mas))) if n_mas > 0 else 0.0,
+                "brick_t3_v40": (mas_br[g] / float(max(1, n_mas))) if n_mas > 0 else 0.0,
+                "n_v40": n_mas,
+                "per_opp": per_opp,
+            }
+        )
+    return out
+
+
+def _w5_fitness(st: Dict[str, Any]) -> float:
+    return (
+        0.55 * float(st["wr_npc"])
+        + 0.35 * float(st["wr_v40"])
+        + 0.10 * (1.0 - float(st["brick_t3_npc"]))
+        + 0.004 * max(-35.0, min(35.0, float(st["diff_npc"])))
+        + 0.002 * max(-35.0, min(35.0, float(st["diff_v40"])))
+    )
+
+
+def _wilson_ci(wins: float, n: int, z: float = 1.959963984540054) -> Tuple[float, float]:
+    if n <= 0:
+        return 0.0, 1.0
+    p = max(0.0, min(1.0, wins / float(n)))
+    denom = 1.0 + (z * z) / n
+    center = (p + (z * z) / (2.0 * n)) / denom
+    half = (z * math.sqrt((p * (1.0 - p) + (z * z) / (4.0 * n)) / n)) / denom
+    return max(0.0, center - half), min(1.0, center + half)
+
+
+def _lookup_npc_by_preset(
+    db: Dict[str, Any], map_code: str, preset_key: str
+) -> Tuple[int, Dict[str, Any]]:
+    """Locate NPC 0-based db['npcs'] index & dict by lv3_preset key (never n['order'])."""
+    for i, n in enumerate(db["npcs"]):
+        if n["lv3_map"] == map_code and n["lv3_deck"] == preset_key:
+            return i, n
+    for i, n in enumerate(db["npcs"]):
+        if n["lv3_deck"] == preset_key:
+            return i, n
+    raise KeyError(f"NPC preset '{preset_key}' not found in official DB")
+
+
+def _build_weak5_opp_mix(
+    db: Dict[str, Any], map_code: str, live_deck_ids: Tuple[int, ...]
+) -> Tuple[List[Tuple[str, int, str, Tuple[int, ...], int]], List[Tuple[str, int, str, Tuple[int, ...], int]]]:
+    """Return weighted (npc_slots, master_slots) matching real Lv.3 distribution."""
+    presets = db["preset_decks"]
+
+    def _npc_slot(preset_key: str) -> Tuple[str, int, str, Tuple[int, ...], int]:
+        idx, npc = _lookup_npc_by_preset(db, map_code, preset_key)
+        tag = str(npc.get("name_zh") or npc.get("name_en") or preset_key)
+        return (tag, idx, str(npc["lv3_ai_type"]), tuple(presets[preset_key]), 1)
+
+    def _mas_slot(tag: str, deck_ids: Tuple[int, ...]) -> Tuple[str, int, str, Tuple[int, ...], int]:
+        return (tag, -1, "v40", deck_ids, 0)
+
+    if map_code == "WDiamond":
+        s_judd = _npc_slot("MiniGame_JudgeJr")
+        s_shelly = _npc_slot("MiniGame_WeaponShop_Fsodr")
+        npc_slots = [s_judd] * 4 + [s_shelly] * 3
+        master_slots = [
+            _mas_slot("Master:" + s_judd[0], s_judd[3]),
+            _mas_slot("Master:" + s_shelly[0], s_shelly[3]),
+            _mas_slot("Master:Live", live_deck_ids),
+        ]
+    elif map_code == "Square":
+        s_jel = _npc_slot("MiniGame_GearShopClothes")
+        s_coco = _npc_slot("MiniGame_GearShopShoes")
+        s_cal = _npc_slot("MiniGame_Aori")
+        npc_slots = [s_jel] * 3 + [s_coco] * 3 + [s_cal]
+        master_slots = [
+            _mas_slot("Master:" + s_jel[0], s_jel[3]),
+            _mas_slot("Master:" + s_coco[0], s_coco[3]),
+            _mas_slot("Master:Live", live_deck_ids),
+        ]
+    elif map_code == "Cross":
+        s_judd = _npc_slot("MiniGame_Judge")
+        s_cut = _npc_slot("MiniGame_Atarime")
+        s_sh = _npc_slot("MiniGame_WeaponShop")
+        npc_slots = [s_judd] * 4 + [s_cut] * 2 + [s_sh]
+        master_slots = [
+            _mas_slot("Master:" + s_judd[0], s_judd[3]),
+            _mas_slot("Master:" + s_cut[0], s_cut[3]),
+            _mas_slot("Master:Live", live_deck_ids),
+        ]
+    elif map_code == "IShape":
+        s_spy = _npc_slot("MiniGame_Vendor_Fsodr")
+        npc_slots = [s_spy] * 7
+        master_slots = [
+            _mas_slot("Master:" + s_spy[0], s_spy[3]),
+            _mas_slot("Master:" + s_spy[0], s_spy[3]),
+            _mas_slot("Master:Live", live_deck_ids),
+        ]
+    elif map_code == "SmallSquare":
+        s_mar = _npc_slot("MiniGame_Mother")
+        s_fred = _npc_slot("MiniGame_GearShopShoes_Fsodr")
+        npc_slots = [s_mar] * 4 + [s_fred] * 3
+        master_slots = [
+            _mas_slot("Master:" + s_mar[0], s_mar[3]),
+            _mas_slot("Master:" + s_fred[0], s_fred[3]),
+            _mas_slot("Master:Live", live_deck_ids),
+        ]
+    else:
+        stage_npcs = [n for n in db["npcs"] if n["lv3_map"] == map_code]
+        npc_slots = [_npc_slot(n["lv3_deck"]) for n in stage_npcs] or [_npc_slot("MiniGame_Judge")]
+        master_slots = [_mas_slot("Master:" + s[0], s[3]) for s in npc_slots] + [_mas_slot("Master:Live", live_deck_ids)]
+    return npc_slots, master_slots
+
+
+def _build_weak5_tasks(
+    map_code: str,
+    decks: Sequence[Tuple[int, ...]],
+    npc_slots: List[Tuple[str, int, str, Tuple[int, ...], int]],
+    master_slots: List[Tuple[str, int, str, Tuple[int, ...], int]],
+    num_pairs: int,
+    base_seed: int,
+    *,
+    budget: int = 0,
+    npc_only: bool = False,
+) -> List[Tuple[int, str, Tuple[int, ...], str, int, str, Tuple[int, ...], int, int, int]]:
+    tasks: List[Tuple[int, str, Tuple[int, ...], str, int, str, Tuple[int, ...], int, int, int]] = []
+    if npc_only:
+        n_npc, n_mas = num_pairs, 0
+    else:
+        n_npc = int(round(num_pairs * 0.70))
+        n_mas = max(0, num_pairs - n_npc)
+    for g_idx, deck_ids in enumerate(decks):
+        for p in range(n_npc):
+            tag, npc_idx, style, opp_ids, _ = npc_slots[p % len(npc_slots)]
+            tasks.append((g_idx, map_code, deck_ids, tag, npc_idx, style, opp_ids, base_seed + p * 37, 1, budget))
+        for p in range(n_mas):
+            tag, npc_idx, style, opp_ids, _ = master_slots[p % len(master_slots)]
+            tasks.append((g_idx, map_code, deck_ids, tag, npc_idx, style, opp_ids, base_seed + 50000 + p * 37, 0, budget))
+    return tasks
+
+
+def _build_weak5_seeds(
+    db: Dict[str, Any],
+    stage: Dict[str, Any],
+    live_deck: Tuple[int, ...],
+    live_by_slot: Dict[int, Tuple[int, ...]],
+    allowed_ids: Optional[set[int]],
+    max_fresh: int,
+    max_no_sp: int,
+) -> List[Tuple[int, ...]]:
+    """Build up to 26 diverse anti-brick + curve + live + preset seeds for weak-5 search."""
+    cards_by_id = build_card_lookup(db)
+    pool_cards = [
+        c for c in db["cards"]
+        if (allowed_ids is None or int(c["number"]) in allowed_ids)
+        and (max_fresh != 0 or c["rarity"] != "Fresh")
+    ]
+    ranked_cards = sorted(pool_cards, key=lambda c: (-_card_stage_prior(c, stage), int(c["number"])))
+    compact = _is_compact_stage(stage)
+
+    raw: List[Tuple[int, ...]] = [live_deck]
+    # Anti-brick lighter variants of the live deck (drop 2, 3, 4 heaviest cards)
+    for drop_k in (2, 3, 4):
+        hi_cc = 9 if compact else 13
+        lo_lo, lo_hi = (4, 7) if compact else (6, 11)
+        raw.append(
+            _replace_deck_slots(
+                live_deck,
+                cards_by_id,
+                ranked_cards,
+                drop_filter=lambda c, h=hi_cc: int(c["cell_count"]) >= h,
+                drop_sort_key=lambda c: (-int(c["cell_count"]), float(c["sp_eff"]), int(c["number"])),
+                add_filter=lambda c, a=lo_lo, b=lo_hi: a <= int(c["cell_count"]) <= b,
+                count=drop_k,
+            )
+        )
+    # 1 slightly heavier variant replacing lowest sp_eff small cards
+    raw.append(
+        _replace_deck_slots(
+            live_deck,
+            cards_by_id,
+            ranked_cards,
+            drop_filter=lambda c: int(c["cell_count"]) <= (5 if compact else 6),
+            drop_sort_key=lambda c: (float(c["sp_eff"]), int(c["cell_count"]), int(c["number"])),
+            add_filter=lambda c: (7 <= int(c["cell_count"]) <= 9) if compact else (10 <= int(c["cell_count"]) <= 13),
+            count=2,
+        )
+    )
+
+    if compact:
+        if 7 in live_by_slot:
+            raw.append(live_by_slot[7])
+        raw.append(_normalize_deck(OLD_SMALLSQUARE_IDS))
+        curves = [(5, 6, 4, 0), (5, 7, 3, 0), (4, 7, 4, 0), (4, 8, 3, 0), (4, 6, 5, 0), (3, 8, 4, 0)]
+    else:
+        for sl in (2, 3, 4, 5, 6, 8):
+            if sl in live_by_slot:
+                raw.append(live_by_slot[sl])
+        curves = [(4, 5, 5, 1), (3, 5, 6, 1), (3, 4, 6, 2), (2, 5, 5, 3), (2, 4, 6, 3), (2, 4, 5, 4), (2, 3, 5, 5)]
+
+    presets = db["preset_decks"]
+    code = str(stage["code_name"])
+    for n in db["npcs"]:
+        if n["lv3_map"] == code:
+            raw.append(_normalize_deck(presets[n["lv3_deck"]]))
+    for cv in curves:
+        raw.append(_fill_greedy_deck(pool_cards, lambda c: _card_stage_prior(c, stage), cv, max_no_sp=max_no_sp, max_fresh=max_fresh))
+    raw.extend(_generate_seed_decks(db, stage, allowed_ids=allowed_ids, max_fresh=max_fresh, max_no_sp=max_no_sp))
+
+    seen: set[Tuple[int, ...]] = set()
+    seeds: List[Tuple[int, ...]] = []
+    for d in raw:
+        if not _is_deck_eligible(d, cards_by_id, allowed_ids, max_fresh, max_no_sp):
+            rep = _repair_deck_to_pool(d, cards_by_id, ranked_cards, allowed_ids, max_fresh, max_no_sp)
+            if rep is None:
+                continue
+            d = rep
+        if d not in seen:
+            seen.add(d)
+            seeds.append(d)
+        if len(seeds) >= 26:
+            break
+    return seeds
+
+
+def _diff_deck_vs_live(
+    cards_by_id: Dict[int, Dict[str, Any]],
+    deck_ids: Sequence[int],
+    live_ids: Sequence[int],
+) -> Dict[str, Any]:
+    d_set, l_set = set(int(x) for x in deck_ids), set(int(x) for x in live_ids)
+    added = sorted(d_set - l_set)
+    removed = sorted(l_set - d_set)
+    return {
+        "added": [
+            {"number": cid, "name_zh": str(cards_by_id[cid]["name_zh"]).replace("\n", " "), "cells": int(cards_by_id[cid]["cell_count"]), "craft_bits": int(cards_by_id[cid]["craft_bits"])}
+            for cid in added
+        ],
+        "removed": [
+            {"number": cid, "name_zh": str(cards_by_id[cid]["name_zh"]).replace("\n", " "), "cells": int(cards_by_id[cid]["cell_count"])}
+            for cid in removed
+        ],
+        "added_ids": added,
+        "removed_ids": removed,
+        "craft_bits_added": int(sum(int(cards_by_id[cid]["craft_bits"]) for cid in added)),
+    }
+
+
+def _optimize_weak5_single_map(
+    pool: ProcessPoolExecutor,
+    db: Dict[str, Any],
+    stage: Dict[str, Any],
+    map_idx: int,
+    live_slot: int,
+    live_deck: Tuple[int, ...],
+    live_by_slot: Dict[int, Tuple[int, ...]],
+    workers: int,
+    allowed_ids: Optional[set[int]],
+    max_fresh: int,
+    max_no_sp: int,
+    confirm_pairs: int,
+    confirm_budget: int,
+) -> Dict[str, Any]:
+    t0 = time.perf_counter()
+    code = str(stage["code_name"])
+    cards_by_id = build_card_lookup(db)
+    prior_order = [
+        int(c["number"])
+        for c in sorted(db["cards"], key=lambda x: (-_card_stage_prior(x, stage), int(x["number"])))
+        if (allowed_ids is None or int(c["number"]) in allowed_ids)
+        and (max_fresh != 0 or c["rarity"] != "Fresh")
+    ]
+    npc_slots, master_slots = _build_weak5_opp_mix(db, code, live_deck)
+    seeds = _build_weak5_seeds(db, stage, live_deck, live_by_slot, allowed_ids, max_fresh, max_no_sp)
+    seen: set[Tuple[int, ...]] = set(seeds)
+    rng = random.Random(80500 + map_idx * 173)
+
+    print(
+        f"\n=== [{code}] ({stage['name_zh']}) Live Slot #{live_slot} "
+        f"({sum(cards_by_id[c]['cell_count'] for c in live_deck)}c) | {len(seeds)} seeds ===",
+        flush=True,
+    )
+
+    # 1. Gen 0
+    g0_stats = _w5_eval_parallel(
+        pool,
+        _build_weak5_tasks(code, seeds, npc_slots, master_slots, 24, 8000000 + map_idx * 20000),
+        len(seeds),
+        workers,
+    )
+    pop = sorted([(seeds[i], _w5_fitness(g0_stats[i]), g0_stats[i]) for i in range(len(seeds))], key=lambda x: -x[1])
+    live_g0 = g0_stats[0]
+    print(
+        f"  Gen00 | Live WR_npc={live_g0['wr_npc']*100:5.1f}% brT3={live_g0['brick_t3_npc']*100:4.1f}% "
+        f"| Top WR_npc={pop[0][2]['wr_npc']*100:5.1f}% WR_v40={pop[0][2]['wr_v40']*100:5.1f}% "
+        f"brT3={pop[0][2]['brick_t3_npc']*100:4.1f}% diff={pop[0][2]['diff_npc']:+5.2f}",
+        flush=True,
+    )
+
+    # 2. Gen 1..12
+    for gen in range(1, 13):
+        elites = [p[0] for p in pop[:6]]
+        children: List[Tuple[int, ...]] = []
+        for _ in range(14):
+            ch = _mutate_or_crossover(
+                elites,
+                prior_order,
+                cards_by_id,
+                rng,
+                seen,
+                allowed_ids=allowed_ids,
+                max_fresh=max_fresh,
+                max_no_sp=max_no_sp,
+            )
+            if ch is not None:
+                children.append(ch)
+        if not children:
+            continue
+        is_reseed = gen in (6, 12)
+        eval_decks = elites + children if is_reseed else children
+        n_pairs = 20 if gen <= 8 else 28
+        g_seed = 8100000 + map_idx * 20000 + gen * 300
+        g_stats = _w5_eval_parallel(
+            pool,
+            _build_weak5_tasks(code, eval_decks, npc_slots, master_slots, n_pairs, g_seed),
+            len(eval_decks),
+            workers,
+        )
+        if is_reseed:
+            pop = sorted([(eval_decks[i], _w5_fitness(g_stats[i]), g_stats[i]) for i in range(len(eval_decks))], key=lambda x: -x[1])
+        else:
+            pop.extend((eval_decks[i], _w5_fitness(g_stats[i]), g_stats[i]) for i in range(len(eval_decks)))
+            pop.sort(key=lambda x: -x[1])
+            pop = pop[:12]
+
+    print(
+        f"  Gen12 | Top WR_npc={pop[0][2]['wr_npc']*100:5.1f}% WR_v40={pop[0][2]['wr_v40']*100:5.1f}% "
+        f"brT3={pop[0][2]['brick_t3_npc']*100:4.1f}% diff={pop[0][2]['diff_npc']:+5.2f} ({time.perf_counter()-t0:.1f}s)",
+        flush=True,
+    )
+
+    # 3. Coordinate-descent 1-swap polish on top 2 distinct elites (>= 3 cards apart)
+    polish_elites: List[Tuple[int, ...]] = [pop[0][0]]
+    for cand_d, _, _ in pop[1:]:
+        if len(set(cand_d) - set(polish_elites[0])) >= 3:
+            polish_elites.append(cand_d)
+            break
+
+    polished_cands: List[Tuple[int, ...]] = []
+    for e_idx, base_e in enumerate(polish_elites):
+        cur_d = base_e
+        for rnd in range(3):
+            props = _propose_polish_swaps(
+                cur_d,
+                prior_order,
+                cards_by_id,
+                allowed_ids=allowed_ids,
+                max_fresh=max_fresh,
+                max_no_sp=max_no_sp,
+            )
+            if not props:
+                break
+            c_list = [cur_d] + [p[2] for p in props]
+            p_seed = 8300000 + map_idx * 20000 + e_idx * 5000 + rnd * 500
+            p_stats = _w5_eval_parallel(
+                pool,
+                _build_weak5_tasks(code, c_list, npc_slots, master_slots, 28, p_seed),
+                len(c_list),
+                workers,
+            )
+            base_fit = _w5_fitness(p_stats[0])
+            imp = [
+                (props[i - 1][0], props[i - 1][1], _w5_fitness(p_stats[i]), p_stats[i])
+                for i in range(1, len(c_list))
+                if _w5_fitness(p_stats[i]) > base_fit + 0.002
+            ]
+            if not imp:
+                break
+            imp.sort(key=lambda x: -x[2])
+            s1 = list(cur_d)
+            s1[imp[0][0]] = imp[0][1]
+            cands_round: List[Tuple[int, ...]] = [cur_d, _normalize_deck(s1)]
+            if len(imp) >= 2:
+                c2 = _build_combo_deck(cur_d, imp, 2, cards_by_id, allowed_ids, max_fresh, max_no_sp)
+                if c2 is not None:
+                    cands_round.append(c2)
+                c3 = _build_combo_deck(cur_d, imp, 3, cards_by_id, allowed_ids, max_fresh, max_no_sp)
+                if c3 is not None:
+                    cands_round.append(c3)
+            cands_round = list(dict.fromkeys(cands_round))
+            if len(cands_round) == 1:
+                break
+            m_stats = _w5_eval_parallel(
+                pool,
+                _build_weak5_tasks(code, cands_round, npc_slots, master_slots, 40, p_seed + 250),
+                len(cands_round),
+                workers,
+            )
+            best_m = max(range(len(cands_round)), key=lambda idx: _w5_fitness(m_stats[idx]))
+            if best_m == 0:
+                break
+            cur_d = cands_round[best_m]
+        polished_cands.append(cur_d)
+
+    # 4. B=0 Finalist selection (80 disjoint CRN pairs = 160 games/deck)
+    pool_sel: List[Tuple[int, ...]] = [live_deck]
+    for d in polished_cands + [p[0] for p in pop[:6]]:
+        if d not in pool_sel:
+            pool_sel.append(d)
+        if len(pool_sel) >= 8:
+            break
+    sel_stats = _w5_eval_parallel(
+        pool,
+        _build_weak5_tasks(code, pool_sel, npc_slots, master_slots, 80, 8500000 + map_idx * 5000),
+        len(pool_sel),
+        workers,
+    )
+    print("  B=0 Finalist Pool (160g/deck):", flush=True)
+    ranked_nonlive = sorted(
+        [(pool_sel[i], _w5_fitness(sel_stats[i]), sel_stats[i]) for i in range(len(pool_sel))],
+        key=lambda x: (0 if x[0] == live_deck else 1, -x[1]),
+    )
+    for d, fit, st in ranked_nonlive:
+        tag = "LIVE" if d == live_deck else f"d={len(set(d)-set(live_deck)):2d}"
+        ds = _deck_stats(cards_by_id, d)
+        print(
+            f"    [{tag:4s}] {ds['total_cells']:3d}c fr={ds['fresh_count']} | "
+            f"WR_npc={st['wr_npc']*100:5.1f}% diff={st['diff_npc']:+5.2f} brT3={st['brick_t3_npc']*100:4.1f}% | "
+            f"WR_v40={st['wr_v40']*100:5.1f}% diff_v40={st['diff_v40']:+5.2f} | fit={fit:.4f}",
+            flush=True,
+        )
+
+    cands_only = sorted(
+        [(pool_sel[i], _w5_fitness(sel_stats[i]), sel_stats[i]) for i in range(1, len(pool_sel))],
+        key=lambda x: -x[1],
+    )
+    finalists: List[Tuple[Tuple[int, ...], str]] = []
+    if cands_only:
+        finalists.append((cands_only[0][0], "finalist_1"))
+        for d, _, _ in cands_only[1:]:
+            if len(set(d) - set(finalists[0][0])) >= 2:
+                finalists.append((d, "finalist_2"))
+                break
+        # Optional #3 specialist if a multi-NPC stage has a standout specialist for a weak NPC
+        npc_tags = list(dict.fromkeys(s[0] for s in npc_slots))
+        if len(npc_tags) >= 2 and len(cands_only) >= 2:
+            f1_po = cands_only[0][2]["per_opp"]
+            chosen_set = {d for d, _ in finalists}
+            best_spec: Optional[Tuple[float, str, Tuple[int, ...]]] = None
+            for npc_tag in npc_tags:
+                top_pool = cands_only[:5]
+                best_for_tag = max(
+                    top_pool,
+                    key=lambda x: (x[2]["per_opp"].get(npc_tag, {}).get("wr", 0.0), x[2]["per_opp"].get(npc_tag, {}).get("diff", 0.0)),
+                )
+                d_sp, _, st_sp = best_for_tag
+                if d_sp in chosen_set or len(set(d_sp) - set(finalists[0][0])) < 2:
+                    continue
+                po_sp = st_sp["per_opp"].get(npc_tag, {})
+                po_f1 = f1_po.get(npc_tag, {})
+                d_wr = float(po_sp.get("wr", 0.0)) - float(po_f1.get("wr", 0.0))
+                d_df = float(po_sp.get("diff", 0.0)) - float(po_f1.get("diff", 0.0))
+                if d_wr >= 0.02 or d_df >= 2.5:
+                    score_sp = d_wr * 100.0 + d_df * 0.5
+                    if best_spec is None or score_sp > best_spec[0]:
+                        best_spec = (score_sp, npc_tag, d_sp)
+            if best_spec is not None:
+                finalists.append((best_spec[2], f"npc_spec:{best_spec[1]}"))
+
+    # 5. B=0 direct head-to-head vs live_deck (400g) & master blind (400g)
+    fin_decks = [d for d, _ in finalists]
+    h2h_tasks: List[Tuple[int, str, Tuple[int, ...], str, int, str, Tuple[int, ...], int, int, int]] = []
+    mas_tasks: List[Tuple[int, str, Tuple[int, ...], str, int, str, Tuple[int, ...], int, int, int]] = []
+    for g_idx, fd in enumerate(fin_decks):
+        for p in range(200):
+            h2h_tasks.append((g_idx, code, fd, "LiveDeck", -1, "v40", live_deck, 8600000 + map_idx * 5000 + p * 37, 0, 0))
+            tag, npc_idx, style, opp_ids, _ = master_slots[p % len(master_slots)]
+            mas_tasks.append((g_idx, code, fd, tag, npc_idx, style, opp_ids, 8700000 + map_idx * 5000 + p * 37, 0, 0))
+    h2h_stats = _w5_eval_parallel(pool, h2h_tasks, len(fin_decks), workers)
+    mas_stats = _w5_eval_parallel(pool, mas_tasks, len(fin_decks), workers)
+
+    # 6. B=confirm_budget Rollout confirmation vs Calibrated Lv.3 NPCs (CRN across live + finalists)
+    conf_decks = [live_deck] + fin_decks
+    conf_roles = ["live"] + [role for _, role in finalists]
+    conf_tasks = _build_weak5_tasks(
+        code,
+        conf_decks,
+        npc_slots,
+        master_slots,
+        confirm_pairs,
+        8800000 + map_idx * 5000,
+        budget=confirm_budget,
+        npc_only=True,
+    )
+    conf_stats = _w5_eval_parallel(pool, conf_tasks, len(conf_decks), workers)
+    live_c = conf_stats[0]
+
+    print(f"  B={confirm_budget} Calibrated-NPC Confirmation ({confirm_pairs*2}g/deck):", flush=True)
+    summary_entries: List[Dict[str, Any]] = []
+    npc_tags_ordered = list(dict.fromkeys(s[0] for s in npc_slots))
+    for i, (deck_i, role_i) in enumerate(zip(conf_decks, conf_roles)):
+        st = conf_stats[i]
+        ci_lo, ci_hi = _wilson_ci(st["wins_npc"] + 0.5 * st["draws_npc"], st["n_npc"])
+        ds = _deck_stats(cards_by_id, deck_i)
+        d_live = _diff_deck_vs_live(cards_by_id, deck_i, live_deck)
+        d_wr = st["wr_npc"] - live_c["wr_npc"]
+        d_df = st["diff_npc"] - live_c["diff_npc"]
+        d_br = st["brick_t3_npc"] - live_c["brick_t3_npc"]
+        h2h = h2h_stats[i - 1] if i > 0 else None
+        mas = mas_stats[i - 1] if i > 0 else None
+        h2h_str = f" | h2h={h2h['wr_v40']*100:4.1f}%({h2h['diff_v40']:+4.1f})" if h2h else ""
+        mas_str = f" mas={mas['wr_v40']*100:4.1f}%" if mas else ""
+        delta_str = "" if i == 0 else f" | dWR={d_wr*100:+5.2f}% dDiff={d_df:+5.2f} dBr={d_br*100:+5.1f}%"
+        print(
+            f"    [{role_i:16s}] {ds['total_cells']:3d}c | WR={st['wr_npc']*100:5.2f}% [{ci_lo*100:5.2f}..{ci_hi*100:5.2f}] "
+            f"diff={st['diff_npc']:+5.2f} brT3={st['brick_t3_npc']*100:4.1f}% "
+            f"pass={st['our_pass_npc']:.2f}/{st['opp_pass_npc']:.2f}{delta_str}{h2h_str}{mas_str}",
+            flush=True,
+        )
+        per_npc_str = " | ".join(
+            f"{nt}:{st['per_opp'][nt]['wr']*100:5.1f}%(d={st['per_opp'][nt]['diff']:+4.1f},br={st['per_opp'][nt]['brick_t3']*100:4.1f}%)"
+            for nt in npc_tags_ordered
+            if nt in st["per_opp"]
+        )
+        print(f"      NPCs: {per_npc_str}", flush=True)
+        if i > 0 and d_live["added"]:
+            add_s = ", ".join(f"#{x['number']} {x['name_zh']}({x['cells']}c,{x['craft_bits']}b)" for x in d_live["added"])
+            rem_s = ", ".join(f"#{x['number']} {x['name_zh']}({x['cells']}c)" for x in d_live["removed"])
+            print(f"      +Add ({d_live['craft_bits_added']} bits): {add_s}", flush=True)
+            print(f"      -Rem: {rem_s}", flush=True)
+
+        summary_entries.append(
+            {
+                "role": role_i,
+                "card_ids": list(deck_i),
+                "stats": ds,
+                "cards": _enrich_deck_cards(cards_by_id, deck_i),
+                "diff_vs_live": d_live,
+                "confirm": {
+                    "budget": int(confirm_budget),
+                    "games": int(st["n_npc"]),
+                    "wins": int(st["wins_npc"]),
+                    "losses": int(st["losses_npc"]),
+                    "draws": int(st["draws_npc"]),
+                    "wr": round(float(st["wr_npc"]), 4),
+                    "ci_lo": round(ci_lo, 4),
+                    "ci_hi": round(ci_hi, 4),
+                    "avg_diff": round(float(st["diff_npc"]), 2),
+                    "brick_t3_rate": round(float(st["brick_t3_npc"]), 4),
+                    "our_pass_per_game": round(float(st["our_pass_npc"]), 3),
+                    "opp_pass_per_game": round(float(st["opp_pass_npc"]), 3),
+                    "delta_wr_vs_live": round(float(d_wr), 4),
+                    "delta_diff_vs_live": round(float(d_df), 2),
+                    "delta_brick_t3_vs_live": round(float(d_br), 4),
+                    "per_npc": st["per_opp"],
+                },
+                "b0_h2h_vs_live": (
+                    {"games": int(h2h["n_v40"]), "wr": round(float(h2h["wr_v40"]), 4), "diff": round(float(h2h["diff_v40"]), 2)}
+                    if h2h is not None else None
+                ),
+                "b0_master_blind": (
+                    {"games": int(mas["n_v40"]), "wr": round(float(mas["wr_v40"]), 4), "diff": round(float(mas["diff_v40"]), 2)}
+                    if mas is not None else None
+                ),
+            }
+        )
+
+    best_entry = max(
+        summary_entries[1:],
+        key=lambda e: (e["confirm"]["wr"], e["confirm"]["avg_diff"], -e["confirm"]["brick_t3_rate"]),
+    ) if len(summary_entries) > 1 else summary_entries[0]
+
+    res = {
+        "map_code": code,
+        "name_zh": str(stage["name_zh"]),
+        "name_en": str(stage["name_en"]),
+        "live_slot": int(live_slot),
+        "live": summary_entries[0],
+        "candidates": summary_entries[1:],
+        "recommended": best_entry,
+        "elapsed_s": round(time.perf_counter() - t0, 1),
+    }
+    _CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+    cp_file = _CHECKPOINT_DIR / f"weak5_v40_{code}.json"
+    cp_file.write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return res
+
+
+def run_optimize_weak5(args: argparse.Namespace) -> Dict[str, Any]:
+    t_all = time.perf_counter()
+    db_path = Path(args.db)
+    db = load_official_db(db_path)
+    cards_by_id = build_card_lookup(db)
+    stages_by_code = {str(s["code_name"]): s for s in db["stages"]}
+
+    deck_cfg = DeckMapConfig.load(DEFAULT_DECK_CONFIG_PATH)
+    live_by_slot: Dict[int, Tuple[int, ...]] = {}
+    for sl, cids in deck_cfg.deck_cards.items():
+        live_by_slot[int(sl)] = _normalize_deck(cids)
+
+    allow_fresh_ids: Optional[set[int]] = None
+    if args.allow_fresh is not None:
+        allow_fresh_ids = {int(x) for x in str(args.allow_fresh).split(",") if x.strip()}
+    exclude_ids: set[int] = {int(x) for x in str(args.exclude_cards).split(",") if x.strip()}
+    allowed_ids = _build_allowed_card_pool(
+        db,
+        allow_fresh_ids=allow_fresh_ids,
+        max_fresh=int(args.max_fresh),
+        exclude_ids=exclude_ids,
+    )
+
+    req_maps = [m.strip() for m in str(args.maps).split(",") if m.strip()]
+    for m in req_maps:
+        if m not in stages_by_code:
+            raise ValueError(f"Unknown stage code '{m}' in --maps")
+
+    cal_json = str(getattr(args, "calibrated_npc_json", "") or "")
+    workers = max(1, int(args.workers))
+    confirm_pairs = max(10, int(getattr(args, "confirm_pairs", 140)))
+    confirm_budget = max(0, int(getattr(args, "confirm_budget", 800)))
+
+    print(
+        f"=== Stage 2B Weak-5 Deck Optimization (V4.0 core | B={confirm_budget}, {confirm_pairs*2}g/deck confirm) ===\n"
+        f"maps={req_maps} | workers={workers} | max_fresh={args.max_fresh} | cal_npc={cal_json or ts.DEFAULT_CALIBRATED_NPC_PATH}",
+        flush=True,
+    )
+
+    per_map: Dict[str, Any] = {}
+    with ProcessPoolExecutor(
+        max_workers=workers,
+        initializer=_w5_worker_init,
+        initargs=(str(db_path), cal_json),
+    ) as pool:
+        for m_idx, code in enumerate(req_maps):
+            slot = int(deck_cfg.map_decks.get(code, deck_cfg.default_deck))
+            live_ids = live_by_slot.get(slot) or _normalize_deck(OPT_UNIV_IDS)
+            per_map[code] = _optimize_weak5_single_map(
+                pool,
+                db,
+                stages_by_code[code],
+                m_idx,
+                slot,
+                live_ids,
+                live_by_slot,
+                workers,
+                allowed_ids,
+                int(args.max_fresh),
+                MAX_NO_SP_CARDS_IN_DECK,
+                confirm_pairs,
+                confirm_budget,
+            )
+
+    out_path = Path(args.out)
+    if out_path.resolve() == _DEFAULT_OUT_PATH.resolve():
+        out_path = _CHECKPOINT_DIR / "weak5_v40_calibrated_report.json"
+    out_doc = {
+        "core_version": "V4.0",
+        "calibrated_npc_json": cal_json or str(ts.DEFAULT_CALIBRATED_NPC_PATH),
+        "confirm_budget": confirm_budget,
+        "confirm_pairs": confirm_pairs,
+        "elapsed_s": round(time.perf_counter() - t_all, 1),
+        "maps": per_map,
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(out_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"\nExported Weak-5 calibrated optimization report ({out_doc['elapsed_s']}s) -> {out_path}", flush=True)
+    return out_doc
+
+
 def _load_existing_specialists(db: Dict[str, Any], prefer_refined: bool = False) -> Dict[str, Any]:
     codes = [str(st["code_name"]) for st in db["stages"]]
     use_refined = prefer_refined and all((_CHECKPOINT_DIR / f"refined_{c}.json").exists() for c in codes)
@@ -1942,10 +2795,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="V3.2 Tableturf 15-Map & Universal Deck Optimizer")
     parser.add_argument(
         "--mode",
-        choices=("all", "optimize-maps", "optimize-universal", "refine-specialists", "refine-map", "validate"),
+        choices=("all", "optimize-maps", "optimize-universal", "refine-specialists", "refine-map", "validate", "optimize-weak5"),
         default="all",
     )
     parser.add_argument("--map", default=None, help="Target map code for --mode optimize-maps / refine-map (e.g. SmallSquare)")
+    parser.add_argument("--maps", default="WDiamond,Square,Cross,IShape,SmallSquare", help="Comma-separated target map codes for --mode optimize-weak5")
+    parser.add_argument("--calibrated-npc-json", default="", help="Optional calibrated NPC weights JSON path for --mode optimize-weak5")
+    parser.add_argument("--confirm-pairs", type=int, default=140, help="Paired B=confirm-budget blind games per deck (/2) for --mode optimize-weak5")
+    parser.add_argument("--confirm-budget", type=int, default=800, help="Rollout budget for blind confirmation in --mode optimize-weak5")
     parser.add_argument("--allow-fresh", default=None, help="Optional comma-separated Fresh card IDs allowed (e.g. '97,220,221,251' or '' for none)")
     parser.add_argument("--max-fresh", type=int, default=-1, help="Max Fresh cards per deck (-1=unconstrained, 0=0-Fresh)")
     parser.add_argument("--exclude-cards", default="", help="Optional comma-separated excluded card IDs (e.g. '111')")
@@ -1964,6 +2821,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_fresh=int(args.max_fresh),
         exclude_ids=exclude_ids,
     )
+
+    if args.mode == "optimize-weak5":
+        run_optimize_weak5(args)
+        return 0
 
     db = load_official_db(Path(args.db))
     opp_by_stage = _build_stage_opponents(db)

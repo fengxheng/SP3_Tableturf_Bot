@@ -25,6 +25,7 @@ from vision.deck_config import (
     DeckMapConfig,
     format_deck_label,
     parse_map_decks_spec,
+    parse_npc_decks_spec,
 )
 from vision.match_recorder import MatchAutoRecorder
 from vision.menu_detector import (
@@ -1542,3 +1543,79 @@ def test_winloss_report_legality_and_archive_parse(tmp_path: Path) -> None:
     assert wl.main(["--matches-dir", str(tmp_path), "--since", "20261201_0000", "--out-md", str(out_md)]) == 0
     text = out_md.read_text(encoding="utf-8")
     assert text.startswith("hand-written\n") and "stale" not in text and "## 7." in text
+
+
+def test_npc_decks_override_normalization_and_precedence(tmp_path: Path) -> None:
+    browser_dir = str(_ROOT / "platform" / "browser")
+    if browser_dir not in sys.path:
+        sys.path.insert(0, browser_dir)
+    from web_config import WebRuntimeConfig
+
+    cat = get_default_stage_catalog()
+
+    # 1. Empty npc_decks omitted cleanly on save
+    plain = DeckMapConfig(default_deck=2, map_decks={"Square": 8}, deck_names={2: "主卡组", 8: "正方图"})
+    plain_path = tmp_path / "plain.json"
+    plain.save(plain_path)
+    raw_plain = json.loads(plain_path.read_text(encoding="utf-8"))
+    assert "npc_decks" not in raw_plain
+
+    # 2. Aliases resolve canonically & persist via save/load
+    cfg_path = tmp_path / "with_npc.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "default_deck": 2,
+                "deck_names": {"2": "主卡组", "8": "正方图", "10": "对椰子蟹"},
+                "map_decks": {"Square": 8},
+                "npc_decks": {"Mr. Coco": 10, "阿母": 11, "Clone Jelly": {"slot": 12, "name": "模仿镜像"}},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    loaded = DeckMapConfig.load(cfg_path, catalog=cat)
+    assert loaded.npc_decks == {"椰子蟹先生": 10, "员工": 11, "模仿水母": 12}
+    assert loaded.get_deck_name(12) == "模仿镜像"
+
+    saved_path = tmp_path / "resaved.json"
+    loaded.save(saved_path)
+    resaved_raw = json.loads(saved_path.read_text(encoding="utf-8"))
+    assert resaved_raw["npc_decks"] == {"员工": 11, "模仿水母": 12, "椰子蟹先生": 10}
+
+    # 3. Precedence: npc_decks (slot > 0) > map_decks > default_deck
+    assert loaded.resolve_deck("Square", catalog=cat, npc_name="Mr. Coco") == (10, "对椰子蟹", "npc:椰子蟹先生")
+    assert loaded.resolve_deck("Square", catalog=cat, npc_name="花笠") == (8, "正方图", "map:Square")
+    assert loaded.resolve_deck("CenterHole", catalog=cat, npc_name="水母") == (2, "主卡组", "default")
+
+    cleared = loaded.merged_with(npc_decks_override={"椰子蟹先生": 0}, catalog=cat)
+    assert cleared.resolve_deck("Square", catalog=cat, npc_name="Mr. Coco") == (8, "正方图", "map:Square")
+
+    # 4. parse_npc_decks_spec & resolve_deck_config CLI override
+    spec = parse_npc_decks_spec("Mr. Coco=10;阿母:11,Clone Jelly=12", catalog=cat)
+    assert spec == {"椰子蟹先生": 10, "员工": 11, "模仿水母": 12}
+    ns = argparse.Namespace(deck_config=str(plain_path), deck=0, map_decks="", npc_decks="Mr. Coco=10")
+    resolved_cli = resolve_deck_config(ns, catalog=cat)
+    assert resolved_cli.resolve_deck("Square", catalog=cat, npc_name="椰子蟹先生") == (10, "", "npc:椰子蟹先生")
+    assert resolved_cli.resolve_deck("Square", catalog=cat, npc_name="花笠") == (8, "正方图", "map:Square")
+
+    # 5. SessionConfig.resolve_deck_for_map
+    scfg = SessionConfig(
+        deck_slot=2,
+        map_decks={"Square": 8},
+        npc_decks={"椰子蟹先生": 10},
+        deck_names={8: "正方图", 10: "对椰子蟹"},
+    )
+    assert scfg.resolve_deck_for_map("Square", catalog=cat, npc_name="Mr. Coco") == (10, "对椰子蟹", "npc:椰子蟹先生")
+    assert scfg.resolve_deck_for_map("Square", catalog=cat, npc_name="花笠") == (8, "正方图", "map:Square")
+
+    # 6. WebRuntimeConfig round-trip & patch
+    wcfg = WebRuntimeConfig.from_dict({"deck": 2, "map_decks": {"Square": 8}}, catalog=cat)
+    assert "npc_decks" not in wcfg.to_dict()
+    wcfg_patched = wcfg.with_patch({"npc_decks": {"Mr. Coco": 10, "花笠": 0}}, catalog=cat)
+    assert wcfg_patched.npc_decks == {"椰子蟹先生": 10}
+    assert wcfg_patched.to_dict()["npc_decks"] == {"椰子蟹先生": 10}
+    assert wcfg_patched.to_deck_map_config().resolve_deck("Square", catalog=cat, npc_name="Mr. Coco") == (10, "", "npc:椰子蟹先生")
+    wsess = wcfg_patched.validate_and_build_session_config(stage_catalog=cat)
+    assert wsess.npc_decks == {"椰子蟹先生": 10}
+    assert wsess.resolve_deck_for_map("Square", catalog=cat, npc_name="Mr. Coco")[0] == 10

@@ -11,6 +11,7 @@ from vision.deck_config import (
     DEFAULT_DECK_CONFIG_PATH,
     DeckMapConfig,
     _normalize_map_key,
+    _normalize_npc_key,
     _validate_slot,
     normalize_deck_cards_map,
 )
@@ -110,6 +111,7 @@ class WebRuntimeConfig:
     # Hot-Modifiable Deck
     deck: int = 0
     map_decks: Dict[str, int] = field(default_factory=dict)
+    npc_decks: Dict[str, int] = field(default_factory=dict)
     deck_names: Dict[int, str] = field(default_factory=dict)
     deck_cards: Dict[int, List[int]] = field(default_factory=dict)
 
@@ -194,6 +196,16 @@ class WebRuntimeConfig:
                 norm_map_decks[_normalize_map_key(key_str, cat)] = slot
         self.map_decks = norm_map_decks
 
+        norm_npc_decks: Dict[str, int] = {}
+        for k, v in (self.npc_decks or {}).items():
+            key_str = str(k).strip()
+            if not key_str or key_str.startswith("_"):
+                continue
+            slot = _validate_slot(v, context=f"NPC '{key_str}' 卡组槽位")
+            if slot > 0:
+                norm_npc_decks[_normalize_npc_key(key_str, cat)] = slot
+        self.npc_decks = norm_npc_decks
+
         norm_names: Dict[int, str] = {}
         for k, v in (self.deck_names or {}).items():
             if str(k).startswith("_"):
@@ -247,6 +259,7 @@ class WebRuntimeConfig:
             "count_mode": self.count_mode,
             "deck": int(self.deck),
             "map_decks": {k: int(self.map_decks[k]) for k in sorted(self.map_decks)},
+            **({"npc_decks": {k: int(self.npc_decks[k]) for k in sorted(self.npc_decks)}} if self.npc_decks else {}),
             "deck_names": {str(k): self.deck_names[k] for k in sorted(self.deck_names)},
             **({"deck_cards": {str(k): list(self.deck_cards[k]) for k in sorted(self.deck_cards)}} if self.deck_cards else {}),
             "hold_ms": int(self.hold_ms),
@@ -268,8 +281,9 @@ class WebRuntimeConfig:
         for key in data:
             if key in raw and raw[key] is not None:
                 data[key] = raw[key]
-        if "deck_cards" in raw and raw["deck_cards"] is not None:
-            data["deck_cards"] = raw["deck_cards"]
+        for opt_k in ("deck_cards", "npc_decks"):
+            if opt_k in raw and raw[opt_k] is not None:
+                data[opt_k] = raw[opt_k]
         cfg = cls(
             source=data["source"],
             hid_port=data["hid_port"],
@@ -298,6 +312,7 @@ class WebRuntimeConfig:
             count_mode=data["count_mode"],
             deck=data["deck"],
             map_decks=data["map_decks"],
+            npc_decks=data.get("npc_decks", {}) or {},
             deck_names=data["deck_names"],
             deck_cards=data.get("deck_cards", {}) or {},
             hold_ms=data["hold_ms"],
@@ -317,7 +332,7 @@ class WebRuntimeConfig:
             raise ValueError("更新内容必须是 JSON 对象")
         merged = self.to_dict()
         for key, val in patch.items():
-            if (key in merged or key == "deck_cards") and val is not None:
+            if (key in merged or key in ("deck_cards", "npc_decks")) and val is not None:
                 merged[key] = val
         return WebRuntimeConfig.from_dict(merged, catalog=catalog)
 
@@ -341,6 +356,7 @@ class WebRuntimeConfig:
                 deck_cfg = DeckMapConfig.load(decks_file, catalog=cat)
                 cfg.deck = deck_cfg.default_deck
                 cfg.map_decks = dict(deck_cfg.map_decks)
+                cfg.npc_decks = dict(deck_cfg.npc_decks)
                 cfg.deck_names = dict(deck_cfg.deck_names)
                 cfg.deck_cards = {k: list(v) for k, v in deck_cfg.deck_cards.items()}
             except Exception:
@@ -361,6 +377,7 @@ class WebRuntimeConfig:
         return DeckMapConfig(
             default_deck=self.deck,
             map_decks=dict(self.map_decks),
+            npc_decks=dict(self.npc_decks),
             deck_names=dict(self.deck_names),
             deck_cards={k: list(v) for k, v in self.deck_cards.items()},
         )
@@ -421,6 +438,7 @@ class WebRuntimeConfig:
             loop_npcs=bool(self.loop_npcs),
             deck_slot=int(self.deck),
             map_decks=dict(self.map_decks),
+            npc_decks=dict(self.npc_decks),
             deck_names=dict(self.deck_names),
             btn_hold_ms=int(self.hold_ms),
             btn_release_ms=int(self.release_ms),
