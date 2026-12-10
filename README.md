@@ -1,5 +1,7 @@
 # SP3 Tableturf Bot
 
+**简体中文** | [繁體中文](README.zh-TW.md) | [English](README.en.md) | [日本語](README.ja.md)
+
 《斯普拉遁 3》（Splatoon 3）占地斗士视觉辅助与全自动对战工具。
 
 本项目提供两种直接上手的使用形态：
