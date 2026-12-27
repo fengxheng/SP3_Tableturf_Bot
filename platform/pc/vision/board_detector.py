@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
+import cv2
 import numpy as np
 
 from protocol import BOARD_MAX_SIZE, BoardCell, GamePhase
@@ -13,6 +14,7 @@ from vision.color_utils import (
     classify_lab_nearest,
     sample_points_mean_and_std_bgr,
     sample_points_mean_bgr,
+    sample_points_stripe_score_bgr,
 )
 from vision.config import BoardConfig, MapConfig
 
@@ -37,6 +39,7 @@ class BoardDetectionResult:
     raw_std: Optional[np.ndarray] = None  # (27, 27) float32 preview-patch BGR texture std-dev norm
     clean_board_std: Optional[np.ndarray] = None  # (27, 27) float32 latched normal clean board std
     clean_special_board_std: Optional[np.ndarray] = None  # (27, 27) float32 latched dimmed Special clean board std
+    raw_stripe: Optional[np.ndarray] = None  # (27, 27) float32 45-deg '/' preview stripe score (TURN_BOARD)
 
 
 class BoardDetector:
@@ -55,6 +58,14 @@ class BoardDetector:
         cc, rr = np.meshgrid(cols, rows, indexing="xy")
         self.grid_xs: np.ndarray = ox + cc * sx  # (27, 27)
         self.grid_ys: np.ndarray = oy + rr * sy  # (27, 27)
+        # 4-cell dilated ROI around playable tiles for fast TURN_BOARD stripe sampling
+        playable = ~self.wall_mask
+        if np.any(playable):
+            self._stripe_roi_mask: np.ndarray = (
+                cv2.dilate(playable.astype(np.uint8), np.ones((9, 9), dtype=np.uint8)) != 0
+            )
+        else:
+            self._stripe_roi_mask = playable.copy()
 
         # Cross-turn persistent special memory: 0 = none, 3 = MY_SPECIAL, 5 = ENEMY_SPECIAL
         self.persistent_special: np.ndarray = np.zeros(
@@ -106,9 +117,14 @@ class BoardDetector:
         self._flame_wall_counts: np.ndarray = np.zeros(
             (BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=np.uint8
         )
-        # Short TTL remembering cells recently seen as special (even before latching), so a
-        # synchronized flame dip on (r+1, c) cannot briefly drop below_sp[r, c] to False.
-        self._recent_sp_ttl: np.ndarray = np.zeros(
+        # Short TTLs remembering cells recently seen as MY_SPECIAL / ENEMY_SPECIAL (even before
+        # latching), so a synchronized flame dip on (r+1, c) cannot briefly lower the latch
+        # threshold of (r, c), while allowing cross-team specials (e.g. MY_SPECIAL above
+        # ENEMY_SPECIAL) to latch & self-heal without same-team flame interference.
+        self._recent_my_sp_ttl: np.ndarray = np.zeros(
+            (BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=np.uint8
+        )
+        self._recent_en_sp_ttl: np.ndarray = np.zeros(
             (BOARD_MAX_SIZE, BOARD_MAX_SIZE), dtype=np.uint8
         )
         self._last_strong_my_sp: np.ndarray = np.zeros(
@@ -139,7 +155,8 @@ class BoardDetector:
         self._new_en_latched_this_turn = 0
         self._obs_board.fill(int(BoardCell.EMPTY))
         self._flame_wall_counts.fill(0)
-        self._recent_sp_ttl.fill(0)
+        self._recent_my_sp_ttl.fill(0)
+        self._recent_en_sp_ttl.fill(0)
         self._last_strong_my_sp.fill(False)
         self._last_strong_en_sp.fill(False)
         self._my_sp_heal_counts.fill(0)
@@ -257,6 +274,22 @@ class BoardDetector:
         )
         return bgr_to_lab(means_bgr), stds
 
+    def sample_preview_stripe(self, frame_bgr: np.ndarray) -> Optional[np.ndarray]:
+        """Vectorized 45-degree '/' BGR stripe score per cell for flame-immune TURN_BOARD tracking."""
+        min_step = float(min(self.cfg.cell_step_xy))
+        if min_step < 20.0:
+            return None
+        step_px = max(2, int(round(min_step * 0.10)))
+        radius = max(4, int(round(min_step * 0.28)))
+        return sample_points_stripe_score_bgr(
+            frame_bgr,
+            self.grid_xs,
+            self.grid_ys,
+            active_mask=self._stripe_roi_mask,
+            step_px=step_px,
+            radius=radius,
+        )
+
     def classify_raw(
         self,
         board_lab: np.ndarray,
@@ -280,18 +313,26 @@ class BoardDetector:
             sx, sy = self.cfg.cell_step_xy
             w = self.cfg.lab_weights
 
-            def _cls_probe(fx: float, fy: float) -> np.ndarray:
+            def _cls_probe_with_lab(fx: float, fy: float) -> Tuple[np.ndarray, np.ndarray]:
                 lab = bgr_to_lab(
                     sample_points_mean_bgr(
                         frame_bgr, self.grid_xs + fx * sx, self.grid_ys + fy * sy, radius=1
                     )
                 )
                 c, _ = classify_lab_nearest(lab, self.palette_lab, weights=w)
+                return c, lab
+
+            def _cls_probe(fx: float, fy: float) -> np.ndarray:
+                c, _ = _cls_probe_with_lab(fx, fy)
                 return c
 
             cls_ids = _cls_probe(0.0, -0.35)
             cls_ids[self.wall_mask] = int(BoardCell.WALL)
 
+            c_tl, lab_tl = _cls_probe_with_lab(-0.35, -0.35)
+            c_tr, lab_tr = _cls_probe_with_lab(0.35, -0.35)
+            c_ul = _cls_probe(-0.35, -0.15)
+            c_ur = _cls_probe(0.35, -0.15)
             c_ml = _cls_probe(-0.35, 0.05)
             c_mr = _cls_probe(0.35, 0.05)
             c_ll = _cls_probe(-0.35, 0.25)
@@ -307,6 +348,17 @@ class BoardDetector:
             flame_tongue = (~self.wall_mask) & t_is_sp & non_sp_rims
             cls_ids[flame_tongue] = c_ml[flame_tongue]
 
+            # Similarly, if a white-peak flame tip hits T(0, -0.35) of a blue/yellow normal tile
+            # (reading WALL), ML & MR and at least one top corner preserve the true normal class.
+            white_tip_normal = (
+                (~self.wall_mask)
+                & (cls_ids == int(BoardCell.WALL))
+                & (c_ml == c_mr)
+                & np.isin(c_ml, (int(BoardCell.MY_NORMAL), int(BoardCell.ENEMY_NORMAL)))
+                & ((c_tl == c_ml) | (c_tr == c_ml))
+            )
+            cls_ids[white_tip_normal] = c_ml[white_tip_normal]
+
             # Similarly, if a yellow flame tip hits T(0, -0.35) of a silver collision WALL,
             # ML & MR and top corners TL & TR all preserve WALL (whereas a real MY_NORMAL tile
             # has yellow top corners even when a cyan flame hits its side rims).
@@ -315,15 +367,10 @@ class BoardDetector:
                 & (cls_ids == int(BoardCell.MY_NORMAL))
                 & (c_ml == int(BoardCell.WALL))
                 & (c_mr == int(BoardCell.WALL))
+                & (c_tl == int(BoardCell.WALL))
+                & (c_tr == int(BoardCell.WALL))
             )
-            if np.any(wall_yellow_tip):
-                c_tl = _cls_probe(-0.35, -0.35)
-                c_tr = _cls_probe(0.35, -0.35)
-                cls_ids[
-                    wall_yellow_tip
-                    & (c_tl == int(BoardCell.WALL))
-                    & (c_tr == int(BoardCell.WALL))
-                ] = int(BoardCell.WALL)
+            cls_ids[wall_yellow_tip] = int(BoardCell.WALL)
 
             ms_votes = (
                 (c_ml == int(BoardCell.MY_SPECIAL)).astype(np.uint8)
@@ -331,31 +378,80 @@ class BoardDetector:
                 + (c_ll == int(BoardCell.MY_SPECIAL)).astype(np.uint8)
                 + (c_lr == int(BoardCell.MY_SPECIAL)).astype(np.uint8)
             )
-            # Flaming MY_SPECIAL: top edge is occluded by yellow flame (MY_NORMAL),
-            # while >= 3 of the 4 side/lower bevel rims preserve orange MY_SPECIAL.
-            cls_ids[(cls_ids == int(BoardCell.MY_NORMAL)) & (ms_votes >= 3)] = int(
-                BoardCell.MY_SPECIAL
+            # Flaming MY_SPECIAL: top edge is occluded by yellow flame (MY_NORMAL) or a stray
+            # white/cyan spark (WALL / ENEMY_SPECIAL with non-cyan top corners), while >= 3 of
+            # the 4 side/lower bevel rims preserve orange MY_SPECIAL.
+            not_cyan_top = ~((c_tl == int(BoardCell.ENEMY_SPECIAL)) & (c_tr == int(BoardCell.ENEMY_SPECIAL)))
+            cls_ids[
+                (~self.wall_mask)
+                & (
+                    (cls_ids == int(BoardCell.MY_NORMAL))
+                    | (cls_ids == int(BoardCell.WALL))
+                    | ((cls_ids == int(BoardCell.ENEMY_SPECIAL)) & not_cyan_top)
+                )
+                & (ms_votes >= 3)
+            ] = int(BoardCell.MY_SPECIAL)
+
+            # Flaming MY_SPECIAL occluded on lower/side rims by an adjacent/below ENEMY_SPECIAL
+            # cyan flame or stacked MY_SPECIAL yellow flame (common on dense high-SP boards like
+            # Box Seats / SmallSquare, e.g. snap_20261227_175243 (10,12) above ENEMY_SPECIAL (11,12)):
+            # Both top corners carry the golden-orange MY_SPECIAL flame tint (a >= 119 vs <= 116
+            # on lime-yellow MY_NORMAL) AND either both upper bevels UL/UR are orange with >= 1
+            # mid/lower orange rim, OR >= 2 lower/mid rims are cyan/white-occluded while a full
+            # upper+mid side bevel (UL&ML or UR&MR) preserves orange MY_SPECIAL.
+            elig_occ_my = (~self.wall_mask) & np.isin(
+                cls_ids,
+                (int(BoardCell.WALL), int(BoardCell.MY_NORMAL), int(BoardCell.ENEMY_SPECIAL)),
             )
+            warm_top = (
+                (np.minimum(lab_tl[:, :, 1], lab_tr[:, :, 1]) >= 119.0)
+                & (np.minimum(lab_tl[:, :, 2], lab_tr[:, :, 2]) >= 170.0)
+                & (np.minimum(lab_tl[:, :, 0], lab_tr[:, :, 0]) >= 190.0)
+            )
+            cw_votes = (
+                np.isin(c_ml, (int(BoardCell.WALL), int(BoardCell.ENEMY_SPECIAL))).astype(np.uint8)
+                + np.isin(c_mr, (int(BoardCell.WALL), int(BoardCell.ENEMY_SPECIAL))).astype(np.uint8)
+                + np.isin(c_ll, (int(BoardCell.WALL), int(BoardCell.ENEMY_SPECIAL))).astype(np.uint8)
+                + np.isin(c_lr, (int(BoardCell.WALL), int(BoardCell.ENEMY_SPECIAL))).astype(np.uint8)
+            )
+            occ_both_upper = (
+                elig_occ_my
+                & warm_top
+                & (c_ul == int(BoardCell.MY_SPECIAL))
+                & (c_ur == int(BoardCell.MY_SPECIAL))
+                & (ms_votes >= 1)
+            )
+            occ_cyan_side = (
+                elig_occ_my
+                & warm_top
+                & (cw_votes >= 2)
+                & (
+                    ((c_ul == int(BoardCell.MY_SPECIAL)) & (c_ml == int(BoardCell.MY_SPECIAL)))
+                    | ((c_ur == int(BoardCell.MY_SPECIAL)) & (c_mr == int(BoardCell.MY_SPECIAL)))
+                )
+            )
+            occ_my_sp = occ_both_upper | occ_cyan_side
+            cls_ids[occ_my_sp] = int(BoardCell.MY_SPECIAL)
 
             # Flaming ENEMY_SPECIAL white-peak recovery on non-static-wall tiles:
             # A flaming ENEMY_SPECIAL's top edge is bright cyan (ENEMY_SPECIAL) or, at peak
-            # white flame, flashes white (WALL / MY_NORMAL) -- never dark blue (ENEMY_NORMAL).
-            # Excluding ENEMY_NORMAL prevents a blue tile sitting above a flaming ENEMY_SPECIAL
-            # from being misclassified when cyan flames lick its ML/MR rims.
+            # white flame, flashes white (WALL / MY_NORMAL) -- never dark blue (ENEMY_NORMAL)
+            # and never a MY_NORMAL tile whose top corners TL & TR are both lime-yellow MY_NORMAL
+            # (prevents cyan flames from below flipping a yellow tile above ENEMY_SPECIAL).
             es_mid = (c_ml == int(BoardCell.ENEMY_SPECIAL)) & (
                 c_mr == int(BoardCell.ENEMY_SPECIAL)
             )
+            not_yellow_top = ~((c_tl == int(BoardCell.MY_NORMAL)) & (c_tr == int(BoardCell.MY_NORMAL)))
             en_rec_mask = (
                 (~self.wall_mask)
-                & ((cls_ids == int(BoardCell.WALL)) | (cls_ids == int(BoardCell.MY_NORMAL)))
+                & ((cls_ids == int(BoardCell.WALL)) | ((cls_ids == int(BoardCell.MY_NORMAL)) & not_yellow_top))
                 & es_mid
             )
             cls_ids[en_rec_mask] = int(BoardCell.ENEMY_SPECIAL)
-            dyn_wall = (cls_ids == int(BoardCell.WALL)) & (~self.wall_mask)
-            if np.any(dyn_wall):
-                cls_ids[dyn_wall & (ms_votes >= 3)] = int(BoardCell.MY_SPECIAL)
             self._last_strong_my_sp = (
-                (cls_ids == int(BoardCell.MY_SPECIAL)) & (ms_votes >= 3) & (~self.wall_mask)
+                (cls_ids == int(BoardCell.MY_SPECIAL))
+                & ((ms_votes >= 3) | occ_my_sp)
+                & (~self.wall_mask)
             )
             self._last_strong_en_sp = (
                 (cls_ids == int(BoardCell.ENEMY_SPECIAL)) & es_mid & (~self.wall_mask)
@@ -400,6 +496,9 @@ class BoardDetector:
         board_lab = self.sample_board_lab(frame_bgr)
         raw_board = self.classify_raw(board_lab, frame_bgr=frame_bgr)
         preview_lab, preview_std = self.sample_preview_lab_and_std(frame_bgr)
+        preview_stripe = (
+            self.sample_preview_stripe(frame_bgr) if phase == GamePhase.TURN_BOARD else None
+        )
 
         if phase == GamePhase.TURN_HAND:
             if allow_clean_latch and not self._is_dimmed_relative_to_clean(preview_lab):
@@ -468,15 +567,17 @@ class BoardDetector:
             raw_std=preview_std,
             clean_board_std=self.clean_board_std,
             clean_special_board_std=self.clean_special_board_std,
+            raw_stripe=preview_stripe,
         )
 
-    def _special_below_mask(self, raw_board: np.ndarray) -> np.ndarray:
-        """(27, 27) bool: True where the cell directly below (r + 1, c) is a special tile.
+    def _special_below_masks(self, raw_board: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Return (below_my_sp, below_en_sp) bool masks where (r + 1, c) is MY_SPECIAL / ENEMY_SPECIAL.
 
-        Lit special tiles emit flames that rise into the tile above, periodically painting
-        it orange (MY flame) / cyan-white (ENEMY flame) / white (flame peak). Also remembers
-        recently observed unlatched specials via a short TTL so a synchronized flame dip on
-        (r + 1, c) cannot briefly lower the latch threshold of (r, c).
+        Lit special tiles emit same-team colored flames (orange for MY_SPECIAL, cyan for
+        ENEMY_SPECIAL) plus white peaks into (r, c). Tracking the two teams separately with
+        short TTLs keeps full white-peak & burst protection (`below_sp = below_my_sp | below_en_sp`)
+        while letting cross-team stacked specials (e.g. MY_SPECIAL directly above ENEMY_SPECIAL)
+        latch & self-heal without waiting on same-team flame-suppression penalties.
         """
         raw_my_sp = raw_board == int(BoardCell.MY_SPECIAL)
         raw_en_sp = raw_board == int(BoardCell.ENEMY_SPECIAL)
@@ -486,21 +587,26 @@ class BoardDetector:
         en_ok = int(
             np.count_nonzero(raw_en_sp & (self.persistent_special != int(BoardCell.ENEMY_SPECIAL)))
         ) < self._mass_guard_limit(np.isin(raw_board, _ENEMY_TEAM_CELLS))
-        is_sp_now = (
-            (raw_my_sp & my_ok)
-            | (raw_en_sp & en_ok)
-            | (self.persistent_special != 0)
-        )
+        is_my_now = (raw_my_sp & my_ok) | (self.persistent_special == int(BoardCell.MY_SPECIAL))
+        is_en_now = (raw_en_sp & en_ok) | (self.persistent_special == int(BoardCell.ENEMY_SPECIAL))
         ttl_reset = max(15, int(self.cfg.special_latch_frames_above_special))
-        self._recent_sp_ttl = np.where(
-            is_sp_now,
+        self._recent_my_sp_ttl = np.where(
+            is_my_now,
             ttl_reset,
-            np.maximum(self._recent_sp_ttl.astype(np.int16) - 1, 0),
+            np.maximum(self._recent_my_sp_ttl.astype(np.int16) - 1, 0),
         ).astype(np.uint8)
-        sp = is_sp_now | (self._recent_sp_ttl > 0)
-        below = np.zeros_like(sp)
-        below[:-1, :] = sp[1:, :]
-        return below
+        self._recent_en_sp_ttl = np.where(
+            is_en_now,
+            ttl_reset,
+            np.maximum(self._recent_en_sp_ttl.astype(np.int16) - 1, 0),
+        ).astype(np.uint8)
+        my_sp = is_my_now | (self._recent_my_sp_ttl > 0)
+        en_sp = is_en_now | (self._recent_en_sp_ttl > 0)
+        below_my = np.zeros_like(my_sp)
+        below_en = np.zeros_like(en_sp)
+        below_my[:-1, :] = my_sp[1:, :]
+        below_en[:-1, :] = en_sp[1:, :]
+        return below_my, below_en
 
     def _mass_guard_limit(self, team_mask: np.ndarray) -> int:
         """Max simultaneous NEW special readings per frame before treating the frame as a glitch.
@@ -560,7 +666,8 @@ class BoardDetector:
         last = self._obs_board
         last_is_team = np.isin(last, (my_n_v, my_sp_v, en_n_v, en_sp_v))
 
-        below_sp = self._special_below_mask(raw_board)
+        below_my_sp, below_en_sp = self._special_below_masks(raw_board)
+        below_sp = below_my_sp | below_en_sp
 
         # C. White-peak flame over a previously coloured tile above a special: hold last value
         # for brief streaks (< flame_wall_max frames), while letting a real permanent collision
@@ -580,7 +687,8 @@ class BoardDetector:
         is_my_team = np.isin(raw_eff, _MY_TEAM_CELLS)
         is_en_team = np.isin(raw_eff, _ENEMY_TEAM_CELLS)
 
-        thr = np.where(below_sp, latch_above, latch_frames)
+        my_thr = np.where(below_my_sp, latch_above, latch_frames)
+        en_thr = np.where(below_en_sp, latch_above, latch_frames)
 
         # A. Game-rule gating against the previous turn's stable board
         prev = self.prev_turn_board
@@ -638,7 +746,7 @@ class BoardDetector:
                 self._my_sp_confirm_counts[leak].astype(np.int16) - 2, 0
             ).astype(np.uint8)
             cand = (
-                (self._my_sp_confirm_counts >= thr)
+                (self._my_sp_confirm_counts >= my_thr)
                 & (self.persistent_special != my_sp_v)
                 & (~self.wall_mask)
                 & allow_my
@@ -646,25 +754,26 @@ class BoardDetector:
             relatch = cand & known_my
             new = self._select_new_latches(cand & (~known_my), self._my_sp_confirm_counts, my_quota)
 
-            # Non-flame strong-rim self-healing: recover any real MY_SPECIAL that was previously
-            # missed/poisoned into prev_turn_board (e.g. from a transient glitch) without
-            # consuming the current turn's new-special quota.
-            strong_my = is_my_sp & self._last_strong_my_sp & (~below_sp) & (~self.wall_mask)
+            # Non-same-team-flame strong-rim self-healing: recover any real MY_SPECIAL that was
+            # previously missed/poisoned into prev_turn_board (including MY_SPECIAL sitting above
+            # an ENEMY_SPECIAL, whose cyan flame never mimics orange MY_SPECIAL) without consuming
+            # the current turn's new-special quota.
+            strong_my = is_my_sp & self._last_strong_my_sp & (~below_my_sp) & (~self.wall_mask)
             self._my_sp_heal_counts[strong_my] = np.minimum(
                 self._my_sp_heal_counts[strong_my] + 1, 255
             )
-            my_heal_decay = is_my_team & (~strong_my) & (~below_sp)
+            my_heal_decay = is_my_team & (~strong_my) & (~below_my_sp)
             self._my_sp_heal_counts[my_heal_decay] = np.where(
                 self._my_sp_heal_counts[my_heal_decay] > 0,
                 self._my_sp_heal_counts[my_heal_decay] - 1,
                 0,
             )
-            self._my_sp_heal_counts[(~is_my_team) | below_sp] = 0
+            self._my_sp_heal_counts[(~is_my_team) | below_my_sp] = 0
             heal_my = (
                 (self._my_sp_heal_counts >= heal_frames)
                 & (self.persistent_special != my_sp_v)
                 & (~self.wall_mask)
-                & (~below_sp)
+                & (~below_my_sp)
             )
 
             self.persistent_special[relatch | new | heal_my] = my_sp_v
@@ -691,7 +800,7 @@ class BoardDetector:
                 self._en_sp_confirm_counts[leak].astype(np.int16) - 2, 0
             ).astype(np.uint8)
             cand = (
-                (self._en_sp_confirm_counts >= thr)
+                (self._en_sp_confirm_counts >= en_thr)
                 & (self.persistent_special != en_sp_v)
                 & (~self.wall_mask)
                 & allow_en
@@ -699,22 +808,22 @@ class BoardDetector:
             relatch = cand & known_en
             new = self._select_new_latches(cand & (~known_en), self._en_sp_confirm_counts, en_quota)
 
-            strong_en = is_enemy_sp & self._last_strong_en_sp & (~below_sp) & (~self.wall_mask)
+            strong_en = is_enemy_sp & self._last_strong_en_sp & (~below_en_sp) & (~self.wall_mask)
             self._en_sp_heal_counts[strong_en] = np.minimum(
                 self._en_sp_heal_counts[strong_en] + 1, 255
             )
-            en_heal_decay = is_en_team & (~strong_en) & (~below_sp)
+            en_heal_decay = is_en_team & (~strong_en) & (~below_en_sp)
             self._en_sp_heal_counts[en_heal_decay] = np.where(
                 self._en_sp_heal_counts[en_heal_decay] > 0,
                 self._en_sp_heal_counts[en_heal_decay] - 1,
                 0,
             )
-            self._en_sp_heal_counts[(~is_en_team) | below_sp] = 0
+            self._en_sp_heal_counts[(~is_en_team) | below_en_sp] = 0
             heal_en = (
                 (self._en_sp_heal_counts >= heal_frames)
                 & (self.persistent_special != en_sp_v)
                 & (~self.wall_mask)
-                & (~below_sp)
+                & (~below_en_sp)
             )
 
             self.persistent_special[relatch | new | heal_en] = en_sp_v
@@ -786,7 +895,7 @@ class BoardDetector:
         my_healing = (
             (self._my_sp_heal_counts >= 3)
             & (self.persistent_special != my_sp_v)
-            & (~below_sp)
+            & (~below_my_sp)
         )
         pending_my = bool(
             np.any(
@@ -801,7 +910,7 @@ class BoardDetector:
         en_healing = (
             (self._en_sp_heal_counts >= 3)
             & (self.persistent_special != en_sp_v)
-            & (~below_sp)
+            & (~below_en_sp)
         )
         pending_en = bool(
             np.any(
