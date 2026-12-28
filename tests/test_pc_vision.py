@@ -2593,3 +2593,188 @@ def test_four_layer_vision_hardening_regressions() -> None:
             r_real = bd_real.update(im31, phase=GamePhase.TURN_HAND, turn_left=4)
         assert bd_real.persistent_special[12, 9] == int(BoardCell.MY_SPECIAL)
         assert r_real.board[12, 9] == int(BoardCell.MY_SPECIAL)
+
+
+def test_high_sp_box_seats_stacked_special_and_stripe_preview_regressions() -> None:
+    """Regressions for dense high-SP boards (SmallSquare / box_seats: snap_20261227_175239 & 175243):
+    1) BoardDetector recovers MY_SPECIAL occluded on lower/side rims by adjacent/below ENEMY_SPECIAL
+       cyan flames, rejects cyan-licked MY_NORMAL above ENEMY_SPECIAL, recovers white-peak T=WALL
+       flame tips on normal tiles, and latches/self-heals cross-team stacked specials in 3/12 frames.
+    2) 45-degree '/' BGR stripe anisotropy detects striped card previews directly over burning
+       MY/ENEMY specials while completely rejecting isotropic burning flames.
+    3) Stage 5 flame_occluded defense-in-depth recovers strictly-unique >=45% visible footprints
+       (e.g. 5/9 cells when 4/9 sit on flame-suppressed tiles) even without stripe scores.
+    """
+    configs_dir = Path(__file__).resolve().parent.parent / "platform" / "pc" / "configs"
+    cfg = MapConfig.load(configs_dir / "map_config_box_seats.json")
+    wm = cfg.wall_mask_array()
+    bd = BoardDetector(cfg)
+    sx, sy = cfg.board.cell_step_xy
+    pal = cfg.board.palette_lab
+    bgr = {k: _lab_to_bgr_tuple(v) for k, v in pal.items()}
+    warm_top_bgr = _lab_to_bgr_tuple([220.0, 125.0, 214.0])  # MY_SPECIAL golden-orange top flame
+    lime_norm_bgr = _lab_to_bgr_tuple([244.0, 100.0, 220.0])  # lime-yellow MY_NORMAL
+
+    base = np.full((27, 27), int(BoardCell.MY_NORMAL), dtype=np.uint8)
+    base[wm] = int(BoardCell.WALL)
+    base[11, 12] = int(BoardCell.ENEMY_SPECIAL)  # burning ENEMY_SPECIAL below (10, 12)
+    base[10, 12] = int(BoardCell.MY_SPECIAL)     # MY_SPECIAL occluded on MR/LL/LR by cyan flame
+    base[10, 10] = int(BoardCell.MY_SPECIAL)     # MY_SPECIAL with cyan spark hitting T(0,-0.35)
+    base[11, 10] = int(BoardCell.ENEMY_SPECIAL)
+    base[9, 11] = int(BoardCell.MY_NORMAL)       # MY_NORMAL above ENEMY_SPECIAL (10,11)
+    base[10, 11] = int(BoardCell.ENEMY_SPECIAL)
+    base[8, 13] = int(BoardCell.ENEMY_NORMAL)    # ENEMY_NORMAL with white-peak tip on T(0,-0.35)
+    base[9, 13] = int(BoardCell.ENEMY_SPECIAL)
+
+    frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    _draw_synthetic_board(frame, cfg, base)
+    hx, hy = int(0.42 * sx), int(0.42 * sy)
+
+    # (10, 12): warm golden-orange top + orange left bevel (UL/ML) + cyan flame covering MR/LL/LR
+    cx, cy = int(round(bd.grid_xs[10, 12])), int(round(bd.grid_ys[10, 12]))
+    cv2.rectangle(frame, (cx - hx, cy - hy), (cx + hx, cy - int(0.22 * sy)), warm_top_bgr, -1)
+    cv2.rectangle(frame, (cx + int(0.10 * sx), cy - 2), (cx + hx, cy + hy), bgr["enemy_special"], -1)
+    cv2.rectangle(frame, (cx - hx, cy + int(0.15 * sy)), (cx + hx, cy + hy), bgr["enemy_special"], -1)
+
+    # (10, 10): cyan flame spark hits T(0,-0.35) while ML/MR/LR remain MY_SPECIAL & TL/TR warm
+    cx, cy = int(round(bd.grid_xs[10, 10])), int(round(bd.grid_ys[10, 10]))
+    cv2.rectangle(frame, (cx - hx, cy - hy), (cx + hx, cy - int(0.22 * sy)), warm_top_bgr, -1)
+    cv2.rectangle(frame, (cx - 4, cy - hy), (cx + 4, cy - int(0.22 * sy)), bgr["enemy_special"], -1)
+
+    # (9, 11): lime-yellow MY_NORMAL with cyan flame licking both ML and MR (must stay MY_NORMAL!)
+    cx, cy = int(round(bd.grid_xs[9, 11])), int(round(bd.grid_ys[9, 11]))
+    cv2.rectangle(frame, (cx - hx, cy - hy), (cx + hx, cy + hy), lime_norm_bgr, -1)
+    cv2.rectangle(frame, (cx - hx, cy - 2), (cx + hx, cy + hy), bgr["enemy_special"], -1)
+
+    # (8, 13): ENEMY_NORMAL with white-peak flame tip hitting T(0,-0.35) (must stay ENEMY_NORMAL!)
+    cx, cy = int(round(bd.grid_xs[8, 13])), int(round(bd.grid_ys[8, 13]))
+    cv2.rectangle(frame, (cx - 5, cy - hy), (cx + 5, cy - int(0.20 * sy)), (250, 250, 250), -1)
+
+    pred = bd.classify_raw(bd.sample_board_lab(frame), frame_bgr=frame)
+    assert pred[10, 12] == int(BoardCell.MY_SPECIAL)
+    assert pred[10, 10] == int(BoardCell.MY_SPECIAL)
+    assert pred[9, 11] == int(BoardCell.MY_NORMAL)
+    assert pred[8, 13] == int(BoardCell.ENEMY_NORMAL)
+
+    # Cross-team below_sp separation: MY_SPECIAL (10,12) above ENEMY_SPECIAL (11,12) latches in 3 frames!
+    for _ in range(3):
+        res_h = bd.update(frame, phase=GamePhase.TURN_HAND, turn_left=2)
+    assert bd.persistent_special[10, 12] == int(BoardCell.MY_SPECIAL)
+    assert bd.persistent_special[11, 12] == int(BoardCell.ENEMY_SPECIAL)
+    assert res_h.board[10, 12] == int(BoardCell.MY_SPECIAL)
+
+    # 2. Synthetic 45-degree '/' stripe preview directly over 4 flame-suppressed cells of a 9-cell card
+    #    (Squid Beakon / 跳跃信标 R2 at anchor (12, 5) -> cells in rows 14..17, cols 8..10)
+    beakon = HandCardInfo(valid=1, sp_cost=4, cell_count=9)
+    for dr, dc, val in (
+        (2, 2, CardCell.NORMAL),
+        (2, 3, CardCell.NORMAL),
+        (2, 4, CardCell.NORMAL),
+        (3, 2, CardCell.NORMAL),
+        (3, 3, CardCell.SPECIAL),
+        (3, 4, CardCell.NORMAL),
+        (4, 3, CardCell.NORMAL),
+        (5, 2, CardCell.NORMAL),
+        (5, 4, CardCell.NORMAL),
+    ):
+        beakon.grid[dr, dc] = int(val)
+    hand = [HandCardInfo(), HandCardInfo(), beakon, HandCardInfo()]
+
+    clean_cells = np.full((27, 27), int(BoardCell.MY_NORMAL), dtype=np.uint8)
+    clean_cells[wm] = int(BoardCell.WALL)
+    for sp_rc in ((14, 9), (15, 10), (16, 8), (17, 9)):
+        clean_cells[sp_rc] = int(BoardCell.MY_SPECIAL)
+
+    f_tb = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    _draw_synthetic_board(f_tb, cfg, clean_cells)
+    # Paint 45-deg '/' stripes on the 8 normal cells of Beakon R2 @ (12, 5) — including
+    # flame-suppressed (14,10), (16,8), (17,9)! Leave (16,9) dotted/unstriped.
+    striped_cells = ((14, 8), (14, 10), (15, 9), (16, 8), (16, 10), (17, 8), (17, 9), (17, 10))
+    for br, bc in striped_cells:
+        cx_i, cy_i = int(round(bd.grid_xs[br, bc])), int(round(bd.grid_ys[br, bc]))
+        for dy_i in range(-16, 17):
+            for dx_i in range(-16, 17):
+                if ((dx_i + dy_i) // 8) % 2 == 0:
+                    f_tb[cy_i + dy_i, cx_i + dx_i] = (230, 230, 230)
+                else:
+                    f_tb[cy_i + dy_i, cx_i + dx_i] = (10, 190, 220)
+    # Paint an isotropic circular burning flame blob on non-preview (14, 9) (must score << 30!)
+    cx_f, cy_f = int(round(bd.grid_xs[14, 9])), int(round(bd.grid_ys[14, 9]))
+    cv2.circle(f_tb, (cx_f, cy_f), 11, (255, 255, 255), -1)
+
+    stripe_map = bd.sample_preview_stripe(f_tb)
+    assert stripe_map is not None
+    assert stripe_map[14, 9] < 15.0
+    for br, bc in striped_cells:
+        assert stripe_map[br, bc] >= 50.0
+
+    # Even with identical clean & current Lab/std (simulating total flame suppression on Lab/std),
+    # stripe_map recovers all 8/9 striped cells -> Stage 1 locks exact (12, 5) with IoU = 8/9!
+    tr = PreviewTracker(cfg.board, wm)
+    flat_lab = np.full((27, 27, 3), [153.0, 105.0, 190.0], dtype=np.float32)
+    flat_std = np.full((27, 27), 5.0, dtype=np.float32)
+    res_str = tr.track(
+        current_board_lab=flat_lab,
+        clean_board_lab=flat_lab,
+        hand=hand,
+        clean_board_cells=clean_cells,
+        target_slot=2,
+        target_rotation=2,
+        current_board_std=flat_std,
+        clean_board_std=flat_std,
+        current_board_stripe=stripe_map,
+    )
+    assert (res_str.preview_row, res_str.preview_col) == (12, 5)
+    assert res_str.matched_slot == 2 and res_str.matched_rotation == 2
+    assert res_str.best_iou == pytest.approx(8.0 / 9.0)
+
+    # 3. Defense-in-depth Stage 5 without stripe_map: only the 5 non-suppressed cells light up
+    #    while 4/9 cells sit on flame_suppressed -> unique 5/5 visible match still recovers (12, 5)!
+    cur_lab_occ = flat_lab.copy()
+    for br, bc in ((14, 8), (15, 9), (16, 10), (17, 8), (17, 10)):
+        cur_lab_occ[br, bc] = [180.0, 115.0, 150.0]
+    res_occ = tr.track(
+        current_board_lab=cur_lab_occ,
+        clean_board_lab=flat_lab,
+        hand=hand,
+        clean_board_cells=clean_cells,
+        target_slot=2,
+        target_rotation=2,
+        current_board_stripe=None,
+    )
+    assert (res_occ.preview_row, res_occ.preview_col) == (12, 5)
+    assert res_occ.recovery_mode == "flame_occluded"
+    assert res_occ.best_iou == pytest.approx(1.0)
+
+    # Optional real-frame checks on the exact Box Seats screenshots when present locally
+    dbg_dir = Path(__file__).resolve().parent.parent / "debug_output"
+    p_hand = dbg_dir / "snap_20261227_175243_raw.png"
+    p_brd = dbg_dir / "snap_20261227_175239_raw.png"
+    p_1728 = dbg_dir / "snap_20261210_172831_raw.png"
+    if p_hand.is_file() and p_brd.is_file():
+        im_h = cv2.imread(str(p_hand))
+        im_b = cv2.imread(str(p_brd))
+        ext = VisionExtractor(cfg)
+        for _ in range(4):
+            rh = ext.process_frame(im_h, phase_override=GamePhase.TURN_HAND)
+        assert int(rh.packet.board[10, 12]) == int(BoardCell.MY_SPECIAL)
+        assert int(rh.packet.board[11, 12]) == int(BoardCell.ENEMY_SPECIAL)
+        assert int(rh.packet.board[10, 14]) == int(BoardCell.ENEMY_SPECIAL)
+        assert int(rh.packet.board[12, 16]) == int(BoardCell.ENEMY_SPECIAL)
+
+        rb = ext.process_frame(im_b, phase_override=GamePhase.TURN_BOARD, target_slot=2, target_rotation=2)
+        assert (rb.packet.preview_row, rb.packet.preview_col) == (12, 5)
+        assert rb.preview_result.matched_slot == 2
+        assert rb.preview_result.matched_rotation == 2
+        assert rb.preview_result.best_iou >= 0.88
+
+        rb_auto = ext.process_frame(im_b, phase_override=GamePhase.TURN_BOARD)
+        assert (rb_auto.packet.preview_row, rb_auto.packet.preview_col) == (12, 5)
+        assert rb_auto.preview_result.matched_slot == 2
+
+    if p_1728.is_file():
+        im_1728 = cv2.imread(str(p_1728))
+        ext10 = VisionExtractor(cfg)
+        for _ in range(4):
+            r10 = ext10.process_frame(im_1728, phase_override=GamePhase.TURN_HAND)
+        assert int(r10.packet.board[10, 10]) == int(BoardCell.MY_SPECIAL)

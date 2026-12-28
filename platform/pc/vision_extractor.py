@@ -319,6 +319,7 @@ class VisionExtractor:
                 target_rotation=target_rotation,
                 current_board_std=board_res.raw_std,
                 clean_board_std=ref_std,
+                current_board_stripe=board_res.raw_stripe,
             )
         else:
             preview_res = PreviewTrackResult(

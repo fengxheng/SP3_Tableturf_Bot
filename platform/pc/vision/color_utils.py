@@ -6,7 +6,7 @@ algorithmically simple for Phase 3 embedded migration (V2-02 §4.1 & §6).
 
 from __future__ import annotations
 
-from typing import Tuple
+from typing import Optional, Tuple
 
 import cv2
 import numpy as np
@@ -106,6 +106,75 @@ def sample_points_mean_and_std_bgr(
     diff = patches - means[:, None, :]
     stds = np.sqrt(np.mean(diff * diff, axis=1).sum(axis=-1))  # (N,)
     return means.reshape(*orig_shape, 3), stds.reshape(orig_shape)
+
+
+def sample_points_stripe_score_bgr(
+    frame_bgr: np.ndarray,
+    xs: np.ndarray,
+    ys: np.ndarray,
+    active_mask: Optional[np.ndarray] = None,
+    step_px: int = 4,
+    radius: int = 11,
+    along_weight: float = 1.6,
+) -> np.ndarray:
+    """Vectorized 45-degree anti-diagonal ('/') BGR stripe anisotropy score per grid point.
+
+    In Splatoon 3 Tableturf, every normal card preview tile (valid yellow stripes, invalid
+    white/grey stripes, normal or Special Attack, over empty/normal/dimmed/burning-special
+    tiles or wall overhangs) is rendered with 45-degree anti-diagonal ('/') stripes:
+      - Along '/' (dy = -s, dx = +s): pixels stay on the same stripe -> small BGR diff (d_along).
+      - Perpendicular '\\' (dy = +s, dx = +s): pixels cross light/dark stripes -> huge BGR diff (d_perp).
+    Burning special flames (all phases: wide, tall, spiky crown) are approximately isotropic
+    in the diagonal directions (d_perp ~= d_along), yielding score <= ~12 vs +50..+294 on
+    real striped preview cells. Uses vectorized stride-3 patch gathering (~2 ms at 1080p).
+    """
+    h, w = frame_bgr.shape[:2]
+    out = np.zeros(xs.shape, dtype=np.float32)
+    s = int(step_px)
+    rad = int(radius)
+    if s < 1 or rad < 1 or h <= s + 2 or w <= s + 2:
+        return out
+
+    if active_mask is None:
+        mask = (xs >= 0) & (xs < w) & (ys >= 0) & (ys < h)
+    else:
+        mask = active_mask.astype(bool) & (xs >= 0) & (xs < w) & (ys >= 0) & (ys < h)
+    if not np.any(mask):
+        return out
+
+    m_xs = xs[mask]
+    m_ys = ys[mask]
+    # Stride-3 sampling grid (coprime to ~8px Tableturf stripe period) gathers 8x8=64 pairs/cell
+    # directly at exact `step_px` spacing (~2 ms at 1080p vs ~18 ms for full-ROI dense norm).
+    stride = 3 if rad >= 6 else 1
+    offs = np.arange(-rad, rad + 1, stride, dtype=np.int32)
+    dy, dx = np.meshgrid(offs, offs, indexing="ij")
+    dy = dy.ravel()
+    dx = dx.ravel()
+
+    h1 = s // 2
+    h2 = s - h1
+    cx = np.rint(m_xs).astype(np.int32)[:, None] + dx[None, :]
+    cy = np.rint(m_ys).astype(np.int32)[:, None] + dy[None, :]
+    y_lo = np.clip(cy - h1, 0, h - 1)
+    y_hi = np.clip(cy + h2, 0, h - 1)
+    x_lo = np.clip(cx - h1, 0, w - 1)
+    x_hi = np.clip(cx + h2, 0, w - 1)
+
+    p_tl = frame_bgr[y_lo, x_lo].astype(np.float32)
+    p_tr = frame_bgr[y_lo, x_hi].astype(np.float32)
+    p_bl = frame_bgr[y_hi, x_lo].astype(np.float32)
+    p_br = frame_bgr[y_hi, x_hi].astype(np.float32)
+
+    d_al = p_bl - p_tr
+    d_al *= d_al
+    d_pp = p_br - p_tl
+    d_pp *= d_pp
+
+    mean_al = np.sqrt(d_al[:, :, 0] + d_al[:, :, 1] + d_al[:, :, 2]).mean(axis=1)
+    mean_pp = np.sqrt(d_pp[:, :, 0] + d_pp[:, :, 1] + d_pp[:, :, 2]).mean(axis=1)
+    out[mask] = (mean_pp - float(along_weight) * mean_al).astype(np.float32)
+    return out
 
 
 def bgr_to_lab(bgr: np.ndarray) -> np.ndarray:

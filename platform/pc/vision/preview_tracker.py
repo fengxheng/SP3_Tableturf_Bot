@@ -49,6 +49,11 @@ _MIN_LIVE_SPECIAL_DIFF_THRESHOLD = 78.0
 # same-color Special Attack previews whose spatial mean Lab cancels out (e.g. orange-dotted
 # SP preview over dimmed yellow MY_NORMAL at snap_20261122_220925: clean max <= 6.8 vs 34.04).
 _DEFAULT_TEXTURE_STD_THRESHOLD = 14.0
+# 45-degree anti-diagonal ('/') BGR stripe anisotropy threshold (d_perp - 1.6 * d_along):
+# max across 228 real non-preview TURN_HAND frames (~35k cells, including all burning flame
+# phases) is +9.7, whereas real striped preview cells (even over lit MY/ENEMY specials, e.g.
+# snap_20261227_175239 on dense Box Seats) score +53..+294.
+_DEFAULT_STRIPE_THRESHOLD = 30.0
 
 
 @dataclass
@@ -225,6 +230,8 @@ def build_diff_map(
     current_board_std: Optional[np.ndarray] = None,
     clean_board_std: Optional[np.ndarray] = None,
     texture_std_threshold: float = _DEFAULT_TEXTURE_STD_THRESHOLD,
+    current_board_stripe: Optional[np.ndarray] = None,
+    stripe_threshold: float = _DEFAULT_STRIPE_THRESHOLD,
 ) -> np.ndarray:
     """Compute binary (27, 27) uint8 diff_map between current board and clean board reference.
 
@@ -232,7 +239,10 @@ def build_diff_map(
       1. Mean CIE Lab distance (with higher thresholds on wall halo and flame-suppressed cells),
       2. Optional patch BGR texture std-dev delta on playable non-flame cells (including unlit
          special tiles at a slightly higher delta_std >= 22.0 threshold so dotted previews over
-         same-color unlit MY_SPECIAL are detected cleanly, e.g. snap_20261123_131655).
+         same-color unlit MY_SPECIAL are detected cleanly, e.g. snap_20261123_131655),
+      3. Optional 45-degree '/' BGR stripe anisotropy score on ALL active cells (immune to
+         burning special flames so striped previews over dense SP boards like Box Seats /
+         SmallSquare are detected directly without being suppressed).
     """
     dists = lab_distance(current_board_lab, clean_board_lab)
     thresholds = np.full((BOARD_MAX_SIZE, BOARD_MAX_SIZE), diff_threshold, dtype=np.float32)
@@ -259,6 +269,9 @@ def build_diff_map(
         if np.any(confirmed_unlit):
             unlit_tex_thresh = max(texture_std_threshold, 22.0)
             diff_map |= (delta_std >= unlit_tex_thresh) & confirmed_unlit & (~wall_mask) & active_mask
+
+    if current_board_stripe is not None:
+        diff_map |= (current_board_stripe >= stripe_threshold) & active_mask
 
     return diff_map.astype(np.uint8)
 
@@ -379,12 +392,16 @@ def build_texture_diff_map(
     playable_min_std: float = 28.0,
     wall_delta_threshold: float = 22.0,
     wall_min_std: float = 40.0,
+    current_board_stripe: Optional[np.ndarray] = None,
+    stripe_threshold: float = _DEFAULT_STRIPE_THRESHOLD,
 ) -> np.ndarray:
-    """Build binary (27, 27) uint8 high-texture preview mask from 13x13 BGR std-dev.
+    """Build binary (27, 27) uint8 high-texture preview mask from 13x13 BGR std-dev & 45-deg stripes.
 
     Every live Tableturf preview cell (valid yellow stripes, valid orange dots, invalid white/black
     stripes or dots, on-board or wall-overhang) exhibits strong high-frequency texture (std >= 34..155),
     whereas flat board tiles (even globally dimmed MY_NORMAL / ENEMY_NORMAL) stay low-texture (std <= 7).
+    Adding 45-degree '/' BGR stripe anisotropy also recovers striped preview cells directly over
+    burning special tiles where isotropic std-dev is suppressed.
     """
     flame_suppressed = _build_flame_suppressed_mask(
         clean_board_cells, persistent_special, clean_board_lab=clean_board_lab
@@ -402,7 +419,10 @@ def build_texture_diff_map(
         play_hit = play_el & (current_board_std >= playable_min_std)
         wall_hit = wall_el & (current_board_std >= wall_min_std)
 
-    return (play_hit | wall_hit).astype(np.uint8)
+    hit = play_hit | wall_hit
+    if current_board_stripe is not None:
+        hit |= active_mask & (current_board_stripe >= stripe_threshold)
+    return hit.astype(np.uint8)
 
 
 class PreviewTracker:
@@ -876,12 +896,15 @@ class PreviewTracker:
         current_board_std: Optional[np.ndarray] = None,
         clean_board_std: Optional[np.ndarray] = None,
         texture_std_threshold: float = _DEFAULT_TEXTURE_STD_THRESHOLD,
+        current_board_stripe: Optional[np.ndarray] = None,
+        stripe_threshold: float = _DEFAULT_STRIPE_THRESHOLD,
     ) -> PreviewTrackResult:
         """Compute diff_map and locate preview anchor with selected-card count & shape guards.
 
         Pipeline:
-          1. Standard Lab + texture diff_map -> matchTemplate + IoU (with selected-card cell-count
-             anomaly guard that blocks raw connected-component false matches on polluted boards).
+          1. Standard Lab + texture + 45-deg stripe diff_map -> matchTemplate + IoU (with
+             selected-card cell-count anomaly guard that blocks raw connected-component false
+             matches on polluted boards).
           2. Dimming-adapted reference recovery: if diff_count is anomalous/excessive and normal
              tiles uniformly shifted (missing or mid-fade clean_special_board_lab), adapt MY_NORMAL
              & ENEMY_NORMAL references per class and re-track.
@@ -905,9 +928,11 @@ class PreviewTracker:
             ev = lab_distance(current_board_lab, ref_lab)
             if current_board_std is not None and clean_board_std is not None:
                 ev = ev + np.maximum(0.0, current_board_std - clean_board_std)
+            if current_board_stripe is not None:
+                ev = ev + np.maximum(0.0, current_board_stripe)
             return ev
 
-        # Stage 1: Standard Lab + texture diff
+        # Stage 1: Standard Lab + texture + 45-deg stripe diff
         diff_map = build_diff_map(
             current_board_lab=current_board_lab,
             clean_board_lab=clean_board_lab,
@@ -920,6 +945,8 @@ class PreviewTracker:
             current_board_std=current_board_std,
             clean_board_std=clean_board_std,
             texture_std_threshold=texture_std_threshold,
+            current_board_stripe=current_board_stripe,
+            stripe_threshold=stripe_threshold,
         )
         res = self.track_from_diff_map(
             diff_map=diff_map,
@@ -965,6 +992,8 @@ class PreviewTracker:
                     current_board_std=current_board_std,
                     clean_board_std=clean_board_std,
                     texture_std_threshold=texture_std_threshold,
+                    current_board_stripe=current_board_stripe,
+                    stripe_threshold=stripe_threshold,
                 )
                 if int(diff_adapt.sum()) < active_res.diff_count:
                     res_adapt = self.track_from_diff_map(
@@ -997,6 +1026,8 @@ class PreviewTracker:
                 clean_board_cells=clean_board_cells,
                 persistent_special=persistent_special,
                 clean_board_lab=active_ref_lab,
+                current_board_stripe=current_board_stripe,
+                stripe_threshold=stripe_threshold,
             )
             tex_cnt = int(tex_diff.sum())
             if 0 < tex_cnt <= max_healthy_diff_cells(selected_cells):
@@ -1030,14 +1061,14 @@ class PreviewTracker:
                     ) & (~self.wall_mask)
                     tex_flame_occ = flame_suppressed & (tex_diff == 0)
                     if np.any(tex_flame_occ):
-                        min_inter = 2 if selected_cells >= 2 else 1
+                        min_inter = 3 if selected_cells >= 5 else (2 if selected_cells >= 2 else 1)
                         res_tex_occ = self.track_from_diff_map(
                             diff_map=tex_diff,
                             hand=hand,
                             target_slot=target_slot,
                             target_rotation=target_rotation,
                             visible_mask=self.track_mask & (~tex_flame_occ),
-                            min_vis_ratio=0.60,
+                            min_vis_ratio=0.45,
                             min_inter_cells=min_inter,
                             require_unique_footprint=True,
                         )
@@ -1062,8 +1093,9 @@ class PreviewTracker:
                 return res_fit
 
         # Stage 5: Selected-card flame-occlusion fallback: when the selected card is known and
-        # part of its fixed footprint sits on a burning-special suppressed tile, treat unlit
-        # flame-suppressed cells as occluded and resolve uniquely if >= 60% matches cleanly.
+        # part of its fixed footprint sits on burning-special suppressed tiles (up to ~55% on
+        # dense high-SP boards like Box Seats / SmallSquare), treat unlit flame-suppressed cells
+        # as occluded and resolve uniquely when >= 45% (and >= 3 cells for >= 5-cell cards) match.
         if (
             target_slot is not None
             and selected_cells > 0
@@ -1075,14 +1107,14 @@ class PreviewTracker:
             ) & (~self.wall_mask)
             flame_occluded = flame_suppressed & (active_diff_map == 0)
             if np.any(flame_occluded):
-                min_inter = 2 if selected_cells >= 2 else 1
+                min_inter = 3 if selected_cells >= 5 else (2 if selected_cells >= 2 else 1)
                 res_occ = self.track_from_diff_map(
                     diff_map=active_diff_map,
                     hand=hand,
                     target_slot=target_slot,
                     target_rotation=target_rotation,
                     visible_mask=self.track_mask & (~flame_occluded),
-                    min_vis_ratio=0.60,
+                    min_vis_ratio=0.45,
                     min_inter_cells=min_inter,
                     require_unique_footprint=True,
                 )
